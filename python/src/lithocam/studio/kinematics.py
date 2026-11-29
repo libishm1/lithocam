@@ -97,6 +97,7 @@ class Robot:
     tcp_link: str = "tool0"
     tcp_offset: np.ndarray = field(default_factory=lambda: np.eye(4))   # TCP in the tcp_link frame
     active: List[Joint] = field(default_factory=list)                   # moving joints from root to tcp_link
+    carriers: Optional[set] = None      # load_urdf(active="all"): names of the active joints that carry tcp_link
 
     @property
     def dof(self) -> int:
@@ -147,6 +148,8 @@ class Robot:
         p = (tf[self.tcp_link] @ self.tcp_offset)[:3, 3]
         J = np.zeros((6, self.dof))
         for i, j in enumerate(self.active):
+            if self.carriers is not None and j.name not in self.carriers:
+                continue                # load_urdf(active="all"): this joint does not carry the TCP link
             Tj = tf[j.parent] @ j.origin
             z = Tj[:3, :3] @ (j.axis / np.linalg.norm(j.axis))
             if j.kind == "prismatic":
@@ -167,8 +170,31 @@ class Robot:
         dq = J.T @ np.linalg.solve(JJt, np.asarray(twist, dtype=float))
         return self.clamp(np.asarray(q, dtype=float) + dq)
 
+    def tcp_many(self, Q) -> np.ndarray:
+        """(n, 4, 4) TCP poses of joint rows Q (n, dof): one batch through the closed-form model's forward
+        kinematics when the arm has one (studio.analytic_ik), else link by link."""
+        from . import analytic_ik
+        Q = np.asarray(Q, dtype=float).reshape(-1, self.dof)
+        ik = analytic_ik.for_robot(self) if self.dof == 6 else None
+        if ik is None or not len(Q):
+            return np.array([self.tcp(q) for q in Q]).reshape(-1, 4, 4)
+        return ik.fk(Q) @ self.tcp_offset
+
     def solve_pose(self, target: np.ndarray, seed: Sequence[float], tol_pos: float = 1e-6, tol_rot: float = 1e-6,
                    iterations: int = 200, damping: float = 0.01) -> Tuple[np.ndarray, bool]:
+        """The TCP pose `target` from the joints `seed`. Arms with a closed form (studio.analytic_ik: the KUKA and ABB
+        cells, the UR10e) get the solution inside the limits nearest the seed, out of all IK branches, exact to
+        machine precision; a pose with no solution inside the limits returns (seed, False) at once. Otherwise damped
+        least squares iterate from `seed` (the old path; LITHOCAM_IK=dls forces it). Returns (q, converged)."""
+        if self.dof == 6:
+            from . import analytic_ik
+            r = analytic_ik.solve_pose(self, target, seed)
+            if r is not None:
+                return r
+        return self.solve_pose_dls(target, seed, tol_pos, tol_rot, iterations, damping)
+
+    def solve_pose_dls(self, target: np.ndarray, seed: Sequence[float], tol_pos: float = 1e-6, tol_rot: float = 1e-6,
+                       iterations: int = 200, damping: float = 0.01) -> Tuple[np.ndarray, bool]:
         """Iterate damped least squares from `seed` towards the TCP pose `target`. Returns (q, converged)."""
         q = np.asarray(seed, dtype=float).copy()
         for _ in range(iterations):
@@ -207,7 +233,34 @@ class Robot:
         return float(math.sqrt(max(np.linalg.det(J @ J.T), 0.0)))
 
 
-def load_urdf(path: str | Path, tcp_link: str = "tool0") -> Robot:
+def _check_tree(joints, path) -> None:
+    """A URDF's joints must form a tree: every link the child of at most one joint, and no joint cycle (a link that
+    is its own ancestor). Raises ValueError naming the links; the robot library linter reports the same as L-TREE.
+    Without this check the walk from the TCP link to the root never ends on a cycle."""
+    parent: Dict[str, str] = {}
+    for j in joints:
+        if j.child in parent:
+            raise ValueError("{}: link '{}' is the child of two joints (the joints must form a tree)".format(
+                Path(path).name, j.child))
+        parent[j.child] = j.parent
+    for start in parent:
+        seen = [start]
+        link = parent[start]
+        while link in parent:
+            if link in seen:
+                cyc = seen[seen.index(link):] + [link]
+                raise ValueError("{}: joint cycle through links {} (the joints must form a tree; robotlib.lint "
+                                 "reports it as L-TREE)".format(Path(path).name, " -> ".join(cyc)))
+            seen.append(link)
+            link = parent[link]
+
+
+def load_urdf(path: str | Path, tcp_link: str = "tool0", active: str = "chain") -> Robot:
+    """The numpy model of a URDF. `active`: "chain" (the moving joints from the root to `tcp_link`, a robot arm) or
+    "all" (every moving joint in file order: a machine whose joints form a tree, lithocam.machine). With "all" the
+    Jacobian column of a joint that does not carry `tcp_link` is zero, so Cartesian jog moves only the tool side."""
+    if active not in ("chain", "all"):
+        raise ValueError("active must be \"chain\" or \"all\", not {!r}".format(active))
     path = Path(path)
     root = ET.parse(path).getroot()
     base = path.parent
@@ -253,6 +306,7 @@ def load_urdf(path: str | Path, tcp_link: str = "tool0") -> Robot:
             axis=np.array([float(s) for s in ax.get("xyz").split()]) if ax is not None else np.array([0, 0, 1.0]),
             lower=float(lim.get("lower", -math.pi)) if lim is not None else -math.pi,
             upper=float(lim.get("upper", math.pi)) if lim is not None else math.pi))
+    _check_tree(joints, path)
     children = {j.child for j in joints}
     roots = [n for n in visuals if n not in children]
     rname = "world" if "world" in roots else (roots[0] if roots else joints[0].parent)
@@ -266,4 +320,7 @@ def load_urdf(path: str | Path, tcp_link: str = "tool0") -> Robot:
             chain.append(j)
         link = j.parent
     robot.active = list(reversed(chain))
+    if active == "all":
+        robot.carriers = {j.name for j in robot.active}
+        robot.active = [j for j in joints if j.kind != "fixed"]
     return robot

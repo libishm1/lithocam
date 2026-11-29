@@ -19,6 +19,18 @@ The pad is a flat disc of radius Rp with its axis on the surface normal (5-axis)
 - `region`: a plan box (umin, umax, vmin, vmax) or a function of the contact points returning a mask.
 - Moves: rapid over the start at the clearance plane, rapid to 2 mm above the start along the axis, plunge, feed, rapid up. Misses (holes in the patch) split a lane.
 
+## Plane-slice passes on any mesh (`lithocam.meshslice`, step `slice_passes`)
+
+`polish` needs a patch single valued along `up`. Walls, overhangs and closed scans of carved stone are not. `meshslice.slice_passes(tris, stepover=...)` cuts the mesh itself with parallel planes, so every surface gets passes. The idea is the plane-slicing pass generator of the ROS-Industrial bezier grinding planner (Institut Maupertuis, github.com/ros-industrial-attic/bezier, licence "BSD" per its package.xml), reimplemented without its code and with its faults fixed: deterministic global normal (area-weighted mean, not a RANSAC fit whose threshold accepts every point), exact plane count, several passes per plane through holes and islands, orthonormal tool frames.
+
+- Planes every `stepover` (at most) along `direction` (default: perpendicular to the mean normal), centred on the extent. Points every `step` along a pass (default stepover / 4). Normals interpolate area-weighted vertex normals.
+- Every pass runs the same way, or alternates plane to plane (`zigzag`); both pieces of a plane through a hole run the same way. `region` (a box, or a mask function) splits passes.
+- The output `[(points, normals)]` is the `surface_passes` format, so `passes_to_moves`, `predict_removal` and `coverage` take it unchanged.
+- Studio step `slice_passes` (Finishing): tool axis = surface normal leaned back against the feed by `lead` (deg; the `surfacing5` rule), then limited to `axis_rate` deg per mm. Entry and exit along the axis, links up to the clearance height. The links are not checked against the part here; the robot planner checks the cell. `flip_normals` when the mesh winding points into the stone. Use it for polishing, grinding and sanding pads or wheels.
+- `excess_mask(dist, n_scan, n_design, min_excess, max_angle_deg)`: rework only where the scan is outside the design by more than `min_excess` and the normals agree. One reading of a published angle criterion, not yet checked against its source.
+
+Tests: `tests/test_meshslice.py` (8): passes on a vertical half-cylinder lie on their planes and on the facets, normals within 3 deg of radial, spacing at most the stepover; a plane through a hole gives two passes; frames orthonormal; zigzag and coverage of the extent; region split and excess mask; the passes feed `passes_to_moves`; the studio moves keep the lead angle against the feed on a wall; the step expands on a part through the studio expander. Not yet visually validated.
+
 ## Per-point attributes (4th element)
 
 Plunge and feed moves are `(kind, point, axis, attrs)`. `attrs` holds `force_n` (pressure * pi * Rp^2), `pressure_mpa`, `grit`, `rpm`, `feed_mm_min`, `water`, each only when given.

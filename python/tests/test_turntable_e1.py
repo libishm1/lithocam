@@ -11,6 +11,7 @@ np = pytest.importorskip("numpy")
 
 from lithocam import post  # noqa: E402
 from lithocam.studio import planner, program  # noqa: E402
+from needs_core import needs_core  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -62,6 +63,7 @@ def _arc_rungs(yaws, n=9, step_deg=12.0):
     return rungs, ext
 
 
+@needs_core
 def test_ladder_with_table_candidates_has_fewer_breaks_than_a_fixed_table():
     max_step = math.radians(10)
     fixed, _ = _arc_rungs([0.0])
@@ -80,6 +82,7 @@ def test_ladder_with_table_candidates_has_fewer_breaks_than_a_fixed_table():
     assert len(res2.breaks) == len(res0.breaks)
 
 
+@needs_core
 def test_ladder_without_ext_is_unchanged():
     rungs, _ = _arc_rungs([0.0, 0.1])
     a = planner.ladder(rungs, ArcBackend(), seed=np.zeros(1), max_step=math.radians(10))
@@ -165,6 +168,7 @@ def _setup_program():
                                  program.Step("movej", {"joints": [10.0, -80.0, 90.0, 0.0, 28.6, 0.0]})])
 
 
+@needs_core
 def test_ur10e_refuses_e1_with_a_clear_message():
     st = program.Station.load(ROOT / "examples" / "studio" / "wire_turntable_ur10e.lcs.json")
     st.turntable = dict(st.turntable, driven="e1")
@@ -175,6 +179,7 @@ def test_ur10e_refuses_e1_with_a_clear_message():
     assert not any(r.kind in ("movej", "movel") and "e1" in r.data for r in ex.records)
 
 
+@needs_core
 def test_operator_mode_records_unchanged_and_default_is_operator():
     robot = program.load_robot("kr120")
     a = program.expand(_column_station(), robot, _setup_program(), {}, None)
@@ -186,6 +191,7 @@ def test_operator_mode_records_unchanged_and_default_is_operator():
     assert "HALT" in post.write(a.records, "krl")
 
 
+@needs_core
 def test_e1_setup_turn_is_coordinated_with_the_next_motion():
     st = _column_station(driven="e1", e1_limits_deg=[-180, 180], e1_speed_deg_s=20, e1_max_step_deg=8)
     ex = program.expand(st, program.load_robot("kr120"), _setup_program(), {}, None)
@@ -202,6 +208,7 @@ def test_e1_setup_turn_is_coordinated_with_the_next_motion():
     assert steps.max() <= math.radians(2) + 1e-9
 
 
+@needs_core
 def test_e1_placeholders_warn():
     ex = program.expand(_column_station(driven="e1"), program.load_robot("kr120"), _setup_program(), {}, None)
     assert any("PLACEHOLDER" in m and "e1_limits_deg" in m for m in ex.messages)
@@ -211,6 +218,7 @@ IO = {"angle": {"register": "TABLE_DEG", "type": "float"}, "request": [{"do": 7,
       "done": {"di": 8, "value": True}, "release": [{"do": 7, "value": False}]}
 
 
+@needs_core
 def test_io_mode_requests_the_plc_and_waits():
     ex = program.expand(_column_station(driven="io", io=IO), program.load_robot("kr120"), _setup_program(), {},
                         None)
@@ -224,6 +232,7 @@ def test_io_mode_requests_the_plc_and_waits():
 
 
 # ---------------------------------------------------------------- wire planning with E1 (Tesseract)
+@needs_core
 def test_e1_wire_face_on_the_column_kr120():
     """One twisted-column face with the table as E1: every ruling solved without a break, the table angle varies
     per ruling within the window, each cut pose seen from the turned part puts the wire on the ruled face, and the
@@ -234,11 +243,14 @@ def test_e1_wire_face_on_the_column_kr120():
     st = _column_station(driven="e1", e1_limits_deg=[-360, 360], e1_speed_deg_s=30, e1_max_step_deg=10)
     for s in st.programs[0].steps:
         if s.kind == "wire_ruled":
-            s.params.update(faces="0", table_weight=1.0)   # a dearer table: it turns step by step
+            s.params.update(faces="0", table_weight=1.0,   # a dearer table: it turns step by step
+                            secure_pieces="never", remove_pieces=False)   # no freed-piece stops (offcut): no HALT
     robot = program.load_robot("kr120")
     be = planner.make_backend(st, program.CELLS)
     assert be.table_axis
-    ex = program.expand(st, robot, st.programs[0], {}, None, backend=be)
+    from lithocam.studio.core import lc
+    tools = {t.id: t for t in lc.stone_tool_library().tools}     # the station's set_tool S17 (a missing tool is
+    ex = program.expand(st, robot, st.programs[0], tools, None, backend=be)   # an error since the push gate)
     assert not ex.errors
     face = [m for m in ex.messages if "wire face 0:" in m and "rulings" in m and "breaks" in m]
     assert face and " 0 breaks" in face[0] and " 0 missing" in face[0]
@@ -268,10 +280,11 @@ def test_e1_wire_face_on_the_column_kr120():
         assert np.allclose(robot.tcp(r.data["q"]), r.data["pose"], atol=1e-5)
     spacing = float(np.median(np.linalg.norm(np.diff((P0 + P1) / 2, axis=0), axis=1)))
     assert worst < 0.6 * spacing             # within half a ruling gap; a wrong table angle would be off by metres
-    text = post.write(ex.records, "krl")
+    text = post.write(ex.records, "krl", allow_unknown_payload=True)
     assert np.allclose(post.joint_targets(text, "krl"), [r.data["q"] for r in moves], atol=1e-5)
     assert np.allclose(post.external_axes(text, "krl"), [r.data["e1"] for r in moves], atol=1e-4)
-    assert "HALT" not in text
+    # no freed-piece stops: the only HALT is the operator's change to S17 (no cell I/O: a manual tool change)
+    assert text.count("HALT") == sum(1 for r in ex.records if r.kind == "tool_change") == 1
 
 
 # ---------------------------------------------------------------- the table as a joint in Tesseract

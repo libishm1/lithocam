@@ -1,0 +1,1020 @@
+{
+ "title": "Statue on a turntable, ABB IRB 6700, table as E1 (marble)",
+ "robot": "irb6700",
+ "work_xyz": [
+  2.0,
+  0.0,
+  0.3
+ ],
+ "work_rpy": [
+  0.0,
+  0.0,
+  0.0
+ ],
+ "part_path": "${LITHOCAM_DATA}/si_washington/statue_irb6700.stl",
+ "stock": {
+  "xmin": -309.1445007324219,
+  "xmax": 309.1445007324219,
+  "ymin": -374.0438232421875,
+  "ymax": 373.9442138671875,
+  "zmin": 0.0,
+  "zmax": 1015.0
+ },
+ "tool_library": "../data/statue_tools.csv",
+ "tool_length": 0.0,
+ "spindle": "irb6700_example",
+ "material": "marble",
+ "robot_factor": 1.0,
+ "turntable": {
+  "diameter": 0.9565,
+  "height": 0.04,
+  "driven": "e1"
+ },
+ "cell_io": "default",
+ "ruled_path": "${LITHOCAM_DATA}/si_washington/statue_cuts_irb6700.json",
+ "programs": [
+  {
+   "name": "WireBlank",
+   "steps": [
+    {
+     "kind": "comment",
+     "params": {
+      "text": "Diamond wire: side and front silhouettes of the statue, + 8 mm"
+     },
+     "label": ""
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "WIRE7"
+     },
+     "label": ""
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0,
+      "tilt": 0.0
+     },
+     "label": "Turntable setup"
+    },
+    {
+     "kind": "wire_ruled",
+     "params": {
+      "faces": "all",
+      "max_step_deg": 30.0,
+      "feed": 60.0,
+      "rolls": "-60,-30,0,30,60",
+      "table_window_deg": 20.0,
+      "table_step_deg": 10.0
+     },
+     "label": "Wire: side and front profiles (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    }
+   ]
+  },
+  {
+   "name": "Rough",
+   "steps": [
+    {
+     "kind": "comment",
+     "params": {
+      "text": "Feeds and spindle speeds are EXAMPLE values"
+     },
+     "label": ""
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "R20"
+     },
+     "label": ""
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 1: table 0 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "tool": "R20",
+      "setups": "0,50; 180,50; 240,50; 270,50; 0,70; 90,70; 180,70; 300,70; 30,90; 240,90; 330,90",
+      "index": 0,
+      "stepdown": 25.0,
+      "stepover": 16.0,
+      "allowance": 3.0,
+      "feed": 1500.0,
+      "rpm": 6000.0,
+      "stock_cell": 6.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_irb6700_wire_blank.stl"
+     },
+     "label": "Rough R20 setup 1 (table 0, tilt 50) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 180.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 2: table 180 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "tool": "R20",
+      "setups": "0,50; 180,50; 240,50; 270,50; 0,70; 90,70; 180,70; 300,70; 30,90; 240,90; 330,90",
+      "index": 1,
+      "stepdown": 25.0,
+      "stepover": 16.0,
+      "allowance": 3.0,
+      "feed": 1500.0,
+      "rpm": 6000.0,
+      "stock_cell": 6.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_irb6700_wire_blank.stl"
+     },
+     "label": "Rough R20 setup 2 (table 180, tilt 50) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 240.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 3: table 240 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "tool": "R20",
+      "setups": "0,50; 180,50; 240,50; 270,50; 0,70; 90,70; 180,70; 300,70; 30,90; 240,90; 330,90",
+      "index": 2,
+      "stepdown": 25.0,
+      "stepover": 16.0,
+      "allowance": 3.0,
+      "feed": 1500.0,
+      "rpm": 6000.0,
+      "stock_cell": 6.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_irb6700_wire_blank.stl"
+     },
+     "label": "Rough R20 setup 3 (table 240, tilt 50) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 270.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 4: table 270 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "tool": "R20",
+      "setups": "0,50; 180,50; 240,50; 270,50; 0,70; 90,70; 180,70; 300,70; 30,90; 240,90; 330,90",
+      "index": 3,
+      "stepdown": 25.0,
+      "stepover": 16.0,
+      "allowance": 3.0,
+      "feed": 1500.0,
+      "rpm": 6000.0,
+      "stock_cell": 6.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_irb6700_wire_blank.stl"
+     },
+     "label": "Rough R20 setup 4 (table 270, tilt 50) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 5: table 0 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "tool": "R20",
+      "setups": "0,50; 180,50; 240,50; 270,50; 0,70; 90,70; 180,70; 300,70; 30,90; 240,90; 330,90",
+      "index": 4,
+      "stepdown": 25.0,
+      "stepover": 16.0,
+      "allowance": 3.0,
+      "feed": 1500.0,
+      "rpm": 6000.0,
+      "stock_cell": 6.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_irb6700_wire_blank.stl"
+     },
+     "label": "Rough R20 setup 5 (table 0, tilt 70) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 90.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 6: table 90 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "tool": "R20",
+      "setups": "0,50; 180,50; 240,50; 270,50; 0,70; 90,70; 180,70; 300,70; 30,90; 240,90; 330,90",
+      "index": 5,
+      "stepdown": 25.0,
+      "stepover": 16.0,
+      "allowance": 3.0,
+      "feed": 1500.0,
+      "rpm": 6000.0,
+      "stock_cell": 6.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_irb6700_wire_blank.stl"
+     },
+     "label": "Rough R20 setup 6 (table 90, tilt 70) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 180.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 7: table 180 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "tool": "R20",
+      "setups": "0,50; 180,50; 240,50; 270,50; 0,70; 90,70; 180,70; 300,70; 30,90; 240,90; 330,90",
+      "index": 6,
+      "stepdown": 25.0,
+      "stepover": 16.0,
+      "allowance": 3.0,
+      "feed": 1500.0,
+      "rpm": 6000.0,
+      "stock_cell": 6.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_irb6700_wire_blank.stl"
+     },
+     "label": "Rough R20 setup 7 (table 180, tilt 70) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 300.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 8: table 300 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "tool": "R20",
+      "setups": "0,50; 180,50; 240,50; 270,50; 0,70; 90,70; 180,70; 300,70; 30,90; 240,90; 330,90",
+      "index": 7,
+      "stepdown": 25.0,
+      "stepover": 16.0,
+      "allowance": 3.0,
+      "feed": 1500.0,
+      "rpm": 6000.0,
+      "stock_cell": 6.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_irb6700_wire_blank.stl"
+     },
+     "label": "Rough R20 setup 8 (table 300, tilt 70) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 30.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 9: table 30 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "tool": "R20",
+      "setups": "0,50; 180,50; 240,50; 270,50; 0,70; 90,70; 180,70; 300,70; 30,90; 240,90; 330,90",
+      "index": 8,
+      "stepdown": 25.0,
+      "stepover": 16.0,
+      "allowance": 3.0,
+      "feed": 1500.0,
+      "rpm": 6000.0,
+      "stock_cell": 6.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_irb6700_wire_blank.stl"
+     },
+     "label": "Rough R20 setup 9 (table 30, tilt 90) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 240.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 10: table 240 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "tool": "R20",
+      "setups": "0,50; 180,50; 240,50; 270,50; 0,70; 90,70; 180,70; 300,70; 30,90; 240,90; 330,90",
+      "index": 9,
+      "stepdown": 25.0,
+      "stepover": 16.0,
+      "allowance": 3.0,
+      "feed": 1500.0,
+      "rpm": 6000.0,
+      "stock_cell": 6.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_irb6700_wire_blank.stl"
+     },
+     "label": "Rough R20 setup 10 (table 240, tilt 90) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 330.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 11: table 330 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "tool": "R20",
+      "setups": "0,50; 180,50; 240,50; 270,50; 0,70; 90,70; 180,70; 300,70; 30,90; 240,90; 330,90",
+      "index": 10,
+      "stepdown": 25.0,
+      "stepover": 16.0,
+      "allowance": 3.0,
+      "feed": 1500.0,
+      "rpm": 6000.0,
+      "stock_cell": 6.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_irb6700_wire_blank.stl"
+     },
+     "label": "Rough R20 setup 11 (table 330, tilt 90) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    }
+   ]
+  },
+  {
+   "name": "Finish",
+   "steps": [
+    {
+     "kind": "comment",
+     "params": {
+      "text": "Feeds and spindle speeds are EXAMPLE values"
+     },
+     "label": ""
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "B16"
+     },
+     "label": ""
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0,
+      "tilt": 0.0
+     },
+     "label": "Table 0 deg"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "field_cell": 4.0,
+      "field_max": 90.0,
+      "tool": "B16",
+      "stepover": 12.0,
+      "step": 6.0,
+      "allowance": 0.0,
+      "feed": 2000.0,
+      "rpm": 8000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "e1",
+      "region": "-1.000,166.000"
+     },
+     "label": "Finish B16 on the mesh (example feed) z -1-166 mm (table as E1)"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "field_cell": 4.0,
+      "field_max": 90.0,
+      "tool": "B16",
+      "stepover": 12.0,
+      "step": 6.0,
+      "allowance": 0.0,
+      "feed": 2000.0,
+      "rpm": 8000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "e1",
+      "region": "166.000,333.000"
+     },
+     "label": "Finish B16 on the mesh (example feed) z 166-333 mm (table as E1)"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "field_cell": 4.0,
+      "field_max": 90.0,
+      "tool": "B16",
+      "stepover": 12.0,
+      "step": 6.0,
+      "allowance": 0.0,
+      "feed": 2000.0,
+      "rpm": 8000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "e1",
+      "region": "333.000,500.000"
+     },
+     "label": "Finish B16 on the mesh (example feed) z 333-500 mm (table as E1)"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "field_cell": 4.0,
+      "field_max": 90.0,
+      "tool": "B16",
+      "stepover": 12.0,
+      "step": 6.0,
+      "allowance": 0.0,
+      "feed": 2000.0,
+      "rpm": 8000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "e1",
+      "region": "500.000,667.000"
+     },
+     "label": "Finish B16 on the mesh (example feed) z 500-667 mm (table as E1)"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "field_cell": 4.0,
+      "field_max": 90.0,
+      "tool": "B16",
+      "stepover": 12.0,
+      "step": 6.0,
+      "allowance": 0.0,
+      "feed": 2000.0,
+      "rpm": 8000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "e1",
+      "region": "667.000,834.000"
+     },
+     "label": "Finish B16 on the mesh (example feed) z 667-834 mm (table as E1)"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "field_cell": 4.0,
+      "field_max": 90.0,
+      "tool": "B16",
+      "stepover": 12.0,
+      "step": 6.0,
+      "allowance": 0.0,
+      "feed": 2000.0,
+      "rpm": 8000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "e1",
+      "region": "834.000,1001.000"
+     },
+     "label": "Finish B16 on the mesh (example feed) z 834-1001 mm (table as E1)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    }
+   ]
+  },
+  {
+   "name": "Detail",
+   "steps": [
+    {
+     "kind": "comment",
+     "params": {
+      "text": "Feeds and spindle speeds are EXAMPLE values"
+     },
+     "label": ""
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "TB2"
+     },
+     "label": ""
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0,
+      "tilt": 0.0
+     },
+     "label": "Table 0 deg"
+    },
+    {
+     "kind": "statue_rest",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "field_cell": 4.0,
+      "field_max": 90.0,
+      "tool": "TB2",
+      "previous_radius": 8.0,
+      "stepover": 2.5,
+      "step": 2.5,
+      "feed": 900.0,
+      "rpm": 14000.0,
+      "region": "860.000,1001.000",
+      "mode": "both",
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "min_length": 6.0,
+      "table": "e1"
+     },
+     "label": "Rest and pencil TB2 (example feed) (table as E1)"
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "V30"
+     },
+     "label": ""
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0,
+      "tilt": 0.0
+     },
+     "label": "Table 0 deg"
+    },
+    {
+     "kind": "statue_trace",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "irb6700_example",
+      "table_radius": 478.26,
+      "table_height": 40.0,
+      "field_cell": 4.0,
+      "field_max": 90.0,
+      "tool": "V30",
+      "step": 1.5,
+      "min_curvature": 0.08,
+      "min_length": 5.0,
+      "previous_radius": 8.0,
+      "region": "850.000,1001.000",
+      "feed": 600.0,
+      "rpm": 16000.0,
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "table": "e1"
+     },
+     "label": "Trace valleys V30 (example feed) (table as E1)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       30.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    }
+   ]
+  }
+ ]
+}

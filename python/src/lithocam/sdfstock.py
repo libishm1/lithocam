@@ -70,6 +70,28 @@ def _capsule(qx, qy, qz, a, b, r):
     return np.sqrt(rx * rx + (ry * ry + rz * rz)) - r
 
 
+def _chisel_sdf(qx, qy, qz, a, b, c, kind, w, sn, cs, L, teeth):
+    """Chisel solid relative to the tip: h along the axis a (tip to holder), xb along the blade b, xc across it."""
+    h = qx * a[0] + (qy * a[1] + qz * a[2])
+    xb = qx * b[0] + (qy * b[1] + qz * b[2])
+    xc = qx * c[0] + (qy * c[1] + qz * c[2])
+    cap = np.maximum(-h, h - L)
+    if kind == "point":
+        r = np.sqrt(xb * xb + xc * xc)
+        return np.maximum(r * cs - h * sn, cap)
+    side = np.abs(xc) * cs - h * sn
+    if kind == "flat":
+        db = np.abs(xb) - w / 2
+    elif kind == "tooth":
+        n = max(int(teeth), 1)
+        tw = w / (2 * n - 1)                             # equal teeth and gaps, a tooth at each end
+        k = np.clip(np.rint((xb + w / 2 - tw / 2) / (2 * tw)), 0, n - 1)
+        db = np.abs(xb - (-w / 2 + tw / 2 + 2 * tw * k)) - tw / 2
+    else:
+        raise ValueError("unknown chisel kind '{}': point, tooth or flat".format(kind))
+    return np.maximum(np.maximum(side, db), cap)
+
+
 def _clip_segment(a: np.ndarray, b: np.ndarray, lo: np.ndarray, hi: np.ndarray):
     """Part of segment ab inside the box [lo, hi] (slab clipping); None when outside."""
     d = b - a
@@ -192,7 +214,11 @@ class SdfStock:
         return self.origin, self.origin + self.cell * (np.array(self.shape) - 1)
 
     def _n_samples(self, dist: float) -> int:
-        return max(int(math.ceil(dist / (0.5 * self.cell))), 1) + 1
+        """Poses along a move of length dist: spacing <= cell/2 (to 1e-9 of a step). The 1e-9 keeps the count from
+        jumping when dist is a whole number of half cells and a roundoff of 1e-13 mm lands it just above (a 37 mm
+        move on a 2 mm grid got 38 or 39 poses from a 1e-16 change of the tool axis, which moved the stock by up to
+        0.49 mm before 2026-11-17)."""
+        return max(int(math.ceil(dist / (0.5 * self.cell) - 1e-9)), 1) + 1
 
     # ------------------------------------------------------------ tools
     def cut_ball(self, p0, p1, r: float) -> float:
@@ -272,6 +298,38 @@ class SdfStock:
                 pb = a + (b - a) * ((i + 1) / k)
                 total += self._cut(np.minimum(pa, pb) - r, np.maximum(pa, pb) + r,
                                    lambda x, y, z, pa=pa, pb=pb: _capsule(x, y, z, pa, pb, r))
+        return total
+
+    def cut_chisel(self, p0, p1, axis0, blade0, kind: str, width: float, half_angle_deg: float, length: float,
+                   teeth: int = 0, axis1=None, blade1=None) -> float:
+        """One chisel move: the tip goes p0 -> p1 with the axis (tip to holder) and the blade edge direction
+        interpolated from (axis0, blade0) to (axis1, blade1). Shapes (lithocam.chisel): "point" a cone of
+        half_angle_deg about the axis; "flat" a wedge, its edge `width` long along the blade direction, the faces at
+        +-half_angle_deg from the axis; "tooth" the flat wedge cut into `teeth` teeth of equal tooth and gap width.
+        `length`: the cutting part along the axis. Poses are sampled at spacing <= cell/2 (approximation); the tool
+        distances are plane-distance bounds (exact on the faces, conservative off them)."""
+        p0, p1 = _v3(p0), _v3(p1)
+        n = self._n_samples(float(np.linalg.norm(p1 - p0)))
+        tips = p0 + np.linspace(0, 1, n)[:, None] * (p1 - p0)
+        axes = self._blend_axes(axis0, axis1, n)
+        blades = self._blend_axes(blade0, blade1, n)
+        th = math.radians(float(half_angle_deg))
+        sn, cs, tn = math.sin(th), math.cos(th), math.tan(th)
+        w = float(width)
+        L = float(length)
+        total = 0.0
+        for tip, a, b in zip(tips, axes, blades):
+            b = b - a * float(b @ a)                     # the blade across the axis
+            nb = float(np.linalg.norm(b))
+            if nb < 1e-12:
+                raise ValueError("chisel blade direction is along the axis")
+            b = b / nb
+            c = np.cross(a, b)
+            half = (w / 2 if kind != "point" else 0.0) + L * tn
+            corners = [tip + a * h + b * sb + c * sc for h in (0.0, L) for sb in (-half, half) for sc in (-half, half)]
+            lo, hi = np.min(corners, axis=0), np.max(corners, axis=0)
+            total += self._cut(lo, hi, lambda x, y, z, tip=tip, a=a, b=b, c=c: _chisel_sdf(
+                x - tip[0], y - tip[1], z - tip[2], a, b, c, kind, w, sn, cs, L, int(teeth)))
         return total
 
     def cut_path(self, kind: str, poses, active: Optional[Sequence[bool]] = None, **dims) -> float:

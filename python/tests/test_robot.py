@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 
 import pytest
+from needs_core import needs_core  # noqa: E402
 
 np = pytest.importorskip("numpy")
 robot = pytest.importorskip("lithocam.robot", reason="tesseract-robotics not installed", exc_type=ImportError)
@@ -42,7 +43,11 @@ def test_verified_ik_round_trip(name, ur, kr):
     rng = np.random.default_rng(11)
     found = 0
     for _ in range(60):
-        q = cell.limits[:, 0] * 0.8 + rng.random(6) * (cell.limits[:, 1] - cell.limits[:, 0]) * 0.8
+        # The inner 80 % of each range. The old sampler (0.8 * lower + 0.8 * span * u) scaled from zero and left a
+        # range that does not straddle zero: KR120 A2 is -140/-5 deg (KUKA Typenuebersicht RR/DE/10/0416, PDF page 3, column 21 'KR QUANTEC pro', 120 kg row;
+        # tests/data/robot_corrections.csv), so it sampled A2 up to -4 deg.
+        lo, hi = cell.limits[:, 0], cell.limits[:, 1]
+        q = lo + (0.1 + 0.8 * rng.random(6)) * (hi - lo)
         T = cell.fk(q)
         sols = cell.ik(T, q)
         found += bool(sols)
@@ -50,6 +55,18 @@ def test_verified_ik_round_trip(name, ur, kr):
             assert np.linalg.norm(cell.fk(s) - T) < 1e-6
             assert cell.within_limits(s)
     assert found == 60
+    # Each joint pinned at either end of its range, the others mid-range: 12 poses on the range boundary.
+    mid = 0.5 * (lo + hi)
+    for j in range(6):
+        for v in (lo[j], hi[j]):
+            q = mid.copy()
+            q[j] = v
+            T = cell.fk(q)
+            sols = cell.ik(T, q)
+            assert sols, (name, j, np.degrees(v))
+            for s in sols:
+                assert np.linalg.norm(cell.fk(s) - T) < 1e-6
+                assert cell.within_limits(s)
 
 
 def test_wire_target_puts_the_wire_on_the_kerf_offset_line():
@@ -66,7 +83,13 @@ def test_wire_target_puts_the_wire_on_the_kerf_offset_line():
 def test_twisted_column_fully_reachable_on_both_robots(ur, kr):
     rep = robot.load_ruled_json(str(DATA / "ruled_json" / "twisted_column.json"))
     assert robot.wire_reach(ur, rep, (0.5, -0.3, 0.0), bow_depth=0.25).fraction == 1.0
-    assert robot.wire_reach(kr, rep, (1.4, -0.5, 0.0), bow_depth=0.6).fraction == 1.0
+    # The column stands on a 0.2 m table for the KR120. Its maker A2 range -140/-5 deg (was -155/+35;
+    # KUKA Typenuebersicht RR/DE/10/0416, PDF page 3, column 21 'KR QUANTEC pro', 120 kg row) keeps the upper arm above horizontal:
+    # on the floor (z = 0, the placement before the 2026-11-25 correction) 89 % of the rulings are in reach.
+    assert robot.wire_reach(kr, rep, (1.4, -0.5, 0.2), bow_depth=0.6).fraction == 1.0
+    # The loss from the corrected A2 range, kept visible: on the floor 41 of 46 rulings (0.89) are in reach.
+    floor = robot.wire_reach(kr, rep, (1.4, -0.5, 0.0), bow_depth=0.6).fraction
+    assert floor < 1.0 and floor == pytest.approx(41 / 46, abs=0.03)
 
 
 def test_part_far_out_of_reach_is_unreachable(ur):
@@ -74,6 +97,7 @@ def test_part_far_out_of_reach_is_unreachable(ur):
     assert robot.wire_reach(ur, rep, (5.0, 0.0, 0.0)).fraction == 0.0
 
 
+@needs_core
 def test_wire_face_path_is_continuous_and_exact(ur, kr):
     """Sweeping one twisted-column side: every configuration reproduces its target; joint steps stay small."""
     rep = robot.load_ruled_json(str(DATA / "ruled_json" / "twisted_column.json"))
@@ -111,14 +135,19 @@ def test_turntable_brings_the_far_side_into_reach(ur):
 def test_track_extends_the_kr120(kr):
     """A part 3.6 m out is beyond the fixed KR120; on a 0..3 m track it is reachable."""
     rep = robot.load_ruled_json(str(DATA / "ruled_json" / "twisted_column.json"))
-    far = robot.Positioners(table_center=(3.6, -0.15, 0.0))
+    # Table 0.2 m high at y = -0.3 (was z = 0, y = -0.15). With the maker A2 range -140/-5 deg (was -155/+35;
+    # KUKA Typenuebersicht RR/DE/10/0416, PDF page 3, column 21 'KR QUANTEC pro', 120 kg row) the floor-level part reaches 89 % from the track.
+    # The table also moved in y: at y = -0.15 the 0.2 m table alone reaches 97.8 % (45 of 46 rulings); at y = -0.3
+    # every ruling is in reach from some track position.
+    far = robot.Positioners(table_center=(3.6, -0.3, 0.2))
     assert robot.wire_reach_ext(kr, rep, (0.0, 0.0, 0.0), far, bow_depth=0.6).fraction == 0.0
-    track = robot.Positioners(track=(0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0), table_center=(3.6, -0.15, 0.0))
+    track = robot.Positioners(track=(0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0), table_center=(3.6, -0.3, 0.2))
     got = robot.wire_reach_ext(kr, rep, (0.0, 0.0, 0.0), track, bow_depth=0.6)
     assert got.fraction == 1.0
     assert all(c[0] > 0 for c in got.choices)
 
 
+@needs_core
 def test_collision_checking_rejects_paths_through_the_part():
     """Without obstacles the UR10e path over the twisted column's face 1 runs the arm through the column; with the
     column (its STL) and a table in the scene and the turntable turning the face to the robot, every ruling is solved

@@ -8,10 +8,13 @@ from pathlib import Path
 
 import pytest
 
+from cable_example import EXAMPLE_CABLE, example_cable  # noqa: E402,F401
+
 np = pytest.importorskip("numpy")
 from lithocam import cell_io, post  # noqa: E402
 from lithocam.studio import program, spindles  # noqa: E402
 from lithocam.studio.kinematics import load_urdf, rotation_error  # noqa: E402
+from needs_core import needs_core  # noqa: E402
 
 CELLS = Path(__file__).resolve().parents[2] / "cells"
 # ABB IRB 6700 product specification, 200/2.60 variant (the xacro's limits equal it): range deg, speed deg/s
@@ -184,6 +187,7 @@ def test_program_simulates_posts_rapid_and_reads_back(tmp_path):
     stl = tmp_path / "dome.stl"
     _dome(stl)
     s = api.Session("irb6700", material="granite")
+    example_cable(s)        # EXAMPLE cable data (tests/cable_example.py)
     s.load_part(stl, stock_margin=3.0)
     s.set_work_frame([1.6, 0.0, 0.3])
     home = np.degrees(program.HOME["irb6700"]).tolist()
@@ -195,16 +199,17 @@ def test_program_simulates_posts_rapid_and_reads_back(tmp_path):
     p.add("movej", target="approach")
     r = s.simulate("Main")
     assert r.ok, r.summary() + "\n" + "\n".join(r.messages)
-    text = s.post("Main", "rapid")
+    text = s.post("Main", "rapid", collisions=False, allow_no_collisions=True, allow_unknown_payload=True)
     assert "MODULE" in text and "MoveAbsJ" in text and "MoveL" in text
     with pytest.raises(api.ApiError, match="another controller"):
-        s.post("Main", "krl")
+        s.post("Main", "krl", collisions=False, allow_no_collisions=True)
     # read-back: the joints in the RAPID text are the joints of the simulated expansion
     qs = [rec.data["q"] for rec in r.expansion.records if rec.kind in ("movej", "movel")]
     back = post.joint_targets(text, "rapid")
     assert len(back) == len(qs) and np.allclose(back, qs, atol=1e-5)
     f = s.save(tmp_path / "st.lcs.json")
     s2 = api.Session.open(f)
+    example_cable(s2)        # EXAMPLE cable data (tests/cable_example.py)
     assert s2.station.robot == "irb6700" and s2.simulate("Main").samples == r.samples
 
 
@@ -214,6 +219,7 @@ def _e1_station():
                                       "e1_speed_deg_s": 30, "e1_max_step_deg": 10})
 
 
+@needs_core
 def test_turntable_as_e1_posts_rapid_extax_and_reads_back():
     st = _e1_station()
     mode, errs, warns = program.check_table(program.Station(robot="irb6700", turntable={

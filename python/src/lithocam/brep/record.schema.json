@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "lithocam.brep.record/1",
+  "title": "lithocam B-rep body record",
+  "description": "A B-rep document as plain data (docs/BREP_WORKER.md). Lengths in mm. Ids are 0-based indices into the lists. This schema uses only type, required, properties, items and enum, so lithocam.brep.record.check can test it without a schema library.",
+  "type": "object",
+  "required": ["schema", "version", "units", "vertices", "edges", "faces", "shells", "solids", "free", "bodies", "notes"],
+  "properties": {
+    "schema": {"type": "string", "enum": ["lithocam.brep.record"]},
+    "version": {"type": "integer", "enum": [1]},
+    "units": {"type": "string", "enum": ["mm"]},
+    "notes": {"type": "array", "items": {"type": "string"}},
+    "vertices": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "point", "tolerance"],
+        "properties": {
+          "id": {"type": "integer"},
+          "point": {"type": "array", "items": {"type": "number"}},
+          "tolerance": {"type": "number"}
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "curve", "t_range", "vertices", "degenerated", "tolerance"],
+        "properties": {
+          "id": {"type": "integer"},
+          "curve": {"type": ["object", "null"], "required": ["kind", "t_range"],
+                    "properties": {"kind": {"type": "string",
+                                            "enum": ["line", "circle", "ellipse", "bspline", "bezier"]}}},
+          "t_range": {"type": "array", "items": {"type": "number"}},
+          "vertices": {"type": "array", "items": {"type": ["integer", "null"]}},
+          "vertex_order": {"type": "array", "items": {"type": "string", "enum": ["forward", "reversed"]}},
+          "degenerated": {"type": "boolean"},
+          "tolerance": {"type": "number"}
+        }
+      }
+    },
+    "faces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "surface", "orientation", "tolerance", "loops"],
+        "properties": {
+          "id": {"type": "integer"},
+          "surface": {"type": "object", "required": ["kind"],
+                      "properties": {"kind": {"type": "string",
+                                              "enum": ["plane", "cylinder", "cone", "sphere", "torus", "extrusion",
+                                                       "revolution", "offset", "bspline", "bezier"]}}},
+          "orientation": {"type": "string", "enum": ["forward", "reversed"]},
+          "tolerance": {"type": "number"},
+          "natural_restriction": {"type": "boolean"},
+          "loops": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["outer", "edges"],
+              "properties": {
+                "outer": {"type": "boolean"},
+                "edges": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["edge", "orientation", "pcurve", "t_range"],
+                    "properties": {
+                      "edge": {"type": "integer"},
+                      "orientation": {"type": "string", "enum": ["forward", "reversed"]},
+                      "pcurve": {"type": "object", "required": ["kind"],
+                                 "properties": {"kind": {"type": "string",
+                                                         "enum": ["line2d", "circle2d", "ellipse2d", "bspline2d",
+                                                                  "bezier2d"]}}},
+                      "t_range": {"type": "array", "items": {"type": "number"}}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "shells": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "closed", "faces"],
+        "properties": {
+          "id": {"type": "integer"},
+          "closed": {"type": "boolean"},
+          "faces": {"type": "array", "items": {"type": "object", "required": ["face", "orientation"],
+                                               "properties": {"face": {"type": "integer"},
+                                                              "orientation": {"type": "string",
+                                                                              "enum": ["forward", "reversed"]}}}}
+        }
+      }
+    },
+    "solids": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "shells"],
+        "properties": {
+          "id": {"type": "integer"},
+          "shells": {"type": "array", "items": {"type": "object", "required": ["shell", "orientation"]}}
+        }
+      }
+    },
+    "free": {
+      "type": "object",
+      "required": ["shells", "faces"],
+      "properties": {"shells": {"type": "array", "items": {"type": "integer"}},
+                     "faces": {"type": "array", "items": {"type": "integer"}}}
+    },
+    "bodies": {
+      "type": "array",
+      "items": {"type": "object", "required": ["id", "kind", "faces"],
+                "properties": {"kind": {"type": "string", "enum": ["solid", "shell", "sheet"]}}}
+    }
+  }
+}

@@ -48,15 +48,17 @@ _ALIAS = {a.replace(" ", "_"): n for n, (_, _, _, al) in _DEFS.items() for a in 
 _UNIT = {"youngs_modulus": "GPa", "density": "kg/m3", "specific_cutting_energy": "J/mm3",
          "specific_cutting_force": "N/mm2", "tensile_strength": "MPa", "compressive_strength": "MPa",
          "flexural_strength": "MPa", "wire_tension": "N", "wire_speed": "m/s", "g_ratio": "mm3/mm3",
-         "wear_per_area": "mm/m2"}
+         "wear_per_area": "mm/m2", "specific_energy_wire_net": "J/mm3", "specific_energy_wire_gross": "J/mm3"}
+# wire energy: the net quantity is the one for forces, the gross one for motor power only (materials_mechanics)
 _CONSERVATIVE = {"specific_cutting_energy": "high", "specific_cutting_force": "high", "force_ratio": "high",
-                 "wear_per_area": "high", "wear_ratio": "low", "g_ratio": "low"}
+                 "wear_per_area": "high", "wear_ratio": "low", "g_ratio": "low",
+                 "specific_energy_wire_net": "high", "specific_energy_wire_gross": "high"}
 # the quantity names materials_mechanics rows must use for the wear model (docs/MATERIALS.md)
 WEAR_QUANTITIES = ("g_ratio", "wear_per_area")
 MECH_QUANTITIES = ["youngs_modulus", "poissons_ratio", "density", "tensile_strength", "compressive_strength",
                    "flexural_strength", "specific_cutting_energy", "specific_cutting_force", "sawing_rate",
                    "wire_tension", "wire_speed", "bead_normal_force", "bead_tangential_force", "force_ratio",
-                   "g_ratio", "wear_per_area"]
+                   "g_ratio", "wear_per_area", "specific_energy_wire_net", "specific_energy_wire_gross"]
 CUT_QUANTITIES = ["surface_speed", "rpm", "feed", "plunge_feed", "chip_load", "depth", "water", "cut_rate",
                   "tension"]
 GRIT_TOOL = "polishing_pad"
@@ -443,6 +445,8 @@ def feed_limit(tool, material, engagement, rpm: float, spindle=None, robot: Opti
     elif A:
         miss = [n for n, v in (("specific cutting energy (sourced row or constants['specific_energy'])", u),
                                ("spindle power_w", sp_power), ("tool diameter", vc)) if not v]
+        if not u and mat is not None and (mat.rows("specific_energy_wire_net") or mat.rows("specific_energy_wire_gross")):
+            miss.append("the wire sawing energy rows of this material are not a milling energy and are not used")
         out.skipped.append(("power", "; ".join(miss)))
     # ---- chip load (wood) and sourced feed range
     cl = _constant(constants, None, "chip_load")

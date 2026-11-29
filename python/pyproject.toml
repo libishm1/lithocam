@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lithocam"
-version = "0.0.1"
+version = "0.1.0a1"
 description = "Verified CAM building blocks for stone: kerf, scallop, and stone feature input from quiddity"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -13,25 +13,49 @@ classifiers = ["License :: OSI Approved :: Apache Software License", "Programmin
 
 [project.optional-dependencies]
 # quiddity's wheel needs Python 3.11+. On older Pythons (Rhino 8) point LITHOCAM_QUIDDITY at the quiddity executable.
-features = ["quiddity>=0.4.9; python_version >= '3.11'"]
-test = ["pytest>=7"]
+# The stone layer is recorded against quiddity 0.4.9. quiddity 0.6.0 reports a new family (fillet_chains) that
+# lithocam keeps as `unmapped`; mapping it is open, so the tested version is pinned.
+features = ["quiddity==0.4.9; python_version >= '3.11'"]
+# ruckig (MIT) is the independent oracle in tests/test_timelaw_ruckig.py; test-only, not vendored.
+test = ["pytest>=7", "ruckig>=0.14"]
 # lithocam.ruled reads B-reps with OpenCascade (OCP bindings, Apache-2.0; OCCT is LGPL-2.1 with exception).
 ruled = ["cadquery-ocp>=7.7"]
+# lithocam.brep: the B-rep worker's first backend (the same OCP). Install it in the separate modelling environment
+# that LITHOCAM_MODEL_PYTHON names, or here; the worker process loads it, the studio never does (docs/BREP_WORKER.md).
+brep = ["cadquery-ocp>=7.7", "numpy"]
 # lithocam.robot: robot cells (cells/) in Tesseract.
 robot = ["tesseract-robotics>=0.35", "numpy"]
 # lithocam.meshsim: mesh stock removal with Manifold (Apache-2.0); needs `ruled` too.
 mesh = ["manifold3d>=3.0", "numpy"]
 # lithocam studio (Qt for Python, LGPL-3.0). Needs the _lithocam core from bindings/.
 studio = ["PySide6>=6.6", "numpy"]
+# lithocam.gpu: optional float32 GPU kernels with NVIDIA Warp (Apache-2.0); the CPU code stays the reference (docs/GPU.md).
+gpu = ["warp-lang>=1.19", "numpy"]
 
 [project.scripts]
 lithocam-features = "lithocam.features:main"
+# cross-platform studio launcher: finds the core, prints branch, commit and core path, starts the studio (docs/PLATFORMS.md)
+lithocam-studio = "lithocam.launcher:main"
 
 [project.gui-scripts]
-lithocam-studio = "lithocam.studio.app:main"
+# the same launcher without a console window (Windows); its messages are then not visible, so diagnose with lithocam-studio
+lithocam-studio-gui = "lithocam.launcher:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# Hershey single-stroke font data and its notice (lithocam/drawing/data/HERSHEY_NOTICE.txt)
+"lithocam.drawing" = ["data/*.jhf", "data/*.txt"]
+# plug-in posts (Apache-2.0, ros-industrial-attic/robodk_postprocessors), loaded as data: vendor/NOTICE
+"lithocam.posts_compat" = ["vendor/*.py", "vendor/LICENSE", "vendor/NOTICE", "vendor/README.md"]
+# robot library descriptors and their schema (the robots themselves are fetched on demand, lithocam.robotlib)
+"lithocam.robotlib" = ["schema.json", "descriptors/*.json"]
+# user-defined end effectors: the file schema and the shipped tools exported to it (lithocam.endeffector)
+"lithocam.endeffector" = ["schema.json", "library/*.json"]
+"lithocam" = ["controller_profiles.json"]
+# the plain-data body record schema of the B-rep worker (lithocam.brep.record, docs/BREP_WORKER.md)
+"lithocam.brep" = ["record.schema.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

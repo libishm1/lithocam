@@ -3,10 +3,12 @@ import math
 import os
 import time
 
-import manifold3d as mf
 import numpy as np
+import pytest
 
-from lithocam.sdfstock import SdfStock
+mf = pytest.importorskip("manifold3d")
+
+from lithocam.sdfstock import SdfStock  # noqa: E402
 
 LO, HI = (0.0, 0.0, 0.0), (40.0, 30.0, 20.0)
 BOX_V = 40.0 * 30.0 * 20.0

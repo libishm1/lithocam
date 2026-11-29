@@ -16,7 +16,7 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 
-from .core import lc
+from .core import cut_passes, cut_passes_arrays, drop_grid, lc, zigzag_arrays  # noqa: F401
 
 Move = Tuple[str, np.ndarray]
 
@@ -138,8 +138,10 @@ def _params(tol: float, floor: float, radius: float):
 
 def _zigzag(tool, mesh, rect, stepover, tol, floor) -> List[np.ndarray]:
     cutter = lc.cutter_of(tool)
-    passes = lc.zigzag(cutter, mesh, rect[0], rect[1], rect[2], rect[3], stepover, _params(tol, floor, cutter.radius))
-    return [np.array([[c.x, c.y, c.z if c.contact else floor] for c in ps]) for ps in passes if len(ps)]
+    passes = zigzag_arrays(cutter, mesh, rect[0], rect[1], rect[2], rect[3], stepover, _params(tol, floor, cutter.radius))
+    # a point without contact already carries the floor (PathParams.floor) as its z
+    return [np.where(A[:, 3:4] > 0, A[:, :3], np.column_stack([A[:, :2], np.full(len(A), floor)]))
+            for A in passes if len(A)]
 
 
 ENTRY_HEIGHT = 2.0   # mm above the pass start where the plunge at plunge feed begins
@@ -304,13 +306,18 @@ MAX_FEED_TURN = 5.0       # deg: largest tool-axis turn over one merged feed seg
 
 
 def simplify(moves: List[Move], tol: float, ang_tol_deg: float = 0.5,
-             max_segment: float = MAX_FEED_SEGMENT, max_turn_deg: float = MAX_FEED_TURN) -> List[Move]:
+             max_segment: float = MAX_FEED_SEGMENT, max_turn_deg: float = MAX_FEED_TURN,
+             centre_offset: float = 0.0) -> List[Move]:
     """Drop feed points that lie within `tol` (mm) of the straight line between their kept neighbours, with the
     tool axis within `ang_tol_deg` (Douglas-Peucker per feed run). Rapids, plunges and run ends are kept, so the
     posted path stays within the step tolerance of the computed CL path. A merged segment is split (at its middle
     point) while longer than `max_segment` mm or while the tool axis turns more than `max_turn_deg` over it: the
     planner solves IK per kept point and treats a joint jump of more than 10 deg inside a cut as a break, and a
-    robot's joints turn that far over a few hundred mm of straight line or a large axis turn."""
+    robot's joints turn that far over a few hundred mm of straight line or a large axis turn.
+
+    centre_offset > 0 (mm, 5-axis moves with an axis): the distance is measured at the point that far up the axis
+    from the tip (the ball centre), not at the tip: on a tilted ball the tip may stay on the line while the ball
+    centre leaves it (statue.chord_deviation)."""
     out: List[Move] = []
     run: List[Move] = []
 
@@ -346,6 +353,8 @@ def simplify(moves: List[Move], tol: float, ang_tol_deg: float = 0.5,
             return
         P = np.array([m[1] for m in run], dtype=float)
         A = np.array([m[2] for m in run], dtype=float) if len(run[0]) > 2 else None
+        if A is not None and centre_offset > 0:
+            P = P + float(centre_offset) * A
         keep = np.zeros(len(P), bool)
         keep[0] = keep[-1] = True
         stack = [(0, len(P) - 1)]
@@ -768,7 +777,9 @@ class _Field:
         self.cell = cell
         self.xs = self.lo[0] - m + cell * np.arange(int(math.ceil((self.hi[0] - self.lo[0] + 2 * m) / cell)) + 1)
         self.ys = self.lo[1] - m + cell * np.arange(int(math.ceil((self.hi[1] - self.lo[1] + 2 * m) / cell)) + 1)
-        self.H = np.array([[self(x, y) for x in self.xs] for y in self.ys])
+        # one native call over the grid (equal bit for bit to calling self at every sample)
+        Z = drop_grid(self.cutter, self.mesh, self.xs, self.ys)
+        self.H = np.where(np.isfinite(Z), Z + self.a, -math.inf)
         self._slope = None
 
     def __call__(self, x, y) -> float:
@@ -1055,15 +1066,14 @@ def steep_shallow_paths(tris, mesh, tool, stock, threshold_deg=40.0, overlap=1.0
     R = tool.diameter / 2
     lo, hi = fld.lo, fld.hi
     poly = parse_boundary(boundary)
-    passes = lc.zigzag(fld.cutter, mesh, *boundary_rect(_part_rect(lo, hi, R), poly), max(stepover, 0.05),
-                       _params(tolerance, lo[2], fld.cutter.radius))
+    passes = zigzag_arrays(fld.cutter, mesh, *boundary_rect(_part_rect(lo, hi, R), poly), max(stepover, 0.05),
+                           _params(tolerance, lo[2], fld.cutter.radius))
     ra = []
-    for ps in passes:
-        if not len(ps):
+    for A in passes:
+        if not len(A):
             continue
-        P = np.array([[c.x, c.y, c.z + fld.a] for c in ps])
-        contact = np.array([bool(c.contact) for c in ps])
-        ra += _runs(P, contact & fld.lookup(shallow, P[:, 0], P[:, 1]))
+        P = np.column_stack([A[:, 0], A[:, 1], A[:, 2] + fld.a])
+        ra += _runs(P, (A[:, 3] > 0) & fld.lookup(shallow, P[:, 0], P[:, 1]))
     return _clip_runs(wl, poly), _clip_runs(ra, poly)
 
 
@@ -1078,8 +1088,16 @@ def steep_shallow(tris, mesh, tool, stock, threshold_deg=40.0, overlap=1.0, step
     return _link(wl + ra, stock["zmax"] + clearance)
 
 
+def slice_passes(tris, mesh, tool, stock, clearance=20.0, **kw) -> List[Move]:
+    """Plane-slice passes on any mesh (lithocam.meshslice): walls, overhangs and scans for polishing, grinding and
+    sanding; the tool axis along the surface normal leaned back by `lead`."""
+    from .. import meshslice
+    return meshslice.tool_moves(np.asarray(tris, float).reshape(-1, 3, 3), clear_z=stock["zmax"] + clearance,
+                                entry_height=ENTRY_HEIGHT, **kw)
+
+
 GENERATORS = {"raster": raster, "rough_plane": rough_plane, "face": face, "surfacing5": surfacing5,
-              "waterline": waterline, "steep_shallow": steep_shallow}
+              "waterline": waterline, "steep_shallow": steep_shallow, "slice_passes": slice_passes}
 
 
 def path_length(moves: List[Move]) -> Tuple[float, float]:
@@ -1100,15 +1118,13 @@ def zmap_check(tris, mesh, tool, moves: List[Move], stock, cell: float = 1.0):
     passes, cur = [], []
     for k, p, *_ in moves:
         if k in ("feed", "plunge"):
-            c = lc.CLPoint()
-            c.x, c.y, c.z, c.contact = float(p[0]), float(p[1]), float(p[2]), True
-            cur.append(c)
+            cur.append((float(p[0]), float(p[1]), float(p[2])))
         elif cur:
-            passes.append(cur)
+            passes.append(np.array(cur, dtype=float))
             cur = []
     if cur:
-        passes.append(cur)
-    lc.cut_passes(zm, lc.cutter_of(tool), passes)
+        passes.append(np.array(cur, dtype=float))
+    cut_passes_arrays(zm, lc.cutter_of(tool), passes)
     target = lc.target_heights(mesh, zm)
     lo, hi = tris.reshape(-1, 3).min(0), tris.reshape(-1, 3).max(0)
     return lc.deviation(zm, target, lo[0], hi[0], lo[1], hi[1]), zm
@@ -1117,3 +1133,6 @@ def zmap_check(tris, mesh, tool, moves: List[Move], stock, cell: float = 1.0):
 # The hole cycles, rest machining, pencil and adaptive raster live in ops.py and register themselves here. Imported
 # last: ops imports this module, and when ops is imported first it updates GENERATORS itself.
 from . import ops as _ops  # noqa: E402,F401
+from . import statue_ops as _statue_ops  # noqa: E402,F401  (statue on a turntable: lithocam.statue)
+from . import draw_ops as _draw_ops  # noqa: E402,F401  (pen drawing and chiselling on a surface: docs/DRAWING.md)
+from . import stone_ops as _stone_ops  # noqa: E402,F401  (pointing, edge rules: docs/POINTING.md, docs/EDGE_RULES.md)

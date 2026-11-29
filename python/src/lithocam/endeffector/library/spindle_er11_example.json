@@ -1,0 +1,121 @@
+{
+ "schema": "lithocam.end_effector/1",
+ "id": "spindle_er11_example",
+ "name": "Light electrospindle, ER11 (example size, UR10e)",
+ "kind": "spindle",
+ "units": {
+  "length": "mm",
+  "angle": "deg",
+  "mass": "kg"
+ },
+ "source": "exported from lithocam.studio.spindles.PRESETS['ur10e_example'] (example)",
+ "bodies": [
+  {
+   "name": "plate",
+   "shape": "cylinder",
+   "diameter": 80.0,
+   "length": 12.0,
+   "origin": {
+    "xyz": [
+     0.0,
+     0.0,
+     6.0
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid"
+  },
+  {
+   "name": "body",
+   "shape": "cylinder",
+   "diameter": 62.0,
+   "length": 170.0,
+   "origin": {
+    "xyz": [
+     0.0,
+     0.0,
+     97.0
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid"
+  },
+  {
+   "name": "nose",
+   "shape": "cylinder",
+   "diameter": 22.0,
+   "length": 20.0,
+   "origin": {
+    "xyz": [
+     0.0,
+     0.0,
+     192.0
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid"
+  }
+ ],
+ "tcp": [
+  {
+   "name": "collet_face",
+   "origin": {
+    "xyz": [
+     0.0,
+     0.0,
+     202.0
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "note": "the cutter tip is this frame plus the tool's stickout along z"
+  }
+ ],
+ "spindle": {
+  "collet_frame": {
+   "xyz": [
+    0.0,
+    0.0,
+    202.0
+   ],
+   "rpy": [
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "collet": "ER11",
+  "max_collet_mm": 7.0,
+  "min_rpm": null,
+  "max_rpm": null,
+  "stickout_min_mm": null,
+  "stickout_max_mm": null,
+  "control": "digital out on / analog speed (set per cell)"
+ },
+ "mass": {
+  "total_kg": null,
+  "cog_mm": null,
+  "density_kg_m3": null,
+  "source": "the preset's stated values"
+ },
+ "io": {
+  "requires": [
+   "spindle"
+  ]
+ }
+}

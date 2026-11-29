@@ -11,9 +11,9 @@
   <link name="link_6"><collision><origin xyz="0.06 0 0" rpy="0 1.5707963267948966 0"/><geometry><cylinder radius="0.13" length="0.12"/></geometry></collision><visual><origin xyz="0.06 0 0" rpy="0 1.5707963267948966 0"/><geometry><cylinder radius="0.13" length="0.12"/></geometry></visual></link>
   <link name="flange"></link>
   <link name="tool0"></link>
-  <joint name="joint_a1" type="revolute"><parent link="base_link"/><child link="link_1"/><origin xyz="0 0 1.045" rpy="0 0 0"/><axis xyz="0 0 -1"/><limit effort="0" lower="-3.228859" upper="3.228859" velocity="1.570796"/></joint>
-  <joint name="joint_a2" type="revolute"><parent link="link_1"/><child link="link_2"/><origin xyz="0.5 0 0" rpy="0 0 0"/><axis xyz="0 1 0"/><limit effort="0" lower="-2.268928" upper="0.349066" velocity="1.396263"/></joint>
-  <joint name="joint_a3" type="revolute"><parent link="link_2"/><child link="link_3"/><origin xyz="1.3 0 0" rpy="0 0 0"/><axis xyz="0 1 0"/><limit effort="0" lower="-1.745329" upper="2.513274" velocity="1.308997"/></joint>
+  <joint name="joint_a1" type="revolute"><parent link="base_link"/><child link="link_1"/><origin xyz="0 0 1.045" rpy="0 0 0"/><axis xyz="0 0 -1"/><limit effort="0" lower="-3.228859" upper="3.228859" velocity="0.785398"/></joint>
+  <joint name="joint_a2" type="revolute"><parent link="link_1"/><child link="link_2"/><origin xyz="0.5 0 0" rpy="0 0 0"/><axis xyz="0 1 0"/><limit effort="0" lower="-2.268928" upper="0.349066" velocity="0.785398"/></joint>
+  <joint name="joint_a3" type="revolute"><parent link="link_2"/><child link="link_3"/><origin xyz="1.3 0 0" rpy="0 0 0"/><axis xyz="0 1 0"/><limit effort="0" lower="-1.745329" upper="2.513274" velocity="0.785398"/></joint>
   <joint name="joint_a4" type="revolute"><parent link="link_3"/><child link="link_4"/><origin xyz="1.025 0 0.055" rpy="0 0 0"/><axis xyz="-1 0 0"/><limit effort="0" lower="-6.108652" upper="6.108652" velocity="1.570796"/></joint>
   <joint name="joint_a5" type="revolute"><parent link="link_4"/><child link="link_5"/><origin xyz="0 0 0" rpy="0 0 0"/><axis xyz="0 1 0"/><limit effort="0" lower="-2.094395" upper="2.094395" velocity="1.448623"/></joint>
   <joint name="joint_a6" type="revolute"><parent link="link_5"/><child link="link_6"/><origin xyz="0 0 0" rpy="0 0 0"/><axis xyz="-1 0 0"/><limit effort="0" lower="-6.108652" upper="6.108652" velocity="2.268928"/></joint>
@@ -33,4 +33,6 @@
   <joint name="tool0-wiresaw_pulley_b" type="fixed"><parent link="tool0"/><child link="wiresaw_pulley_b"/><origin xyz="0 0 0" rpy="0 0 0"/></joint>
   <link name="wiresaw_motor"><visual><origin xyz="-0.2 0 0.2" rpy="0 0 0"/><geometry><box size="0.16 0.16 0.2"/></geometry></visual><collision><origin xyz="-0.2 0 0.2" rpy="0 0 0"/><geometry><box size="0.16 0.16 0.2"/></geometry></collision></link>
   <joint name="tool0-wiresaw_motor" type="fixed"><parent link="tool0"/><child link="wiresaw_motor"/><origin xyz="0 0 0" rpy="0 0 0"/></joint>
+  <link name="wiresaw_wire"><visual><origin xyz="0 0 0.6" rpy="0 1.5707963267948966 0"/><geometry><cylinder radius="5e-05" length="0.8"/></geometry></visual><collision><origin xyz="0 0 0.6" rpy="0 1.5707963267948966 0"/><geometry><cylinder radius="5e-05" length="0.8"/></geometry></collision></link>
+  <joint name="tool0-wiresaw_wire" type="fixed"><parent link="tool0"/><child link="wiresaw_wire"/><origin xyz="0 0 0" rpy="0 0 0"/></joint>
 </robot>

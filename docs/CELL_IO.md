@@ -9,7 +9,8 @@ This page covers two additions to `lithocam.post`:
 1. A cell I/O definition (`lithocam.cell_io`) that maps process records (spindle, water, air, wire motor, tool change)
    to controller statements.
 2. A G-code dialect for milling on a 3-axis or 5-axis machine, or on a robot controller that reads G-code, driven by a
-   machine definition (`post.MillMachine`).
+   machine definition (`post.MillMachine`). Since 2026-11-28 a machine definition may hold a machine chain
+   (`kinematics: "chain"`, docs/MACHINES.md): see "Chain kinematics", "Rotary hint" and "Linear travel" in section 3.
 
 ## 1. Process records
 
@@ -88,6 +89,14 @@ tool's pocket number. `none` posts a comment.
 
 Safety net: a drive or switch still on at the `end` record is turned off there, with a warning comment.
 
+### Extruder (robot printing)
+
+`extruder` records (`on` with `flow` in mm3/s, `off`) map through an `extruder` section: `start`, `stop` and
+`retract` actions, a `ready` input, `prime_s` (a dwell after the start), `max_flow_mm3_s`, and a `flow` of kind
+`analog` (`volts_per_mm3_s`, `offset_volts`, `full_scale_volts`, `output`), `register` (`per_mm3_s`), `call`
+(template with `{flow}`) or `axis` (`per_mm3`: the extruder as a coordinated external axis E2, KRL and RAPID only).
+Method and examples: `docs/PRINTING.md`; example files: `examples/data/print_*_io.json`.
+
 ### Shipped files
 
 `cells/ur10e_io.json` (URScript), `cells/kr120_io.json`, `cells/kr480_r3330_mt_io.json`,
@@ -126,12 +135,13 @@ next point.
 
 | Field | Meaning |
 |---|---|
-| `kinematics` | `3axis`, `table` (the rotary axes turn the part), `head` (they turn the spindle) |
-| `axes` | letters for `x`, `y`, `z`, `primary`, `secondary` |
+| `kinematics` | `3axis`, `table` (the rotary axes turn the part), `head` (they turn the spindle), `chain` (the machine chain of the file, see "Chain kinematics") |
+| `chain` | with `kinematics: "chain"`: the machine chain, schema `lithocam.machine/1` (docs/MACHINES.md). Refused with any other kinematics |
+| `axes` | letters for `x`, `y`, `z`, `primary`, `secondary`. With `chain` they come from the chain |
 | `primary_axis`, `secondary_axis` | unit directions at zero rotation; positive turn by the right-hand rule. The secondary is carried by the primary |
 | `table_pivots` | a point on each table axis, machine coordinates relative to the program zero |
 | `head_pivots` | each head pivot from the spindle gauge point at zero rotation; the tool length adds along +Z |
-| `limits` | `{letter: [lo, hi]}`; an absent rotary axis turns without limit |
+| `limits` | `{letter: [lo, hi]}`; an absent rotary axis turns without limit. A listed linear limit is checked on every posted block (see "Linear travel"). With `chain` the limits come from the chain and may not be given here |
 | `tcp`, `tcp_on`, `length_comp`, `comp_cancel` | TCP mode posts tip and angles after `tcp_on` (default `G43.4 H{pocket}`); without TCP, `length_comp` (`G43 H{pocket}`) and machine coordinates |
 | `feed_mode` | `G94` (mm/min) or `G93` (inverse time on every G1; `rotary_feed_deg_min` for rotary-only blocks) |
 | `arcs`, `arc_tol`, `arc_min_radius`, `arc_max_radius` | fit G2/G3 (3-axis only) |
@@ -143,7 +153,8 @@ next point.
 | `max_lines`, `split`, `program_number`, `sub_number` | program split |
 | `io` | a cell I/O definition with controller `gcode` (M-codes) |
 
-Examples: `examples/gcode_machines/generic_3axis.json`, `generic_5axis_ac.json`. Both are placeholders.
+Examples: `examples/gcode_machines/generic_3axis.json`, `generic_5axis_ac.json`, `example_bridge_saw_5axis.json`.
+All are placeholders.
 
 ### 3-axis
 
@@ -177,6 +188,88 @@ normal passes 2 to 4 deg from vertical, and C steps up to 60.8 deg between two c
 to 3.8 deg. These are real azimuth changes, not solution flips. Linearisation bounds the step per block; the machine
 still has to turn C that far.
 
+Scope, in the classification of Bohez (2002, 10.1016/S0890-6955(01)00134-1): `table` is his group with both
+rotary axes on the workpiece side, `head` the group with both on the tool side. His third group, one rotary
+axis under the part and one on the spindle, has no `kinematics` value here. He notes that on a table machine
+the axis values depend on where the part sits on the table, so a program without TCP is posted again when the
+part is moved (`table_pivots` hold that position), and that on a head machine they depend on the tool length
+(`head_pivots` plus the tool length). His orientation angle index, the product of the two rotary ranges over
+360 x 180 degrees times the angle between the axes over 90 degrees, is 1 when the machine can cut a full
+sphere.
+
+### Chain kinematics
+
+Added 2026-11-28. `kinematics: "chain"` reads the machine's geometry from the `chain` object of the same file
+(`lithocam.machine`, docs/MACHINES.md). It covers what `head` cannot: a spindle that is not along +Z at zero
+rotation, pivots with a sideways offset, a tool frame off the last axis. A 5-axis bridge saw is the first user.
+
+- The chain must hold a prismatic joint for each of the roles `x`, `y` and `z` and zero or two revolute joints, each
+  with a plain `word`. Both revolute joints turn the tool, or both turn the part. The primary axis is the one nearer
+  the world. One revolute joint on each side is refused here (the chain itself can solve it).
+- `axes` and `limits` come from the chain. `limits` given in the file as well are refused.
+- `safe_z`, `rewind_deg` and `max_rotary_step_deg` must stand in the file. A missing one is a `GcodeError` that
+  names it. No default is used. `max_rotary_step_deg: null` is a statement.
+- `axis_of`, `solutions`, `to_machine`, `from_machine`, `pole` and `held` delegate to the chain. `write_gcode`,
+  `gcode_points` and `compare_gcode` work unchanged.
+- The tool axis is the z axis of the chain's `tool` frame. A record pose has its z axis against the tool axis, as
+  for every G-code post. Rotation of the pose about that axis is not read.
+- Without TCP the X, Y, Z words are the chain's joint values, so the control's work offset must be zero. With TCP
+  they are the origin of the tool frame in the work frame. `tool_length` moves the programmed point from the tool
+  frame's origin along its -z axis. A saw blade file puts the tool frame at the blade centre and posts no length.
+- Exact only. Near a pole (within `pole_deg`) the post holds the undefined angle at its last value when that is
+  exact. Otherwise it refuses with a `GcodeError` and asks for a rotary hint or a lower `pole_deg`. It never posts a
+  nearest fit for a chain machine.
+- A chain without revolute joints posts its own fixed tool axis, which need not be +Z. Arcs are not fitted.
+
+`examples/gcode_machines/example_bridge_saw_5axis.json` is an EXAMPLE placeholder: X 3800, Y 2450, Z 450 mm,
+C -185 to 185, A 0 to 90 degrees, table 3500 x 2000 mm, rapids 30 and 8 m/min, each labelled with the range of maker
+claims it was taken from. Pivot offsets, the blade centre and every body section are assumed. No real machine is
+matched. Its header and notes say so.
+
+### Rotary hint
+
+Added 2026-11-28. A motion record may carry `"rotary": [a1, a2]` (degrees, primary and secondary). The planner uses
+it to choose among equal answers: the angle that is undefined at a pole, the two head directions of a vertical saw
+cut, a turn of 360 degrees. The post never trusts it. It uses the hint only after `axis_of(a1, a2)` reproduces the
+pose axis within 1e-6 degrees and both angles lie inside the limits. Otherwise it raises `GcodeError`. A hint on a
+machine without rotary axes is refused. Hints work on `table`, `head` and `chain` machines.
+
+On a `chain` machine the read-back checks the hinted words too. `compare_gcode` accepts a block for a hinted record
+only when its rotary words equal the hint within half a unit of the last rotary decimal. `GcodeCheck.rotary_mismatch`
+counts the blocks that were at the pose with other words. This closes a gap at a pole: with TCP on, the tip and the
+tool axis are the same for every value of the undefined angle, so the pose alone cannot show a wrong word. `table`
+and `head` machines are compared by pose only, as before.
+
+### Linear travel
+
+Added 2026-11-28. Until then the post read `limits` only for the rotary fit. Now every posted block is checked
+against the limits the machine lists for its linear letters: approach blocks with the `safe_z` word, rapids, cutting
+blocks, the blocks of a split rotary move, and arcs with their extreme points. The check reads the machine's axis
+values (`MillMachine.axis_values`), also when TCP is on. A value outside raises a `GcodeError` whose `.refusal` is
+the typed `travel_limit` refusal with the word, the joint, the value, `lo` and `hi`. Machines that list no linear
+limit post as before. A `head` machine with TCP and no tool length cannot be checked: the post says so in a warning.
+
+A cutting record right after an approach (a joint move before it, or a rotary rewind) is now one plunge block. It
+used to be split by `max_rotary_step_deg` from the last tip and the last angles, after the approach had already
+retracted, turned and moved over the new point.
+
+### Inverse time after an approach (G93)
+
+Fixed 2026-11-28. In `G93` the F word of a block is 1 over its time in minutes: the feed over the tip path of that
+block. The plunge that follows an approach runs from `safe_z` down to the point. Its time was computed from the
+distance to the last tip before the approach, and from no distance at all when the program had no tip yet. Measured
+on `generic_5axis_ac.json`: a plunge of 65.453 mm posted `F20`, the time of 30 mm, so the machine would have plunged
+at 2.2 times the programmed feed. A program whose first motion was a cut posted `F1000000`. The time now comes from
+the length of the block that is posted. Blocks that mix linear and rotary motion were right and are unchanged: the
+tip path over the feed, and the blocks of a split move add up to the time of the move.
+
+Affected: every program posted by `post.write_gcode` with `feed_mode: "G93"` in which a cutting record directly
+follows an approach, on any kinematics. Of the shipped milling machine files only `generic_5axis_ac.json` uses `G93`.
+A cutting record follows an approach directly when it is the first pose record after a joint move or a tool change,
+and after a rotary rewind inside a cut. Programs that reach every cut by a rapid first, and all `G94` programs, were
+not affected. The wire saw writer (`lithocam.wiresaw_cnc`, with `generic_xyc.json` and `generic_xyuv.json` in `G93`)
+has its own code. It was not changed and not reviewed for this.
+
 ### Program split
 
 With `max_lines`, `split: subprograms` writes a main program that calls `M98 P<sub_number + k>` and the subprograms,
@@ -191,6 +284,49 @@ TCP) to recover the tip and tool axis after every motion block, arcs included. `
 pose record reappears in order, within `tol_mm` (default two units of the last decimal) and `tol_deg` (default
 `pole_deg` + 0.001 deg on 5-axis). Approach, rewind and linearisation blocks between matches are allowed.
 `post.joint_targets(text, "gcode")` returns nothing: G-code carries no robot joints.
+
+#### The words the read-back models
+
+Changed 2026-11-28. The reader used to act on G0 to G3 and G17 to G19 and to ignore every other word. A `G91` line
+before the first motion passed the gate, although the machine would then move incrementally. The reader now accepts
+the words below and refuses every other one. `post.readback_words(machine, io)` returns the list for one machine
+file.
+
+| Word | Accepted | What the reader does with it |
+|---|---|---|
+| `G0`, `G1` | always | motion mode: rapid, line |
+| `G2`, `G3` | when the file has `arcs: true` | arc with `I`, `J`, `K` in the active plane |
+| `G17`, `G18`, `G19` | always | arc plane |
+| `G4` | always, with `P` | dwell, no motion. An axis word in the block is refused |
+| `G90` | always | absolute positions, which is what the reader assumes |
+| `G21` | always | millimetres, which is what the reader assumes |
+| `G93`, `G94` | always | feed mode. It changes the time of a block, not its end |
+| `G40`, `G80` | always | cutter compensation off, canned cycle off: the states the reader assumes |
+| `G54` to `G59` | only the ones in the file's `header` | the program zero is that work offset, as the file states |
+| the compensation code | the first G number of `tcp_on` (with TCP) or `length_comp` that is not a word above | compensation on |
+| the cancel code | the same from `comp_cancel` | compensation off. Motion after it, when compensation was on, is refused |
+| `M0`, `M3`, `M4`, `M5` | always | words of the writer: operator stop, spindle |
+| `M2`, `M30` | always | program end. Motion after it in the same file is refused |
+| `M98 P<n>`, `M99` | in a subprogram split | the calls of the main program must name the files that follow, in order, once each. A repeat count, a call from a subprogram and motion in the main program after a call are refused |
+| other M numbers | when they stand in an action of the cell I/O (`mcode`, `call`, `template`) | none: coolant, air, a tool changer |
+| letters | the machine's axis letters and `F S T H D P O I J K` | `I J K` only on an arc block |
+
+Refused, each with a `GcodeError` whose `.refusal` is the typed `gcode_not_modelled` with the file, the line and the
+word: `G91`, `G20`, `G92`, `G52`, `G53`, a work offset the header does not state, `G54.1`, `G68`, `G51`, `G41`,
+`G42`, `G43` and its family unless it is the file's compensation code, `G28`, `G30`, `G10`, `G65`, canned cycles
+`G73` to `G89`, path modes `G61` and `G64`, any G or M number not in the table, an axis letter the machine does not
+have, `R` and `L` words, and axis words before any `G0` or `G1`.
+
+The writer scans its own output with the same rules before it returns it. A machine file whose `header`, `footer`,
+compensation line or cell I/O action holds a word the reader does not model is therefore not posted: `write_gcode`
+raises the same refusal. The three shipped machine files hold no such word.
+
+Limits of the read-back. It does not check that a compensation line is present when a tool needs one. On a file
+with `arcs: true` it checks the end of an arc and the points the writer merged into it, not that an arc stands
+where the writer put one. A compensation line that switches with an M word is not modelled and is refused unless
+the M number stands in the cell I/O. `compare_gcode` reads the cell I/O from its `io` argument, else from the
+machine file, else from the `io_map` record. The wire saw has its own reader (`wiresaw_cnc.gcode_positions`), which
+this change does not touch.
 
 ## 4. What the studio still needs
 

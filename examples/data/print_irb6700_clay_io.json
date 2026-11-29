@@ -1,0 +1,13 @@
+{
+  "schema": "lithocam.cell_io/1",
+  "name": "IRB 6700 clay extruder, analog flow (EXAMPLE, set for your cell)",
+  "robot": "irb6700", "controller": "rapid", "placeholder": true,
+  "note": "EXAMPLE values for the printing examples (docs/PRINTING.md): every port, level, scaling and dwell is a slot to fill from your cell wiring and the extruder or pump manual. None comes from a real cell.",
+  "extruder": {
+    "start": [{"do": "doExtruderOn", "value": true, "note": "example signal name"}],
+    "stop": [{"do": "doExtruderOn", "value": false}],
+    "prime_s": 2.0,
+    "flow": {"kind": "analog", "port": "aoExtruderFlow", "volts_per_mm3_s": 0.0005, "offset_volts": 0.0,
+             "full_scale_volts": 10.0, "output": "volts", "note": "example: 0.5 V per 1000 mm3/s; calibrate"}
+  }
+}

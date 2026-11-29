@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use lithocam, please cite it as below."
+type: software
+title: "lithocam: an open CAM layer for stone"
+abstract: >-
+  lithocam generates stone toolpaths that general CAM libraries do not: wire and disc-saw paths with kerf
+  compensation, stone stepover, feed and wear rules, and engagement maps, as 5-axis cutter-location data for robot
+  motion planners. Pre-release: results are from simulation only.
+authors:
+  - family-names: Murugesan
+    given-names: Libish
+    orcid: "https://orcid.org/0009-0004-3238-4202"
+version: 0.1.0a1
+license: Apache-2.0
+repository-code: "https://github.com/libishm1/lithocam"
+keywords:
+  - CAM
+  - stone
+  - robot milling
+  - wire saw
+  - toolpath

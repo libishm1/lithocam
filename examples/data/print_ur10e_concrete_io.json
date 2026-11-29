@@ -1,0 +1,15 @@
+{
+  "schema": "lithocam.cell_io/1",
+  "name": "UR10e concrete nozzle, pump off the robot (EXAMPLE, set for your cell)",
+  "robot": "ur10e", "controller": "urscript", "placeholder": true,
+  "note": "EXAMPLE values for the printing examples (docs/PRINTING.md): every port, level, scaling and dwell is a slot to fill from your cell wiring and the extruder or pump manual. None comes from a real cell. The pump and hose stay off the robot; the robot asks the pump controller for a flow.",
+  "extruder": {
+    "start": [{"do": 6, "value": true, "note": "example: pump run request"}],
+    "stop": [{"do": 6, "value": false, "note": "example"}],
+    "ready": {"di": 6, "value": true, "note": "example: pump running input"},
+    "prime_s": 3.0,
+    "max_flow_mm3_s": null,
+    "flow": {"kind": "analog", "port": 1, "volts_per_mm3_s": 0.0002, "offset_volts": 0.0, "full_scale_volts": 10.0,
+             "output": "fraction", "note": "example: 10 V = 50000 mm3/s (3 l/min); calibrate the pump"}
+  }
+}

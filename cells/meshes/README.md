@@ -1,6 +1,6 @@
 # Robot meshes
 
-Collision meshes from the robots' official descriptions, unchanged:
+Collision meshes from the robots' official descriptions, unchanged. The `visual/` folders hold the same packages' visual meshes (see `NOTICE`):
 
 | Folder | Source | Licence |
 |---|---|---|

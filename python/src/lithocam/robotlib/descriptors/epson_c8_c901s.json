@@ -1,0 +1,224 @@
+{
+ "schema": "lithocam.robot/1",
+ "id": "epson_c8_c901s",
+ "name": "Epson C8-C901S",
+ "maker": "Epson",
+ "payload_kg": null,
+ "payload_source": "not in the designation; see the maker's datasheet",
+ "reach_m": 0.9809,
+ "reach_source": "computed from the URDF: largest distance of the tool0 frame from axis 1 over the joint 2 and 3 ranges of joint_limits",
+ "dof": 6,
+ "source": {
+  "repo": "https://github.com/Epson-Robots/epson-robot-ros2",
+  "commit": "7ead19a7189e052ab7fb49fdc6922f484f893cdd",
+  "urdf": "epson_robot_description/models/C8-C901S/urdf/epson_robot.urdf.xacro",
+  "urdf_origin": "expanded by lithocam",
+  "bytes": 3518059,
+  "files": [
+   {
+    "path": "epson_robot_description/models/C8-C901S/urdf/epson_robot.urdf.xacro",
+    "size": 7608,
+    "git_sha1": "cbfdbf9133790b6403ff2484f913a1002dadb25e"
+   },
+   {
+    "path": "epson_robot_description/models/C8-C901S/urdf/epson_robot_property.xacro",
+    "size": 3715,
+    "git_sha1": "8955da6ebcf0b3a04d30186912455d4dfad568a5"
+   },
+   {
+    "path": "epson_robot_description/models/C8-C901S/urdf/epson_robot_transmission.xacro",
+    "size": 646,
+    "git_sha1": "1f522863690e886286d0b9ee1801f0eb43ee65ec"
+   },
+   {
+    "path": "epson_robot_description/models/C8-C901S/urdf/epson_robot.ros2_control.xacro",
+    "size": 5387,
+    "git_sha1": "ab6f22bb8767c69df8d71124b59558e23353cb7b"
+   },
+   {
+    "path": "epson_robot_description/models/C8-C901S/config/initial_positions.yaml",
+    "size": 115,
+    "git_sha1": "018e7d0e4af12bc7553d3de57b25221ca69541a3"
+   },
+   {
+    "path": "epson_robot_description/models/C8-C901S/meshes/base.stl",
+    "size": 500084,
+    "git_sha1": "ebea25c42c2d85fd8bd1128fc9975bafc0059c2e",
+    "uri": "package://epson_robot_description/models/C8-C901S/meshes/base.stl"
+   },
+   {
+    "path": "epson_robot_description/models/C8-C901S/meshes/j1.stl",
+    "size": 500084,
+    "git_sha1": "8becc0f50e4fa4bf2e4b9bae83abf9125a41ba2d",
+    "uri": "package://epson_robot_description/models/C8-C901S/meshes/j1.stl"
+   },
+   {
+    "path": "epson_robot_description/models/C8-C901S/meshes/j2.stl",
+    "size": 500084,
+    "git_sha1": "a8af8ed434c0d4eb441e73c2b35aab0fd6982a15",
+    "uri": "package://epson_robot_description/models/C8-C901S/meshes/j2.stl"
+   },
+   {
+    "path": "epson_robot_description/models/C8-C901S/meshes/j3.stl",
+    "size": 500084,
+    "git_sha1": "76fdda0870d69aea303d83fdee27f83df853e1c8",
+    "uri": "package://epson_robot_description/models/C8-C901S/meshes/j3.stl"
+   },
+   {
+    "path": "epson_robot_description/models/C8-C901S/meshes/j4.stl",
+    "size": 500084,
+    "git_sha1": "b17d12f833b086388b6e9eb73c57431979443e57",
+    "uri": "package://epson_robot_description/models/C8-C901S/meshes/j4.stl"
+   },
+   {
+    "path": "epson_robot_description/models/C8-C901S/meshes/j5.stl",
+    "size": 500084,
+    "git_sha1": "d9bdd32d29286bc7dedcc8068077921b6a17bb28",
+    "uri": "package://epson_robot_description/models/C8-C901S/meshes/j5.stl"
+   },
+   {
+    "path": "epson_robot_description/models/C8-C901S/meshes/j6.stl",
+    "size": 500084,
+    "git_sha1": "5014caa78506f4838f2f2a33922494725c01c3e2",
+    "uri": "package://epson_robot_description/models/C8-C901S/meshes/j6.stl"
+   }
+  ],
+  "xacro": {
+   "packages": {
+    "epson_robot_description": "epson_robot_description"
+   },
+   "args": {
+    "rb_model": "C8-C901S"
+   }
+  }
+ },
+ "licence": {
+  "spdx": "Apache-2.0",
+  "status": "permissive",
+  "package_xml": "Apache-2.0",
+  "licence_file": "repository LICENSE: Apache-2.0, NOTICE.txt",
+  "redistribute": true
+ },
+ "kinematics": {
+  "family": "generic",
+  "base_link": "base_link",
+  "tip_link": "j6_link",
+  "tool0_added": true,
+  "joints": [
+   "j1_joint",
+   "j2_joint",
+   "j3_joint",
+   "j4_joint",
+   "j5_joint",
+   "j6_joint"
+  ],
+  "params": {},
+  "params_note": "no closed form: 7-axis, offset wrist or non-revolute chain",
+  "ik": "damped least squares (lithocam.studio.kinematics.Robot.solve_pose_dls)"
+ },
+ "joint_limits": [
+  {
+   "name": "j1_joint",
+   "lower": -4.188839082,
+   "upper": 4.188839082,
+   "velocity": 5.133321
+  },
+  {
+   "name": "j2_joint",
+   "lower": -2.757641257,
+   "upper": 1.134472669,
+   "velocity": 5.235988
+  },
+  {
+   "name": "j3_joint",
+   "lower": -1.064654093,
+   "upper": 3.525575848,
+   "velocity": 6.283185
+  },
+  {
+   "name": "j4_joint",
+   "lower": -3.490701115,
+   "upper": 3.490701115,
+   "velocity": 8.37758
+  },
+  {
+   "name": "j5_joint",
+   "lower": -2.356266396,
+   "upper": 2.356266396,
+   "velocity": 7.853982
+  },
+  {
+   "name": "j6_joint",
+   "lower": -9.424777961,
+   "upper": 9.424777961,
+   "velocity": 12.566371
+  }
+ ],
+ "controller": {
+  "family": "Epson RC+ (SPEL+)",
+  "posts": [
+   "epson_rc"
+  ],
+  "native": null,
+  "default_post": "epson_rc"
+ },
+ "base_frame": {
+  "convention": "URDF base_link at the mounting face (REP-199); the source has no 'base' link: controller base frame not given",
+  "controller_base_link": null,
+  "controller_base_in_urdf_base": null
+ },
+ "home": [
+  0.0,
+  0.0,
+  0.0,
+  0.0,
+  0.523599,
+  0.0
+ ],
+ "home_source": "computed by lithocam.robotlib.home_pose from the URDF chain (no maker home position)",
+ "collision": {
+  "meshes": "visual-as-collision",
+  "links_with_collision": 7,
+  "links_with_visual": 7,
+  "formats": [
+   ".stl",
+   ".xacro",
+   ".yaml"
+  ]
+ },
+ "lint": {
+  "error": 0,
+  "warning": 1,
+  "info": 15
+ },
+ "validation": "kinematics checked",
+ "maker_data": {
+  "status": "verified",
+  "variant": "C8-C901S (C8L, 900 mm arm, standard environment)",
+  "date_checked": "2026-11-24",
+  "documents": [
+   {
+    "title": "Industrial Robot: 6-Axis Robots C-C series Manual",
+    "number": "ENM256R7471F",
+    "revision": "Rev.2",
+    "date": "2025",
+    "page": "p. 151, specifications table, column C8-C901S (C8L)",
+    "url": "https://files.support.epson.com/far/docs/c-c_robot.pdf",
+    "host": "Epson America support files"
+   }
+  ],
+  "axis_notes": [
+   "coupled J2/J3 restricted areas for three J1 bands (section 2.5.3, p. 68) are drawn as figures, not numbers: not stored, not verified"
+  ],
+  "notes": [
+   "J6 can be set from +-540 to 3600 deg on request (footnote *3); +-540 is the standard"
+  ],
+  "cable_options": [
+   "the documents read state no cable or dress pack option that reduces a range"
+  ]
+ },
+ "notes": [
+  "every link mesh of the Epson models is a 500 084-byte STL (10 000 triangles): simplified shapes",
+  "the source has no tool0; lithocam adds tool0 on 'j6_link' with no offset"
+ ]
+}

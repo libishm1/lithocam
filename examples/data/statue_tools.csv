@@ -1,0 +1,25 @@
+# statue on a turntable (examples/statue_turntable.py): example sizes, not from a datasheet. No cutting data here:
+# the example program sets feeds and spindle speeds on each step, labelled as example values.
+# taper_angle: side angle from the axis; tip_angle: included angle of the V tool.
+# wet_only, coolant_route: the coolant ruling of 2026-11-16 (plain water). Electroplated and sintered diamond tools
+# run wet only; a station posting them needs a water output. coolant_route: external (flood or nozzle) unless
+# a through-tool hole is stated. The lithocam core reader ignores these two columns.
+# B6W is the one sourced row (examples/data/statue_tooling.csv, option ball6); its stickout uses an 18 mm ER 11 insertion,
+# accepted by the owner 2026-11-16.
+# WIRE7 note: a supplier lists a profiling wire at 8.8 mm, 37 beads/m, plastic fastening (StoneContact t914704, column
+# "Spec.(mm)", meaning assumed). Not used: no bond is stated and no paper stands behind it.
+id,name,kind,material,bond,grit,source,diameter,flute_length,shank_diameter,stickout,corner_radius,taper_angle,tip_angle,tip_diameter,wet_only,coolant_route
+WIRE7,diamond wire 7.2 mm beads (example),diamond_wire,diamond,sintered,,docs/TOOLING.md S18 (bead size),7.2,0,0,0,0,0,0,0,yes,external
+R20,diamond finger bit D20 roughing (example size),flat_end_mill,diamond,sintered,,example,20,45,20,80,0,0,0,0,yes,external
+BN16,diamond bull nose D16 r3 roughing (example size),bull_nose_mill,diamond,sintered,,example,16,40,16,70,3,0,0,0,yes,external
+B16,diamond ball nose D16 finishing (example size),ball_end_mill,diamond,electroplated,,example,16,40,16,80,0,0,0,0,yes,external
+B12,diamond ball nose D12 finishing (example size),ball_end_mill,diamond,electroplated,,example,12,30,12,70,0,0,0,0,yes,external
+B6,diamond ball nose D6 finishing (example size),ball_end_mill,diamond,electroplated,,example,6,18,6,50,0,0,0,0,yes,external
+TB2,diamond tapered ball tip D2 5 deg side (example size),tapered_ball_mill,diamond,electroplated,,example,6,30,6,50,1,5,0,0,yes,external
+V30,diamond V tool 30 deg tip 0.2 (example size),engraver,diamond,electroplated,,example,6,12,6,40,0,0,30,0.2,yes,external
+R10,diamond finger bit D10 roughing (example size),flat_end_mill,diamond,sintered,,example,10,30,10,55,0,0,0,0,yes,external
+B4,diamond ball nose D4 finishing (example size),ball_end_mill,diamond,electroplated,,example,4,12,4,40,0,0,0,0,yes,external
+TB1,diamond tapered ball tip D1 5 deg side (example size),tapered_ball_mill,diamond,electroplated,,example,4,20,4,40,0.5,5,0,0,yes,external
+TB2L,diamond tapered ball tip D2 5 deg side long reach (example size),tapered_ball_mill,diamond,electroplated,,example,6,50,6,90,1,5,0,0,yes,external
+TB1L,diamond tapered ball tip D1 5 deg side long reach (example size),tapered_ball_mill,diamond,electroplated,,example,4,35,4,70,0.5,5,0,0,yes,external
+B6W,Nicolai Diamant electroplated round head D6 for marble (AFE00025; useful 15 total 60; reseller page),ball_end_mill,diamond,electroplated,,Amastone product page (statue_tooling.csv S3); stickout = 60 - 18 mm ER 11 insertion (accepted by the owner 2026-11-16),6,15,6,42,0,0,0,0,yes,external

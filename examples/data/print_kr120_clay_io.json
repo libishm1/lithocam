@@ -1,0 +1,12 @@
+{
+  "schema": "lithocam.cell_io/1",
+  "name": "KR120 clay extruder as external axis E2 (EXAMPLE, set for your cell)",
+  "robot": "kr120", "controller": "krl", "placeholder": true,
+  "note": "EXAMPLE values for the printing examples (docs/PRINTING.md): every port, level, scaling and dwell is a slot to fill from your cell wiring and the extruder or pump manual. None comes from a real cell. The clay screw is a coordinated external axis E2 of the KRC; its machine data is cell configuration.",
+  "extruder": {
+    "start": [{"do": 10, "value": true, "note": "example: extruder drive enable"}],
+    "stop": [{"do": 10, "value": false, "note": "example"}],
+    "prime_s": 2.0,
+    "flow": {"kind": "axis", "per_mm3": 0.01, "note": "example: 0.01 deg of screw per mm3 of clay; calibrate"}
+  }
+}

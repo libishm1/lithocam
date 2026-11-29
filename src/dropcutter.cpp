@@ -2,9 +2,13 @@
 #include "lithocam/dropcutter.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+
+#include "parallel.hpp"
+#include "validate.hpp"
 
 #ifdef LITHOCAM_MUTATE
 extern int lithocam_mutation;   // defined by tests/test_dropcutter_mutation.cpp
@@ -485,25 +489,35 @@ double drop_triangle(const Cutter& cutter, const Tri& t, double x, double y) {
 }
 
 TriMesh::TriMesh(std::vector<Tri> tris, double cell) : tris_(std::move(tris)) {
+    if (std::isnan(cell) || std::isinf(cell))
+        detail::bad_arg("TriMesh", "cell", cell, "must be finite (<= 0 picks a size from the mesh)");
     if (tris_.empty()) return;
     double xmin = 1e300, ymin = 1e300, xmax = -1e300, ymax = -1e300, span = 0;
     for (const Tri& t : tris_) {
         for (const P3* p : {&t.a, &t.b, &t.c}) {
+            if (!std::isfinite(p->x) || !std::isfinite(p->y) || !std::isfinite(p->z))
+                throw std::invalid_argument("TriMesh: every vertex coordinate must be finite");
             xmin = std::min(xmin, p->x); xmax = std::max(xmax, p->x);
             ymin = std::min(ymin, p->y); ymax = std::max(ymax, p->y);
         }
         span += std::max({std::fabs(t.a.x - t.b.x), std::fabs(t.b.x - t.c.x), std::fabs(t.a.y - t.b.y),
                           std::fabs(t.b.y - t.c.y)});
     }
+    // every vertex finite and the extent finite: the bin indices below are converted to int
+    if (!std::isfinite(xmax - xmin) || !std::isfinite(ymax - ymin) || !std::isfinite(span))
+        throw std::invalid_argument("TriMesh: the mesh extent overflows a double");
     cell_ = cell > 0 ? cell : std::max(span / static_cast<double>(tris_.size()), 1e-9 * (1 + xmax - xmin));
+    if (!(cell_ > 0)) cell_ = 1.0;                       // a mesh of one point
     x0_ = xmin; y0_ = ymin;
-    nx_ = std::max(1, static_cast<int>(std::ceil((xmax - xmin) / cell_)) + 1);
-    ny_ = std::max(1, static_cast<int>(std::ceil((ymax - ymin) / cell_)) + 1);
-    while (static_cast<double>(nx_) * ny_ > 4e6) {     // cap memory for very fine meshes
+    // the bin counts in double first (cap memory for very fine meshes), then converted
+    double nxd = std::ceil((xmax - xmin) / cell_) + 1, nyd = std::ceil((ymax - ymin) / cell_) + 1;
+    while (nxd * nyd > 4e6) {
         cell_ *= 2;
-        nx_ = static_cast<int>(std::ceil((xmax - xmin) / cell_)) + 1;
-        ny_ = static_cast<int>(std::ceil((ymax - ymin) / cell_)) + 1;
+        nxd = std::ceil((xmax - xmin) / cell_) + 1;
+        nyd = std::ceil((ymax - ymin) / cell_) + 1;
     }
+    nx_ = std::max(1, static_cast<int>(nxd));
+    ny_ = std::max(1, static_cast<int>(nyd));
     bins_.assign(static_cast<std::size_t>(nx_) * ny_, {});
     for (std::size_t i = 0; i < tris_.size(); ++i) {
         const Tri& t = tris_[i];
@@ -525,8 +539,11 @@ void TriMesh::query(double x, double y, double r, std::vector<std::size_t>& out)
         std::fill(stamp_.begin(), stamp_.end(), 0);
         tick_ = 1;
     }
-    int i0 = static_cast<int>(std::floor((x - r - x0_) / cell_)), i1 = static_cast<int>(std::floor((x + r - x0_) / cell_));
-    int j0 = static_cast<int>(std::floor((y - r - y0_) / cell_)), j1 = static_cast<int>(std::floor((y + r - y0_) / cell_));
+    // clamped in double before the conversion: a query far outside the mesh (or NaN) gives no bins
+    const int i0 = detail::clamp_index(std::floor((x - r - x0_) / cell_), -1, nx_);
+    const int i1 = detail::clamp_index(std::floor((x + r - x0_) / cell_), -1, nx_);
+    const int j0 = detail::clamp_index(std::floor((y - r - y0_) / cell_), -1, ny_);
+    const int j1 = detail::clamp_index(std::floor((y + r - y0_) / cell_), -1, ny_);
     for (int ii = std::max(0, i0); ii <= std::min(nx_ - 1, i1); ++ii)
         for (int jj = std::max(0, j0); jj <= std::min(ny_ - 1, j1); ++jj)
             for (std::size_t k : bins_[static_cast<std::size_t>(ii) * ny_ + jj])
@@ -536,20 +553,125 @@ void TriMesh::query(double x, double y, double r, std::vector<std::size_t>& out)
                 }
 }
 
-double drop_cutter(const Cutter& cutter, const TriMesh& mesh, double x, double y) {
-    thread_local std::vector<std::size_t> cand;
-    // a disc's footprint is a rectangle 2R by w: its half-diagonal bounds the query square
-    mesh.query(x, y, cutter.kind == CutterKind::Disc ? std::hypot(cutter.radius, 0.5 * cutter.thickness) : cutter.radius,
-               cand);
+void TriMesh::query_scratch(double x, double y, double r, std::vector<std::size_t>& out, QueryScratch& sc) const {
+    out.clear();
+    if (tris_.empty()) return;
+    if (sc.stamp.size() != tris_.size()) {
+        sc.stamp.assign(tris_.size(), 0);
+        sc.tick = 0;
+    }
+    if (++sc.tick == 0) {
+        std::fill(sc.stamp.begin(), sc.stamp.end(), 0);
+        sc.tick = 1;
+    }
+    // clamped in double before the conversion: a query far outside the mesh (or NaN) gives no bins
+    const int i0 = detail::clamp_index(std::floor((x - r - x0_) / cell_), -1, nx_);
+    const int i1 = detail::clamp_index(std::floor((x + r - x0_) / cell_), -1, nx_);
+    const int j0 = detail::clamp_index(std::floor((y - r - y0_) / cell_), -1, ny_);
+    const int j1 = detail::clamp_index(std::floor((y + r - y0_) / cell_), -1, ny_);
+    for (int ii = std::max(0, i0); ii <= std::min(nx_ - 1, i1); ++ii)
+        for (int jj = std::max(0, j0); jj <= std::min(ny_ - 1, j1); ++jj)
+            for (std::size_t k : bins_[static_cast<std::size_t>(ii) * ny_ + jj])
+                if (sc.stamp[k] != sc.tick) {
+                    sc.stamp[k] = sc.tick;
+                    out.push_back(k);
+                }
+}
+
+namespace {
+
+std::atomic<unsigned long long> g_queries{0}, g_candidates{0};
+
+// a disc's footprint is a rectangle 2R by w: its half-diagonal bounds the query square
+double query_radius(const Cutter& c) {
+    return c.kind == CutterKind::Disc ? std::hypot(c.radius, 0.5 * c.thickness) : c.radius;
+}
+
+double drop_over(const Cutter& cutter, const TriMesh& mesh, const std::vector<std::size_t>& cand, double x, double y) {
     double best = NEG;
     for (std::size_t k : cand) best = std::max(best, drop_triangle(cutter, mesh.triangles()[k], x, y));
     return best;
+}
+
+}  // namespace
+
+double drop_cutter(const Cutter& cutter, const TriMesh& mesh, double x, double y) {
+    detail::require_finite("drop_cutter", "x", x);
+    detail::require_finite("drop_cutter", "y", y);
+    thread_local std::vector<std::size_t> cand;
+    mesh.query(x, y, query_radius(cutter), cand);
+    g_queries.fetch_add(1, std::memory_order_relaxed);
+    g_candidates.fetch_add(cand.size(), std::memory_order_relaxed);
+    return drop_over(cutter, mesh, cand, x, y);
+}
+
+double drop_cutter_scratch(const Cutter& cutter, const TriMesh& mesh, double x, double y, QueryScratch& scratch,
+                           std::vector<std::size_t>& cand) {
+    detail::require_finite("drop_cutter_scratch", "x", x);
+    detail::require_finite("drop_cutter_scratch", "y", y);
+    mesh.query_scratch(x, y, query_radius(cutter), cand, scratch);
+    g_queries.fetch_add(1, std::memory_order_relaxed);
+    g_candidates.fetch_add(cand.size(), std::memory_order_relaxed);
+    return drop_over(cutter, mesh, cand, x, y);
 }
 
 double drop_cutter_brute(const Cutter& cutter, const std::vector<Tri>& tris, double x, double y) {
     double best = NEG;
     for (const Tri& t : tris) best = std::max(best, drop_triangle(cutter, t, x, y));
     return best;
+}
+
+void drop_cutter_batch(const Cutter& cutter, const TriMesh& mesh, const double* xs, const double* ys, std::size_t n,
+                       double* out, int threads) {
+    if (cutter.kind == CutterKind::Profile && cutter.segs.empty())
+        throw std::invalid_argument("profile cutter has no segments (use profile_cutter)");
+    for (std::size_t k = 0; k < n; ++k) {
+        detail::require_finite("drop_cutter_batch", "xs[]", xs[k]);
+        detail::require_finite("drop_cutter_batch", "ys[]", ys[k]);
+    }
+    const double r = query_radius(cutter);
+    detail::parallel_blocks(n, threads, [&](std::size_t b, std::size_t e, int) {
+        QueryScratch sc;
+        std::vector<std::size_t> cand;
+        unsigned long long nc = 0;
+        for (std::size_t k = b; k < e; ++k) {
+            mesh.query_scratch(xs[k], ys[k], r, cand, sc);
+            nc += cand.size();
+            out[k] = drop_over(cutter, mesh, cand, xs[k], ys[k]);
+        }
+        g_queries.fetch_add(e - b, std::memory_order_relaxed);
+        g_candidates.fetch_add(nc, std::memory_order_relaxed);
+    });
+}
+
+std::vector<double> drop_cutter_batch(const Cutter& cutter, const TriMesh& mesh, const std::vector<double>& xs,
+                                      const std::vector<double>& ys, int threads) {
+    if (xs.size() != ys.size()) throw std::invalid_argument("drop_cutter_batch: xs and ys differ in length");
+    std::vector<double> out(xs.size());
+    drop_cutter_batch(cutter, mesh, xs.data(), ys.data(), xs.size(), out.data(), threads);
+    return out;
+}
+
+std::vector<double> drop_cutter_grid(const Cutter& cutter, const TriMesh& mesh, const std::vector<double>& xs,
+                                     const std::vector<double>& ys, int threads) {
+    const std::size_t nx = xs.size(), ny = ys.size();
+    std::vector<double> X(nx * ny), Y(nx * ny), out(nx * ny);
+    for (std::size_t j = 0; j < ny; ++j)
+        for (std::size_t i = 0; i < nx; ++i) {
+            X[j * nx + i] = xs[i];
+            Y[j * nx + i] = ys[j];
+        }
+    drop_cutter_batch(cutter, mesh, X.data(), Y.data(), nx * ny, out.data(), threads);
+    return out;
+}
+
+DropCounters drop_counters() {
+    return {g_queries.load(std::memory_order_relaxed), g_candidates.load(std::memory_order_relaxed)};
+}
+
+void reset_drop_counters() {
+    g_queries.store(0, std::memory_order_relaxed);
+    g_candidates.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace lithocam

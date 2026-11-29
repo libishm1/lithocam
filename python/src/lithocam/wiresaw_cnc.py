@@ -1,7 +1,7 @@
 # Copyright 2026 The lithocam authors. SPDX-License-Identifier: Apache-2.0
 """G-code and DXF export for CNC diamond wire saws, one generic exporter driven by a machine definition (numpy only).
 
-Three axis layouts are covered. All lengths are millimetres, angles are degrees.
+Four axis layouts are covered. All lengths are millimetres, angles are degrees.
 
 ``xy``   Trolley (horizontal, carries the wire frame across the stone) and height (the wire frame up and down).
          The wire is a straight horizontal line, so the cut is a plane profile in the trolley-height plane.
@@ -11,6 +11,13 @@ Three axis layouts are covered. All lengths are millimetres, angles are degrees.
          coordinated: the table turns while the trolley and height move (turned shapes such as balusters).
 ``xyuv`` Two wire-end carriages, each with its own height (and, when the machine has them, its own trolley). The wire is
          the straight line between the two ends, so a ruled surface is a sequence of wire positions.
+``xyuvc`` ``xyuv`` plus a table that turns the stone about the vertical axis (a gantry saw: the block on a rail trolley
+         with a turntable, two columns with a wire-wheel carriage each). The four wire words keep their xyuv meaning,
+         relative to the table axis. The table is indexed: it turns between ruled setups, at the park position, and a
+         setup whose rows change the table angle is refused (`table_move_in_cut`). lithocam.wiresaw_gantry plans
+         it: the chain, the table choice and the collision checks are there. The tilt limit, the yaw limit (with a
+         second trolley), the carriage spacing, the end margins and the travel of every axis are required: none has
+         a default.
 
 Machine definition
 ------------------
@@ -55,6 +62,13 @@ and the height direction of the machine. Each ruling is offset by the wire radiu
 intersected with the two carriage planes (at fixed depth positions) and written as (x0, h0, x1, h1). Rulings must be
 monotone in the trolley position, the wire ends must stay inside the height travel, and if the machine has no second
 trolley axis the wire must stand in a plane of constant trolley position.
+
+Reading a program back
+----------------------
+`gcode_positions` and `check_program` read a program with the words `readback_words` lists for the machine and refuse
+every other one (`ProgramError` with the typed refusal `gcode_not_modelled`): G91, G20, G92, an unknown G or M number,
+an axis letter the machine does not have, an axis word given twice in a block, text that is no word. A reader that
+skipped such a word would report positions the machine never takes.
 """
 from __future__ import annotations
 
@@ -74,7 +88,9 @@ _RESERVED = set("GMFNPDIJKO")
 
 
 class WireSawError(ValueError):
-    """Base class of every refusal from this module."""
+    """Base class of every refusal from this module. `refusal` is the typed refusal (the lithocam.wireplan Refusal:
+    code, reason, detail) when the rule has a code of the machine layer, else None."""
+    refusal = None
 
 
 class KerfError(WireSawError):
@@ -90,7 +106,20 @@ class FeedError(WireSawError):
 
 
 class ProgramError(WireSawError):
-    """A written program breaks a structural rule (wire start before the first cut, wire stop at the end)."""
+    """A written program breaks a structural rule (wire start before the first cut, wire stop at the end) or holds
+    a word the reader does not model (`gcode_not_modelled`)."""
+
+
+def _refused(cls, code: str, msg: str, **detail) -> WireSawError:
+    """An error of class `cls` with the typed refusal `code` attached (the codes of lithocam.machine.refusal)."""
+    from .machine.refusal import refuse
+    e = cls(msg)
+    e.refusal = refuse(code, msg, **detail)
+    return e
+
+
+def _is_num(v) -> bool:
+    return not isinstance(v, bool) and isinstance(v, (int, float, np.integer, np.floating)) and math.isfinite(float(v))
 
 
 # =====================================================================================================================
@@ -484,11 +513,16 @@ def _check_clearance(points: np.ndarray, nominal: Profile, d: float, what: str) 
 # =====================================================================================================================
 # machine definition
 # =====================================================================================================================
+# Fields an xyuvc machine file must hold itself (MachineDef.from_dict): none may come from a default of the class.
+XYUVC_STATED = ("wire_diameter", "carriage_spacing", "max_wire_tilt_deg", "end_margins", "limits", "sources",
+                "feed_mode", "decimals", "table_unwind")
+
+
 @dataclass
 class MachineDef:
     """Everything the exporter needs to know about one machine. Values in the examples are placeholders."""
     name: str = "generic"
-    layout: str = "xy"                                        # "xy" | "xyc" | "xyuv"
+    layout: str = "xy"                                        # "xy" | "xyc" | "xyuv" | "xyuvc"
     axes: Dict[str, str] = field(default_factory=lambda: {"trolley": "X", "height": "Y"})
     limits: Dict[str, Tuple[float, float]] = field(default_factory=dict)   # logical axis -> (lo, hi); absent = free
     table_unwind: str = "continuous"                          # "continuous" | "wrap360" | "rewind"
@@ -502,7 +536,7 @@ class MachineDef:
     chord_tol: float = 0.01                                   # chord tolerance when arcs are flattened
     kerf_mode: str = "cam"                                    # "cam" | "g41"
     d_register: int = 1
-    wire_diameter: float = 8.0                                # placeholder
+    wire_diameter: float = 8.0      # placeholder; a supplier lists 8.8 mm profiling wire (StoneContact t914704)
     offset_join: str = "round"                                # "round" | "mitre"
     mitre_limit: float = 2.0
     m_wire_start: int = 3
@@ -523,8 +557,13 @@ class MachineDef:
     lead_in: float = 50.0
     lead_out: float = 50.0
     carriage_spacing: Optional[float] = None                  # distance between the two wire-end carriages (xyuv)
-    max_wire_tilt_deg: Optional[float] = None                 # largest wire tilt from horizontal (xyuv)
+    max_wire_tilt_deg: Optional[float] = None                 # largest wire tilt from horizontal (xyuv, xyuvc)
+    max_wire_yaw_deg: Optional[float] = None                  # largest wire yaw from the depth axis in plan (xyuvc)
+    end_margins: Optional[Tuple[float, float]] = None         # wire kept free of stone next to each wheel (xyuvc)
+    sources: Dict[str, str] = field(default_factory=dict)     # field name -> where its value comes from
+    placeholder: bool = False                                 # True: an example file that matches no real machine
     notes: str = ""
+    chain: Optional[dict] = None                              # the machine chain (lithocam.machine, docs/MACHINES.md)
 
     # ---- JSON
     def to_dict(self) -> dict:
@@ -537,8 +576,20 @@ class MachineDef:
         if bad:
             raise WireSawError(f"unknown machine definition field(s): {sorted(bad)}")
         d = dict(d)
+        if d.get("layout") == "xyuvc":
+            miss = [k for k in XYUVC_STATED if k not in d]
+            if miss:
+                raise _refused(WireSawError, "value_unset", "an xyuvc machine file must state {}: no default is "
+                               "taken".format(", ".join(miss)), where="machine file", value=miss[0], missing=miss)
         if "limits" in d:
+            for k, v in d["limits"].items():       # a bool is not a travel: float(True) would read as 1.0
+                if not isinstance(v, (list, tuple)) or len(v) != 2 or any(
+                        isinstance(x, bool) or not isinstance(x, (int, float)) for x in v):
+                    raise _refused(WireSawError, "value_not_finite", "limits.{} must be two numbers [lo, hi], not "
+                                   "{!r}".format(k, v), where="limits." + str(k), value=repr(v))
             d["limits"] = {k: (float(v[0]), float(v[1])) for k, v in d["limits"].items()}
+        if isinstance(d.get("end_margins"), list):
+            d["end_margins"] = tuple(d["end_margins"])
         m = MachineDef(**d)
         m.validate()
         return m
@@ -559,10 +610,11 @@ class MachineDef:
         return axis in self.axes
 
     def validate(self) -> None:
-        if self.layout not in ("xy", "xyc", "xyuv"):
-            raise WireSawError(f"layout must be xy, xyc or xyuv, not {self.layout!r}")
+        if self.layout not in ("xy", "xyc", "xyuv", "xyuvc"):
+            raise WireSawError(f"layout must be xy, xyc, xyuv or xyuvc, not {self.layout!r}")
         need = {"xy": ("trolley", "height"), "xyc": ("trolley", "height", "table"),
-                "xyuv": ("trolley", "height", "height2")}[self.layout]
+                "xyuv": ("trolley", "height", "height2"),
+                "xyuvc": ("trolley", "height", "height2", "table")}[self.layout]
         for a in need:
             if a not in self.axes:
                 raise WireSawError(f"layout {self.layout} needs the logical axis {a!r} in the axis map")
@@ -596,6 +648,9 @@ class MachineDef:
             for a in ("trolley", "height"):
                 if self.arc_words.get(a) not in ("I", "J", "K"):
                     raise WireSawError(f"arc_words needs I, J or K for {a}")
+        if isinstance(self.decimals, bool) or not isinstance(self.decimals, (int, np.integer)):
+            raise _refused(WireSawError, "value_not_finite", "decimals must be a whole number 0 to 8, not "
+                           "{!r}".format(self.decimals), where="decimals", value=repr(self.decimals))
         if self.decimals < 0 or self.decimals > 8:
             raise WireSawError("decimals must be 0 to 8")
         if self.max_lines is not None and self.max_lines < 20:
@@ -606,6 +661,78 @@ class MachineDef:
             raise WireSawError("corner_slowdown_factor must be in (0, 1]")
         if self.lead_in < 0 or self.lead_out < 0:
             raise WireSawError("lead lengths must be >= 0")
+        if not isinstance(self.sources, dict) or any(not isinstance(v, str) for v in self.sources.values()):
+            raise WireSawError("sources must be {field name: text}")
+        if not isinstance(self.placeholder, bool):
+            raise WireSawError("placeholder must be true or false")
+        if self.layout == "xyuvc":
+            self._validate_xyuvc()
+        if self.chain is not None:
+            from .machine.chain import Chain
+            from .machine.refusal import MachineError
+            try:
+                Chain.from_dict(self.chain)
+            except MachineError as e:
+                err = WireSawError(f"chain: {e}")
+                err.refusal = getattr(e, "refusal", None)
+                raise err from e
+
+    def _validate_xyuvc(self) -> None:
+        """What an xyuvc machine must state: the tilt limit, the yaw limit (with a second trolley), the carriage
+        spacing, the end margins, the travel of every linear axis, the travel of the table unless its written angle
+        wraps at 360, and the source of each. A missing one is `value_unset`; one that is not a finite number is
+        `value_not_finite`. None has a default."""
+        def unset(name, what):
+            return _refused(WireSawError, "value_unset", "an xyuvc machine needs {} ({}): none is assumed".format(
+                name, what), where="machine " + self.name, value=name)
+
+        def number(name, v, what, lo=None):
+            if v is None:
+                raise unset(name, what)
+            if not _is_num(v):
+                raise _refused(WireSawError, "value_not_finite", "{} of machine {} is {!r}, not a finite "
+                               "number".format(name, self.name, v), where=name, value=repr(v))
+            if lo == "positive" and not v > 0:
+                raise WireSawError("{} must be positive, not {!r}".format(name, v))
+            if lo == "zero" and v < 0:
+                raise WireSawError("{} must be >= 0, not {!r}".format(name, v))
+        if self.kerf_mode != "cam":
+            raise WireSawError("an xyuvc machine needs kerf_mode cam: the wire radius is applied to every ruling")
+        if self.table_unwind == "rewind":
+            raise WireSawError("table_unwind rewind is not planned for xyuvc: the table turns only at the park "
+                               "position, between setups; use continuous or wrap360")
+        number("wire_diameter", self.wire_diameter, "mm", "positive")
+        number("max_wire_tilt_deg", self.max_wire_tilt_deg, "degrees from horizontal", "positive")
+        number("carriage_spacing", self.carriage_spacing, "mm between the two wire ends along the wire", "positive")
+        if self.has("trolley2"):
+            number("max_wire_yaw_deg", self.max_wire_yaw_deg, "degrees from the depth axis in plan; the machine "
+                   "has a second trolley", "positive")
+        elif self.max_wire_yaw_deg is not None:
+            raise WireSawError("max_wire_yaw_deg on a machine without a second trolley: its wire cannot yaw")
+        em = self.end_margins
+        if em is None:
+            raise unset("end_margins", "[mm at carriage 0, mm at carriage 1] of wire kept free of stone")
+        if not isinstance(em, (list, tuple)) or len(em) != 2:
+            raise WireSawError("end_margins must be two numbers (mm), one per wire end")
+        for k, v in enumerate(em):
+            number("end_margins[{}]".format(k), v, "mm", "zero")
+        linear = [a for a in ("trolley", "height", "trolley2", "height2") if self.has(a)]
+        for a in linear + ([] if self.table_unwind == "wrap360" else ["table"]):
+            if a not in self.limits:
+                raise unset("limits." + a, "travel [lo, hi] of the word {}{}".format(
+                    self.axes[a], "; or table_unwind wrap360 for an endless table" if a == "table" else ""))
+        for a, lim in self.limits.items():
+            for k, v in enumerate(lim):
+                number("limits.{}[{}]".format(a, k), v, "mm or degrees")
+            if not lim[0] < lim[1]:
+                raise WireSawError("limits.{} must be [lo, hi] with lo < hi".format(a))
+        named = ["wire_diameter", "max_wire_tilt_deg", "carriage_spacing", "end_margins", "limits"] + \
+            (["max_wire_yaw_deg"] if self.has("trolley2") else [])
+        for k in named:
+            if not self.sources.get(k, "").strip():
+                raise _refused(WireSawError, "value_unset", "the value '{}' of xyuvc machine {} has no source: "
+                               "sources.{} says where it comes from".format(k, self.name, k),
+                               where="machine " + self.name, value="sources." + k)
 
     def letter(self, axis: str) -> str:
         return self.axes[axis]
@@ -653,16 +780,42 @@ class CoordSetup:
 
 @dataclass
 class RuledSetup:
-    """Wire positions for a ruled surface on xyuv: rows (x0, h0, x1, h1), the wire-centre positions already offset by
-    the wire radius (see `ruled_face_setup`). x0, h0 belong to carriage 0 and x1, h1 to carriage 1."""
+    """Wire positions for a ruled surface on xyuv and xyuvc: rows (x0, h0, x1, h1), the wire-centre positions already
+    offset by the wire radius (see `ruled_face_setup`). x0, h0 belong to carriage 0 and x1, h1 to carriage 1.
+
+    xyuvc only. `table_deg`: the table angle of the setup, one value or one per row (the data carries an angle per
+    row; the planner refuses rows that differ, `table_move_in_cut`). `park`: the words (x0, h0, x1, h1) at which the
+    table turns; the planner goes there, wire stopped, before every table move, and refuses a table move without
+    it. `approach`: rows of words the wire visits by rapids, wire stopped, before the rapid to the first row (after
+    the table move when there is one). `retract`: rows it visits by rapids after the last row, wire stopped. This
+    exporter has no stock model and does not check them: lithocam.wiresaw_gantry plans and checks them."""
     samples: np.ndarray
     name: str = ""
     feed: Optional[float] = None
     lead_in: Optional[float] = None
     lead_out: Optional[float] = None
+    table_deg: Optional[object] = None
+    park: Optional[Sequence[float]] = None
+    approach: Optional[np.ndarray] = None
+    retract: Optional[np.ndarray] = None
 
     def __post_init__(self):
         self.samples = np.asarray(self.samples, dtype=np.float64).reshape(-1, 4)
+        for k in ("approach", "retract"):
+            if getattr(self, k) is not None:
+                setattr(self, k, np.asarray(getattr(self, k), dtype=np.float64).reshape(-1, 4))
+        if self.table_deg is not None:
+            t = np.asarray(self.table_deg, dtype=np.float64).reshape(-1)
+            if len(t) == 1:
+                t = np.repeat(t, len(self.samples))
+            if len(t) != len(self.samples):
+                raise WireSawError("table_deg holds {} angles for {} rows: give one angle or one per row".format(
+                    len(t), len(self.samples)))
+            self.table_deg = t
+        if self.park is not None:
+            self.park = tuple(float(v) for v in np.asarray(self.park, dtype=np.float64).reshape(-1))
+            if len(self.park) != 4:
+                raise WireSawError("park is the four words (x0, h0, x1, h1) at which the table turns")
 
 
 Setup = Union[Setup2D, CoordSetup, RuledSetup]
@@ -688,7 +841,7 @@ class Move:
     feed: Optional[float] = None                # mm/min of the cut; None for rapids
     comp: Optional[str] = None                  # "G41", "G42" or "G40" on this block
     setup: int = 0
-    role: str = "cut"                           # "position", "lead_in", "cut", "lead_out"
+    role: str = "cut"                           # position lead_in cut lead_out; xyuvc: park table approach retract
     length: float = 0.0                         # mm in the wire plane (longest carriage path for xyuv)
     angle: float = 0.0                          # table degrees moved
 
@@ -715,6 +868,7 @@ class Plan:
     name: str
     items: List[Union[Move, Event]] = field(default_factory=list)
     paths: List[PathRec] = field(default_factory=list)
+    header_notes: List[str] = field(default_factory=list)     # comment lines of every file header
 
     def moves(self) -> List[Move]:
         return [i for i in self.items if isinstance(i, Move)]
@@ -779,7 +933,7 @@ def _lengths(mc: MachineDef, kind: str, start: Dict[str, float], pos: Dict[str, 
     if kind == "arc":
         c = _v(center)
         return float(np.hypot(*(s - c)) * _sweep(s, e, c, ccw)), ang
-    if mc.layout == "xyuv" and "height2" in pos:
+    if mc.layout in ("xyuv", "xyuvc") and "height2" in pos:
         t0 = start.get("trolley2", start.get("trolley", pos["trolley"]))
         t1 = pos.get("trolley2", pos["trolley"])
         l0 = float(np.hypot(*(e - s)))
@@ -1068,35 +1222,85 @@ def _plan_coord(bd: _Builder, s: CoordSetup, idx: int, feed: float) -> None:
     bd.plan.paths.append(PathRec(_layer_name(idx, s.name), "wire_centre", pr, idx))
 
 
+TABLE_TOL_DEG = 1e-9      # two table angles closer than this are one angle (a numerical tolerance, not a process value)
+
+
 def _plan_ruled(bd: _Builder, s: RuledSetup, idx: int, feed: float) -> None:
     mc = bd.mc
-    if mc.layout != "xyuv":
-        raise WireSawError(f"setup {idx}: ruled surfaces need layout xyuv")
+    if mc.layout not in ("xyuv", "xyuvc"):
+        raise WireSawError(f"setup {idx}: ruled surfaces need layout xyuv or xyuvc")
+    gantry = mc.layout == "xyuvc"
     if mc.kerf_mode == "g41":
         raise WireSawError(f"setup {idx}: ruled surfaces need kerf_mode cam (the offset is applied to every ruling)")
     S = s.samples
     if len(S) < 2:
         raise WireSawError(f"setup {idx}: a ruled path needs at least two rulings")
+    if not np.all(np.isfinite(S)):
+        k = int(np.argmin(np.all(np.isfinite(S), axis=1)))
+        raise _refused(WireSawError, "value_not_finite", f"setup {idx}: row {k} of the ruled path holds a value that "
+                       f"is not a finite number: {S[k].tolist()}", where=f"setup {idx} row {k}",
+                       value=repr(S[k].tolist()))
+    if not gantry and (s.table_deg is not None or s.park is not None):
+        raise WireSawError(f"setup {idx}: table_deg and park belong to layout xyuvc; this machine is xyuv")
+    T = None
+    if gantry:
+        if s.table_deg is None:
+            raise _refused(WireSawError, "value_unset", f"setup {idx}: an xyuvc setup needs its table angle "
+                           "(RuledSetup.table_deg): none is assumed", where=f"setup {idx}", value="table_deg")
+        T = np.asarray(s.table_deg, dtype=np.float64)
+        if not np.all(np.isfinite(T)):
+            raise _refused(WireSawError, "value_not_finite", f"setup {idx}: a table angle is not a finite number",
+                           where=f"setup {idx}", value=repr(T[~np.isfinite(T)][0]))
+        # the data carries one table angle per row; this layout indexes the table, so the rows must agree
+        from .wireplan.table import check_table_constant
+        ref = check_table_constant([(idx, float(a)) for a in T], TABLE_TOL_DEG)
+        if ref is not None:
+            e = WireSawError(f"setup {idx}: {ref.reason}")
+            e.refusal = ref
+            raise e
     if not mc.has("trolley2"):
         if float(np.max(np.abs(S[:, 0] - S[:, 2]))) > 0.05:
-            raise WireSawError(f"setup {idx}: the wire is not in a plane of constant trolley position (ends differ by "
-                               f"{float(np.max(np.abs(S[:, 0] - S[:, 2]))):.3f} mm) and the machine has no second "
-                               "trolley axis; re-clamp the part or use a machine definition with trolley2")
+            raise _refused(WireSawError, "wire_out_of_plane",
+                           f"setup {idx}: the wire is not in a plane of constant trolley position (ends differ by "
+                           f"{float(np.max(np.abs(S[:, 0] - S[:, 2]))):.3f} mm) and the machine has no second "
+                           "trolley axis; re-clamp the part or use a machine definition with trolley2",
+                           setup=idx, value=float(np.max(np.abs(S[:, 0] - S[:, 2]))), limit=0.05)
     d0, d1 = np.diff(S[:, 0]), np.diff(S[:, 2])
     sgn = np.sign(np.sum(d0) + np.sum(d1))
     if sgn == 0:
-        raise WireSawError(f"setup {idx}: the rulings do not advance along the trolley axis")
+        raise _refused(WireSawError, "not_monotone", f"setup {idx}: the rulings do not advance along the trolley "
+                       "axis", setup=idx)
     if np.any(d0 * sgn < -1e-9) or np.any(d1 * sgn < -1e-9) or np.any((np.abs(d0) <= 1e-9) & (np.abs(d1) <= 1e-9)):
         bad = int(np.argmax((d0 * sgn < -1e-9) | (d1 * sgn < -1e-9) | ((np.abs(d0) <= 1e-9) & (np.abs(d1) <= 1e-9))))
-        raise WireSawError(f"setup {idx}: rulings are not monotone in trolley position (between rulings {bad} and "
-                           f"{bad + 1}); a wire cannot go back along the trolley")
-    if mc.max_wire_tilt_deg is not None:
+        raise _refused(WireSawError, "not_monotone",
+                       f"setup {idx}: rulings are not monotone in trolley position (between rulings {bad} and "
+                       f"{bad + 1}); a wire cannot go back along the trolley", setup=idx, row=bad)
+    if gantry:          # the wire line between its two ends: carriage_spacing apart in depth, x1 - x0 along the rail
+        dx = S[:, 2] - S[:, 0]
+        tilt = np.degrees(np.arctan2(np.abs(S[:, 3] - S[:, 1]), np.hypot(mc.carriage_spacing, dx)))
+        k = int(np.argmax(tilt))
+        if float(tilt[k]) > mc.max_wire_tilt_deg + 1e-9:
+            raise _refused(TravelLimitError, "wire_tilt_limit",
+                           f"setup {idx}: wire tilt {float(tilt[k]):.2f} degrees exceeds the machine limit "
+                           f"{mc.max_wire_tilt_deg:g} (row {k})", setup=idx, row=k, value=float(tilt[k]),
+                           limit=float(mc.max_wire_tilt_deg))
+        if mc.has("trolley2"):
+            yaw = np.degrees(np.arctan2(np.abs(dx), mc.carriage_spacing))
+            k = int(np.argmax(yaw))
+            if float(yaw[k]) > mc.max_wire_yaw_deg + 1e-9:
+                raise _refused(TravelLimitError, "wire_yaw_limit",
+                               f"setup {idx}: wire yaw {float(yaw[k]):.2f} degrees exceeds the machine limit "
+                               f"{mc.max_wire_yaw_deg:g} (row {k})", setup=idx, row=k, value=float(yaw[k]),
+                               limit=float(mc.max_wire_yaw_deg))
+    elif mc.max_wire_tilt_deg is not None:
         if mc.carriage_spacing is None:
             raise WireSawError("max_wire_tilt_deg needs carriage_spacing in the machine definition")
         tilt = np.degrees(np.arctan2(np.abs(S[:, 3] - S[:, 1]), mc.carriage_spacing))
         if float(tilt.max()) > mc.max_wire_tilt_deg + 1e-9:
-            raise TravelLimitError(f"setup {idx}: wire tilt {float(tilt.max()):.2f} degrees exceeds the machine limit "
-                                   f"{mc.max_wire_tilt_deg:g}")
+            raise _refused(TravelLimitError, "wire_tilt_limit",
+                           f"setup {idx}: wire tilt {float(tilt.max()):.2f} degrees exceeds the machine limit "
+                           f"{mc.max_wire_tilt_deg:g}", setup=idx, row=int(np.argmax(tilt)), value=float(tilt.max()),
+                           limit=float(mc.max_wire_tilt_deg))
     lin = mc.lead_in if s.lead_in is None else s.lead_in
     lout = mc.lead_out if s.lead_out is None else s.lead_out
     rows = [tuple(r) for r in S]
@@ -1112,12 +1316,43 @@ def _plan_ruled(bd: _Builder, s: RuledSetup, idx: int, feed: float) -> None:
         return p
 
     bd.wire(False, idx)
+    if gantry:          # the table turns only between setups, wire stopped, carriages and trolley at the park words
+        target = bd.table_target(float(T[0]))
+        if "table" not in bd.cur or abs(target - bd.cur["table"]) > TABLE_TOL_DEG:
+            if s.park is None:
+                raise _refused(WireSawError, "value_unset",
+                               f"setup {idx}: the table must turn to {target:g} degrees and the setup names no park "
+                               "position (RuledSetup.park): the table turns only with the carriages and the trolley "
+                               "parked", where=f"setup {idx}", value="park")
+            if not all(math.isfinite(v) for v in s.park):
+                raise _refused(WireSawError, "value_not_finite", f"setup {idx}: a park word is not a finite number: "
+                               f"{list(s.park)}", where=f"setup {idx} park", value=repr(list(s.park)))
+            at_park = all(a in bd.cur and abs(bd.cur[a] - v) <= 1e-9 for a, v in pos(s.park).items())
+            if "table" not in bd.cur:
+                # The first move of the program starts from a position this exporter does not know. It is stated
+                # as the operator's precondition in every file header; it is a move of zero length when met.
+                bd.plan.header_notes.append(
+                    "PRECONDITION: start with the machine at the park position " + " ".join(
+                        mc.letter(a) + _num(v, mc.decimals) for a, v in pos(s.park).items()) +
+                    ", wire stopped. The first move to it is not checked")
+            if not at_park:
+                bd.move("rapid", pos(s.park), setup=idx, role="park")
+            bd.move("rapid", {"table": target}, setup=idx, role="table")
+    for name in ("approach", "retract"):
+        w = getattr(s, name)
+        if w is not None and (not gantry or not np.all(np.isfinite(w))):
+            raise _refused(WireSawError, "value_not_finite", f"setup {idx}: {name} belongs to layout xyuvc and holds "
+                           "finite words", where=f"setup {idx} {name}", value=name)
+    for r in (s.approach if s.approach is not None else ()):
+        bd.move("rapid", pos(r), setup=idx, role="approach")
     bd.move("rapid", pos(rows[0]), setup=idx, role="position")
     bd.wire(True, idx)
     for k, r in enumerate(rows[1:], start=1):
         role = "lead_in" if (k == 1 and lin > 0) else ("lead_out" if (k == len(rows) - 1 and lout > 0) else "cut")
         bd.move("line", pos(r), feed=feed, setup=idx, role=role)
     bd.wire(False, idx)
+    for r in (s.retract if s.retract is not None else ()):
+        bd.move("rapid", pos(r), setup=idx, role="retract")
     lay = _layer_name(idx, s.name)
     a = np.array(rows)
     bd.plan.paths.append(PathRec(lay + "_END0", "wire_centre", Profile.from_points(list(zip(a[:, 0], a[:, 1]))), idx))
@@ -1145,6 +1380,9 @@ def plan_job(job: WireJob, machine: MachineDef) -> Plan:
     for idx, s in enumerate(job.setups):
         feed = _feed_of(s, job, idx)
         if isinstance(s, Setup2D):
+            if machine.layout == "xyuvc":
+                raise WireSawError(f"setup {idx}: layout xyuvc plans ruled setups only (lithocam.wiresaw_gantry); a "
+                                   "plane profile with a table angle is layout xyc")
             if machine.layout == "xyuv" and abs(s.table_deg) > 1e-12:
                 raise WireSawError("table_deg on an xyuv machine")
             _plan_profile(bd, s, idx, feed)
@@ -1278,9 +1516,10 @@ def _modal_line(mc: MachineDef) -> str:
     return " ".join(w)
 
 
-def _header(mc: MachineDef, name: str, k: int, n: int) -> List[str]:
+def _header(mc: MachineDef, name: str, k: int, n: int, notes: Sequence[str] = ()) -> List[str]:
     h = [_comment(f"{name} file {k}/{n}"),
          _comment(f"machine {mc.name} layout {mc.layout} kerf {mc.kerf_mode} wire diameter {_fnum(mc.wire_diameter, 3)}")]
+    h.extend(_comment(t) for t in notes)
     if mc.kerf_mode == "g41":
         h.append(_comment(f"D{mc.d_register} must hold the wire radius {_fnum(mc.wire_radius, 4)}"))
     h.extend(mc.header)
@@ -1334,7 +1573,7 @@ def gcode_files(plan: Plan) -> List[str]:
     if mc.max_lines is None:
         parts = [items]
     else:
-        worst_head = len(_header(mc, plan.name, 1, 1)) + 3
+        worst_head = len(_header(mc, plan.name, 1, 1, plan.header_notes)) + 3
         worst_foot = len(_footer(mc, True, False))
         cap = mc.max_lines - worst_head - worst_foot
         if cap < 4:
@@ -1360,7 +1599,7 @@ def gcode_files(plan: Plan) -> List[str]:
             parts.append(cur)
     texts = []
     for k, part in enumerate(parts, start=1):
-        lines = _header(mc, plan.name, k, len(parts))
+        lines = _header(mc, plan.name, k, len(parts), plan.header_notes)
         if k > 1:
             lines.extend(_continuation(mc, parts[k - 2][-1]))
         for it in part:
@@ -1427,18 +1666,118 @@ class ReadBack:
     block: int = 0
 
 
+_RB_G = (0.0, 1.0, 4.0, 21.0, 40.0, 80.0, 90.0)       # modelled or neutral for every machine
+_RB_OFFSETS = (54.0, 55.0, 56.0, 57.0, 58.0, 59.0)
+_RB_M = (0.0, 1.0, 2.0, 30.0)                            # operator stops and program ends
+
+
+def readback_words(machine: MachineDef) -> Dict[str, List]:
+    """The words the program reader accepts for a machine definition. Every other G or M number and every other word
+    letter is refused with `gcode_not_modelled`.
+      g             G0 G1, G4 (dwell), G21 (mm), G40 (compensation off), G80 (cycle off), G90 (absolute), the feed
+                    mode of the file (G94 or G93, not the other), G2 G3 and the file's arc plane when it fits arcs
+                    (any of G17 G18 G19 when it fits none: no arc is read), G41 G42 with kerf_mode g41
+      work_offsets  the work offsets G54 to G59 that stand in the file's header
+      m             the file's wire start and stop, coolant and program end, and M0 M1 M2 M30
+      letters       the machine's axis letters, F, S, O, P (in a dwell block), D (with G41 or G42 and kerf_mode g41),
+                    the file's arc centre words (in an arc block)
+    Not accepted, among others: G91 (incremental), G20 (inch), G92 and G52 (shifted zero), G28 and G53, a canned
+    cycle, the other feed mode, an axis letter the machine does not have."""
+    g = set(_RB_G) | {float(machine.feed_mode[1:])}
+    letters = set(machine.axes.values()) | {"F", "S", "O", "P"}
+    if machine.arc_plane:
+        g |= {2.0, 3.0, float(machine.arc_plane[1:])}
+        letters |= set(machine.arc_words.values())
+    else:
+        g |= {17.0, 18.0, 19.0}
+    if machine.kerf_mode == "g41":
+        g |= {41.0, 42.0}
+        letters.add("D")
+    head = {round(v, 3) for ln in machine.header for b in parse_gcode(ln) for v in b.g}
+    m = set(_RB_M) | {float(v) for v in (machine.m_wire_start, machine.m_wire_stop, machine.m_coolant_on,
+                                        machine.m_coolant_off, machine.m_program_end) if v is not None}
+    return {"g": sorted(g), "work_offsets": sorted(head & set(_RB_OFFSETS)), "m": sorted(m),
+            "letters": sorted(letters)}
+
+
+def _rb_blocks(text: str, machine: MachineDef, label: str = "program"):
+    """The blocks of a program as (block, motion mode), each checked against the words the reader models
+    (`readback_words`). A block it cannot follow raises ProgramError with the typed refusal `gcode_not_modelled`."""
+    W = readback_words(machine)
+    ok_g, ok_m, ok_l = set(W["g"]) | set(W["work_offsets"]), set(W["m"]), set(W["letters"])
+    axis = set(machine.axes.values())
+    arcw = set(machine.arc_words.values()) if machine.arc_plane else set()
+    ends = {2.0, 30.0} | ({float(machine.m_program_end)} if machine.m_program_end is not None else set())
+    mode, ended = None, None
+
+    def no(b, what, word):
+        return _refused(ProgramError, "gcode_not_modelled", "{} line {} ({}): {}. The reader does not model it and "
+                        "refuses the program".format(label, b.index + 1, b.text[:60], what), label=label,
+                        line=b.index + 1, word=word, block=b.text)
+
+    def num(v):
+        return "{:g}".format(v)
+    for b in parse_gcode(text):
+        if b.text == "%":                                   # a tape mark: no word
+            continue
+        rest = _WORD.sub("", b.text).strip()
+        if rest:
+            raise no(b, "the text {!r} is not a word".format(rest[:20]), rest[:20])
+        seen = set()
+        for let, _ in _WORD.findall(b.text):
+            let = let.upper()
+            if let in "GM":
+                continue
+            if let in seen:
+                raise no(b, "the word {} stands twice in the block".format(let), let)
+            seen.add(let)
+        gs, ms = [round(g, 3) for g in b.g], [round(m, 3) for m in b.m]
+        if sum(g in (0.0, 1.0, 2.0, 3.0) for g in gs) > 1:
+            raise no(b, "two motion words in one block", "G")
+        for g in gs:
+            if g not in ok_g:
+                raise no(b, "G{} is not a word this machine definition and the writer use".format(num(g)),
+                         "G" + num(g))
+            if g in (0.0, 1.0, 2.0, 3.0):
+                mode = int(g)
+        for m in ms:
+            if m not in ok_m:
+                raise no(b, "M{} is not a word of this machine definition or of the writer".format(num(m)),
+                         "M" + num(m))
+        for k in b.words:
+            if k not in ok_l:
+                raise no(b, "the word {} is not an axis of machine {} or a word of the writer".format(
+                    k, machine.name), k)
+        moves = any(k in axis for k in b.words)
+        if "P" in b.words and 4.0 not in gs:
+            raise no(b, "a P word outside a dwell block", "P")
+        if "D" in b.words and not ({41.0, 42.0} & set(gs)):
+            raise no(b, "a D word without G41 or G42", "D")
+        if any(k in arcw for k in b.words) and (mode not in (2, 3) or not moves):
+            raise no(b, "an arc centre word outside an arc block", "".join(sorted(arcw)))
+        if moves:
+            if 4.0 in gs:
+                raise no(b, "an axis word in a dwell block", "G4")
+            if ended is not None:
+                raise no(b, "motion after the program end M{}".format(num(ended)), "M" + num(ended))
+            if mode is None:
+                raise no(b, "axis words before any G0 or G1", "axis")
+        for m in ms:
+            if m in ends:
+                ended = m
+        yield b, mode
+
+
 def gcode_positions(text: str, machine: MachineDef) -> List[ReadBack]:
-    """Modal axis positions after every motion block (G0, G1, G2, G3), in logical axes."""
+    """Modal axis positions after every motion block (G0, G1, G2, G3), in logical axes. The reader models the words
+    of `readback_words` and refuses every other one (ProgramError with the typed refusal `gcode_not_modelled`): an
+    inserted G91, G20 or G92, an unknown G or M number, an axis letter the machine does not have."""
     inv = {v: k for k, v in machine.axes.items()}
     cur: Dict[str, float] = {}
-    mode = None
     out = []
-    for b in parse_gcode(text):
-        for g in b.g:
-            if g in (0, 1, 2, 3):
-                mode = int(g)
+    for b, mode in _rb_blocks(text, machine):
         axes = {inv[l]: v for l, v in b.words.items() if l in inv}
-        if not axes or mode is None:
+        if not axes:
             continue
         start = dict(cur)
         cur.update(axes)
@@ -1456,15 +1795,13 @@ def gcode_positions(text: str, machine: MachineDef) -> List[ReadBack]:
 
 
 def check_program(text: str, machine: MachineDef, label: str = "program") -> None:
-    """Wire start before the first cutting block, wire stop after the last, every cut with a positive feed."""
-    blocks = parse_gcode(text)
+    """Every word is one the reader models (`readback_words`, else `gcode_not_modelled`); wire start before the first
+    cutting block, wire stop after the last, every cut with a positive feed."""
     inv = {v: k for k, v in machine.axes.items()}
     first_cut = last_cut = None
-    mode = None
-    for i, b in enumerate(blocks):
-        for g in b.g:
-            if g in (0, 1, 2, 3):
-                mode = int(g)
+    blocks = []
+    for i, (b, mode) in enumerate(_rb_blocks(text, machine, label)):
+        blocks.append(b)
         if any(l in inv for l in b.words) and mode in (1, 2, 3):
             first_cut = i if first_cut is None else first_cut
             last_cut = i

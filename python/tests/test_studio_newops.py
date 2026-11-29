@@ -6,6 +6,8 @@ import math
 import numpy as np
 import pytest
 
+from cable_example import EXAMPLE_CABLE, example_cable  # noqa: E402,F401
+
 try:
     from lithocam.studio.core import lc  # noqa: F401
 except ImportError:
@@ -340,7 +342,7 @@ def _session(tmp_path, tools_ids=("S12", "W1")):
             f.write(struct.pack("<12fH", 0, 0, 0, *[c for p in tri for c in p], 0))
     s.load_part(cam_stl, stock_margin=3.0)
     s.set_work_frame([1.6, 0.0, 0.3])
-    return s
+    return example_cable(s)
 
 
 def test_the_new_steps_run_in_a_program_and_the_setup_sheet_reports_them(tmp_path):

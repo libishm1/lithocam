@@ -42,10 +42,12 @@ def _frame(z_axis: np.ndarray, p: np.ndarray) -> np.ndarray:
 
 def stock_before_step(run, expansion, tools: Dict[str, object], station, robot, step: int):
     """An SdfStock: the station's stock box cut by every recorded cut of the steps before program step `step`.
-    Wire cuts and tools without a stock model are skipped."""
+    Wire cuts and tools without a stock model are skipped. With LITHOCAM_GPU_STOCK (lithocam.gpu.stock) the moves of
+    the GPU tool models are cut on the GPU in batches, the others on the CPU in order."""
     stock = process.stock_box(station, run.cell)
     models: Dict[str, Optional[dict]] = {}
     last_axis: Dict[int, np.ndarray] = {}
+    todo = []
     for sc in run.steps:
         seg = expansion.segments[sc.segment]
         if seg.step >= step:
@@ -62,8 +64,32 @@ def stock_before_step(run, expansion, tools: Dict[str, object], station, robot, 
         a0 = last_axis.get(sc.segment, a1)
         last_axis[sc.segment] = a1
         sign = 1.0 if m["kind"] == process.DISC else -1.0       # disc: blade normal = tool z; else tool z = -axis
-        process.cut_step(stock, m, _frame(sign * a0, sc.p0), _frame(sign * a1, sc.p1))
-    return stock
+        todo.append((m, _frame(sign * a0, sc.p0), _frame(sign * a1, sc.p1)))
+    from ..gpu import stock as gstock
+    use = False
+    if gstock.requested():
+        use, _ = gstock.choose(sum(1 for m, _, _ in todo if m["kind"] in gstock.GPU_KINDS))
+    if not use:
+        for m, A, B in todo:
+            process.cut_step(stock, m, A, B)
+        return stock
+    cutter = gstock.StockCutter(stock, gpu=True)
+    i = 0
+    while i < len(todo):
+        m = todo[i][0]
+        if m["kind"] not in gstock.GPU_KINDS:          # a chisel: on the host, in order
+            cutter.flush()
+            process.cut_step(cutter.host(), m, todo[i][1], todo[i][2])
+            cutter.changed()
+            i += 1
+            continue
+        j = i
+        while j < len(todo) and todo[j][0] is m:
+            j += 1
+        cutter.add(m, np.array([t[1] for t in todo[i:j]]), np.array([t[2] for t in todo[i:j]]))
+        i = j
+    cutter.flush()
+    return cutter.host()
 
 
 class LiveStock:

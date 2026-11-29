@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from cable_example import EXAMPLE_CABLE, example_cable  # noqa: E402,F401
+
 try:
     from lithocam.studio.core import lc  # noqa: F401  (the compiled core, built from bindings/)
 except ImportError:
@@ -116,6 +118,7 @@ def test_kr120_station_simulates_clean():
     st = json.loads(KR120.read_text(encoding="utf-8"))
     assert st["part_path"] == "../data/padma_relief.npz"
     s = api.Session.open(KR120)
+    example_cable(s)        # EXAMPLE cable data (tests/cable_example.py)
     assert s.part is not None and s.station.stock["zmax"] == pytest.approx(63.0)
     s.load_part(s.station.part_path, keep_stock=True, stride=8)
     p = s.program("Relief")

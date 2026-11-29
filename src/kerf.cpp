@@ -49,8 +49,11 @@ double signed_distance_convex(const std::vector<Vec2>& poly, Vec2 p) {
 
 std::vector<Vec2> kerf_path_convex(const std::vector<Vec2>& part, double kerf, double max_overcut) {
     const std::size_t n = part.size();
-    if (n < 3 || !(kerf > 0.0) || !(max_overcut > 0.0))
-        throw std::domain_error("kerf_path_convex: need >= 3 vertices, kerf > 0, max_overcut > 0");
+    if (n < 3 || !(kerf > 0.0) || !(max_overcut > 0.0) || !std::isfinite(kerf) || !std::isfinite(max_overcut))
+        throw std::domain_error("kerf_path_convex: need >= 3 vertices, finite kerf > 0, finite max_overcut > 0");
+    for (const Vec2& v : part)
+        if (!std::isfinite(v.x) || !std::isfinite(v.y))
+            throw std::domain_error("kerf_path_convex: every vertex must be finite");
     const double r = kerf / 2.0;
     // Circumscribed step angle a: overshoot r (1/cos(a/2) - 1) <= max_overcut  <=>  a <= 2 acos(r / (r + max_overcut)).
     const double a_max = 2.0 * std::acos(r / (r + max_overcut));
@@ -67,7 +70,11 @@ std::vector<Vec2> kerf_path_convex(const std::vector<Vec2>& part, double kerf, d
         while (phi <= 0.0) phi += 2.0 * kPi;
         if (phi >= 2.0 * kPi - 1e-15) phi = 0.0;
         if (phi > 0.0) {
-            const int m = std::max(1, static_cast<int>(std::ceil(phi / a_max)));
+            // arc count checked in double before the conversion (a tiny max_overcut asks for very many points)
+            const double md = std::ceil(phi / a_max);
+            if (!(md <= 1e7))
+                throw std::domain_error("kerf_path_convex: max_overcut too small (more than 1e7 points per corner)");
+            const int m = std::max(1, static_cast<int>(md));
             const double a = phi / m;
             const double rc = r / std::cos(a / 2.0);                  // circumscribed vertex radius
             for (int j = 0; j < m; ++j) {

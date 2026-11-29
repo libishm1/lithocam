@@ -9,6 +9,8 @@ this file. Without a file the writers post comments and the expansion warns.
 Layout (every key except "controller" is optional; "note" may appear in any object):
 
   {"schema": "lithocam.cell_io/1", "name": "...", "robot": "ur10e", "controller": "urscript|krl|rapid|gcode",
+   "controller_generation": "KR C2",         # optional, krl only: the cell's KUKA generation (KR C2 or KR C4), the
+                                             # station's default; without it the user chooses before a KRL post
    "placeholder": true,                      # the values are not from a real cell; posts carry a warning
    "ready_inputs": [{"di": 0, "value": true}],          # waited for once, at program start
    "fault_input": {"di": 1, "ok": false},               # waited for before every drive start
@@ -39,6 +41,18 @@ Speed (spindle.speed, wire.speed):
   {"kind": "call", "template": "spindle_speed({rpm})"}
   {"kind": "word", "template": "S{rpm}"}             G-code speed word
 A null scaling (volts_per_rpm or full_scale_volts) means "not set": the speed posts as a comment with a warning.
+
+Extruder (robot printing, lithocam.printing; records extruder(on, flow mm3/s)):
+  "extruder": {"start": [action...], "stop": [action...], "retract": [action...] (after stop: screw back-off or
+               valve), "ready": {"di": .., "value": ..}, "prime_s": 2.0 (dwell after the start: pressure build-up),
+               "max_flow_mm3_s": 0 (0/null = not stated), "flow": flow}
+  flow: {"kind": "analog", "port": 0, "volts_per_mm3_s": v, "offset_volts": 0.0, "full_scale_volts": 10.0,
+         "output": "fraction|volts"}           the flow command as an analog value, set when the flow changes
+        {"kind": "register", "register": r, "per_mm3_s": 1.0, "type": "int|float"}
+        {"kind": "call", "template": "extrude({flow})"}
+        {"kind": "axis", "per_mm3": k}          a coordinated external axis E2: each print move carries the cumulative
+                                                volume x per_mm3 (KRL E6POS E2, RAPID eax_b; not URScript)
+  Templates of the extruder may use {flow} (mm3/s).
 """
 from __future__ import annotations
 
@@ -51,10 +65,12 @@ from typing import Dict, List, Optional, Tuple, Union
 SCHEMA = "lithocam.cell_io/1"
 CONTROLLERS = ("urscript", "krl", "rapid", "gcode")
 TOOL_MODES = ("none", "manual", "changer")
-FIELDS = {"rpm", "tool", "pocket"}
+FIELDS = {"rpm", "tool", "pocket", "flow"}
 _OPS = ("do", "ao", "wait_di", "register", "call", "mcode", "dwell")
-_TOP = {"schema", "name", "robot", "controller", "placeholder", "note", "ready_inputs", "fault_input", "spindle",
-        "wire", "water", "air", "tool_change"}
+_TOP = {"schema", "name", "robot", "controller", "controller_generation", "placeholder", "note", "ready_inputs",
+        "fault_input", "spindle", "wire", "water", "air", "tool_change", "extruder"}
+_EXTRUDER = {"start", "stop", "retract", "ready", "prime_s", "max_flow_mm3_s", "flow", "note"}
+FLOW_KINDS = ("analog", "register", "call", "axis")
 _DRIVE = {"start", "stop", "speed", "ready", "dwell_s", "max_rpm", "reverse", "note"}
 _SWITCH = {"on", "off", "note"}
 _TOOL = {"mode", "message", "actions", "pockets", "ready", "note"}
@@ -196,6 +212,55 @@ def _check_speed(where: str, s, controller: str) -> None:
         _check_template(where, s.get("template"))
 
 
+def _check_extruder(ex, c: str) -> List[str]:
+    warn: List[str] = []
+    if not isinstance(ex, dict) or set(ex) - _EXTRUDER:
+        _err("extruder", "unknown key(s) {}".format(sorted(set(ex) - _EXTRUDER) if isinstance(ex, dict) else ex))
+    for k in ("start", "stop", "retract"):
+        _check_actions("extruder." + k, ex.get(k, []), c)
+    if ex.get("ready") is not None:
+        _check_input("extruder.ready", ex["ready"], c)
+    for k in ("prime_s", "max_flow_mm3_s"):
+        v = ex.get(k)
+        if v is not None and (not isinstance(v, (int, float)) or v < 0):
+            _err("extruder", "{} must be a number >= 0 or null".format(k))
+    f = ex.get("flow")
+    if f is not None:
+        if not isinstance(f, dict) or f.get("kind") not in FLOW_KINDS:
+            _err("extruder.flow", "flow needs kind {}".format(", ".join(FLOW_KINDS)))
+        k = f["kind"]
+        allowed = {"analog": {"kind", "port", "volts_per_mm3_s", "offset_volts", "full_scale_volts", "output", "note"},
+                   "register": {"kind", "register", "per_mm3_s", "type", "note"},
+                   "call": {"kind", "template", "note"}, "axis": {"kind", "per_mm3", "note"}}[k]
+        if set(f) - allowed:
+            _err("extruder.flow", "unknown key(s) {} for flow kind {}".format(sorted(set(f) - allowed), k))
+        if k == "analog":
+            _check_port("extruder.flow", f.get("port"), c, "analog")
+            for key in ("volts_per_mm3_s", "full_scale_volts"):
+                v = f.get(key)
+                if v is not None and (not isinstance(v, (int, float)) or v <= 0):
+                    _err("extruder.flow", "{} must be a positive number or null (not set)".format(key))
+            if f.get("volts_per_mm3_s") is None or (f.get("output", "fraction") == "fraction" and
+                                                    f.get("full_scale_volts") is None):
+                warn.append("extruder flow scaling is not set: the flow posts as a comment")
+        elif k == "register":
+            _check_action("extruder.flow", {"register": f.get("register"), "value": 0, "type": f.get("type", "int")},
+                          c)
+        elif k == "call":
+            _check_template("extruder.flow", f.get("template"))
+        else:
+            if c not in ("krl", "rapid"):
+                _err("extruder.flow", "kind axis needs a controller with external axes (krl, rapid), not {}".format(c))
+            v = f.get("per_mm3")
+            if v is not None and (not isinstance(v, (int, float)) or v <= 0):
+                _err("extruder.flow", "per_mm3 must be a positive number or null (not set)")
+            if v is None:
+                warn.append("extruder axis scaling per_mm3 is not set: E2 posts the cumulative volume in mm3")
+    if not ex.get("start"):
+        warn.append("extruder has no start actions: its start posts as a comment")
+    return warn
+
+
 def validate(d: Dict) -> List[str]:
     """Check a cell I/O dict. Raises CellIOError on a structural fault; returns warnings (placeholder values,
     unset speed scaling)."""
@@ -209,6 +274,13 @@ def validate(d: Dict) -> List[str]:
     if c not in CONTROLLERS:
         _err("file", "controller must be one of {}, got {!r}".format(CONTROLLERS, c))
     warn: List[str] = []
+    if d.get("controller_generation") is not None:      # the cell states its KUKA controller generation (default)
+        import re
+        if c != "krl":
+            _err("controller_generation", "only a krl cell has a controller generation (KR C2, KR C4)")
+        if not re.fullmatch(r"KR C\d", str(d["controller_generation"])):
+            _err("controller_generation", "must be like 'KR C2' or 'KR C4', got {!r}".format(
+                d["controller_generation"]))
     if d.get("placeholder", False):
         warn.append("cell I/O '{}' holds PLACEHOLDER values: set every port, scaling and dwell for your cell before "
                     "running".format(d.get("name", "")))
@@ -256,6 +328,9 @@ def validate(d: Dict) -> List[str]:
             _err(sw, "unknown key(s) {}".format(sorted(set(s) - _SWITCH) if isinstance(s, dict) else s))
         _check_actions(sw + ".on", s.get("on", []), c)
         _check_actions(sw + ".off", s.get("off", []), c)
+    ex = d.get("extruder")
+    if ex is not None:
+        warn += _check_extruder(ex, c)
     tc = d.get("tool_change")
     if tc is not None:
         if not isinstance(tc, dict) or set(tc) - _TOOL:
@@ -434,6 +509,69 @@ class CellIO:
         return self._acts(s.get("on" if on else "off"), fmt) or [("comment", "{} {}: no actions".format(
             what, "on" if on else "off"))]
 
+    # -------------------------------------------------------- extruder (robot printing)
+    def flow_kind(self) -> str:
+        return str(((self.data.get("extruder") or {}).get("flow") or {}).get("kind", ""))
+
+    def flow_ops(self, flow: float) -> List[Op]:
+        """The flow command for `flow` mm3/s."""
+        ex = self.data.get("extruder") or {}
+        f = ex.get("flow")
+        mx = ex.get("max_flow_mm3_s")
+        if mx and flow > mx + 1e-9:
+            raise CellIOError("extruder flow {:g} mm3/s is above the cell's max_flow_mm3_s {:g}".format(flow, mx))
+        if f is None:
+            return [("comment", "extruder flow {:.4g} mm3/s: no flow output in the cell I/O".format(flow))]
+        k = f["kind"]
+        if k == "analog":
+            vpf, fs = f.get("volts_per_mm3_s"), f.get("full_scale_volts")
+            out = f.get("output", "fraction")
+            if vpf is None or (out == "fraction" and fs is None):
+                return [("comment", "extruder flow {:.4g} mm3/s: flow scaling not set for your cell".format(flow))]
+            volts = float(f.get("offset_volts", 0.0) or 0.0) + flow * float(vpf)
+            if out == "volts":
+                return [("ao", f["port"], volts)]
+            v = volts / float(fs)
+            lo = 0.0 if self.controller == "urscript" else -1.0
+            if not lo - 1e-12 <= v <= 1.0 + 1e-12:
+                raise CellIOError("extruder flow {:.4g} mm3/s needs analog value {:.4f}, outside {:g}..1".format(
+                    flow, v, lo))
+            return [("ao", f["port"], v)]
+        if k == "register":
+            v = flow * float(f.get("per_mm3_s", 1.0))
+            typ = f.get("type", "int")
+            return [("register", f["register"], int(round(v)) if typ == "int" else v, typ)]
+        if k == "call":
+            return [("call", f["template"].format(rpm="", tool="", pocket="", flow=_num(flow)))]
+        return [("comment", "extruder flow {:.4g} mm3/s: coordinated axis E2 in the moves".format(flow))]
+
+    def extruder_on(self, flow: float, running: bool) -> List[Op]:
+        ex = self.data.get("extruder")
+        if ex is None:
+            return [("comment", "extruder on {:.4g} mm3/s: the cell I/O has no extruder section".format(flow))]
+        ops: List[Op] = []
+        fi = self.data.get("fault_input")
+        if fi is not None and not running:
+            ops.append(("wait_di", fi["di"], bool(fi.get("ok", False))))
+        ops += self.flow_ops(flow)
+        if running:
+            return ops
+        fmt = {"rpm": "", "tool": "", "pocket": "", "flow": _num(flow)}
+        ops += self._acts(ex.get("start"), fmt) or [("comment", "extruder start: no start actions in the cell I/O")]
+        if ex.get("ready") is not None:
+            ops.append(("wait_di", ex["ready"]["di"], bool(ex["ready"].get("value", True))))
+        if ex.get("prime_s"):
+            ops.append(("dwell", float(ex["prime_s"])))
+        return ops
+
+    def extruder_off(self) -> List[Op]:
+        ex = self.data.get("extruder")
+        if ex is None:
+            return [("comment", "extruder off: the cell I/O has no extruder section")]
+        fmt = {"rpm": "", "tool": "", "pocket": "", "flow": "0"}
+        ops = self._acts(ex.get("stop"), fmt) or [("comment", "extruder stop: no stop actions in the cell I/O")]
+        return ops + self._acts(ex.get("retract"), fmt)
+
     def tool_change(self, tool: str, mode: Optional[str] = None) -> List[Op]:
         tc = self.data.get("tool_change") or {}
         mode = mode or tc.get("mode", "manual")
@@ -511,14 +649,30 @@ class Process:
 
     def __init__(self, io: Optional[CellIO]):
         self.io = io
-        self.on = {"spindle": False, "wire": False, "water": False, "air": False}
+        self.on = {"spindle": False, "wire": False, "water": False, "air": False, "extruder": False}
         self.tool = ""
         self.rev = False                      # the spindle runs in reverse (tapping)
+        self.flow = 0.0
 
     def ops(self, kind: str, data: Dict) -> List[Op]:
         io = self.io
         if kind == "io_map":
             return io.start_ops() if io is not None else []
+        if kind == "extruder":
+            on = bool(data.get("on", True))
+            flow = float(data.get("flow") or 0.0)
+            was = self.on["extruder"]
+            self.on["extruder"] = on
+            if io is None:
+                return [("comment", "extruder {}: map to the cell's extruder I/O".format(
+                    "on {:.4g} mm3/s".format(flow) if on else "off"))]
+            if on:
+                if was and abs(flow - self.flow) < 1e-9:
+                    return []
+                self.flow = flow
+                return io.extruder_on(flow, was)
+            self.flow = 0.0
+            return io.extruder_off() if was else [("comment", "extruder already off")]
         if kind in ("spindle", "wire"):
             rpm = float(data.get("rpm") or 0.0)
             on = bool(data.get("on", rpm > 0 if kind == "spindle" else True))

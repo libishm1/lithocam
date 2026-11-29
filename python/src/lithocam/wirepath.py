@@ -80,5 +80,6 @@ def load_ruled_json(path: str):
     """
     d = json.loads(Path(path).read_text(encoding="utf-8"))
     faces = [NS(index=f["index"], label=f["label"], rulings=[NS(**r) for r in f["rulings"]],
-                ordered=bool(f.get("ordered", False)), yaw_deg=f.get("yaw_deg")) for f in d["faces"]]
+                ordered=bool(f.get("ordered", False)), yaw_deg=f.get("yaw_deg"),
+                coverage=f.get("coverage")) for f in d["faces"]]
     return NS(faces=faces, rules=NS(**d["rules"]), scale=d["scale"])

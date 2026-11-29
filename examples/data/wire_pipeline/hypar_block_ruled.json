@@ -1,0 +1,1820 @@
+{
+ "faces": [
+  {
+   "index": 0,
+   "surface": "plane",
+   "ruled": "exact",
+   "deviation": 0.0,
+   "family": "plane:0",
+   "label": "wire",
+   "reason": "every ruling is free on both sides; corners keep the wire radius",
+   "max_ruling": 300.0,
+   "rulings": [
+    {
+     "p0": [
+      -177.77777777777777,
+      -150.0,
+      1e-07
+     ],
+     "p1": [
+      -177.77777777777777,
+      150.0,
+      1e-07
+     ],
+     "length": 300.0,
+     "normal": [
+      0.0,
+      0.0,
+      -1.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -133.33333333333337,
+      -150.0,
+      1e-07
+     ],
+     "p1": [
+      -133.33333333333337,
+      150.0,
+      1e-07
+     ],
+     "length": 300.0,
+     "normal": [
+      0.0,
+      0.0,
+      -1.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -88.88888888888891,
+      -150.0,
+      1e-07
+     ],
+     "p1": [
+      -88.88888888888891,
+      150.0,
+      1e-07
+     ],
+     "length": 300.0,
+     "normal": [
+      0.0,
+      0.0,
+      -1.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -44.44444444444443,
+      -150.0,
+      1e-07
+     ],
+     "p1": [
+      -44.44444444444443,
+      150.0,
+      1e-07
+     ],
+     "length": 300.0,
+     "normal": [
+      0.0,
+      0.0,
+      -1.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      0.0,
+      -150.0,
+      1e-07
+     ],
+     "p1": [
+      0.0,
+      150.0,
+      1e-07
+     ],
+     "length": 300.0,
+     "normal": [
+      0.0,
+      0.0,
+      -1.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      44.44444444444446,
+      -150.0,
+      1e-07
+     ],
+     "p1": [
+      44.44444444444446,
+      150.0,
+      1e-07
+     ],
+     "length": 300.0,
+     "normal": [
+      0.0,
+      0.0,
+      -1.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      88.88888888888886,
+      -150.0,
+      1e-07
+     ],
+     "p1": [
+      88.88888888888886,
+      150.0,
+      1e-07
+     ],
+     "length": 300.0,
+     "normal": [
+      0.0,
+      0.0,
+      -1.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      133.33333333333337,
+      -150.0,
+      1e-07
+     ],
+     "p1": [
+      133.33333333333337,
+      150.0,
+      1e-07
+     ],
+     "length": 300.0,
+     "normal": [
+      0.0,
+      0.0,
+      -1.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      177.77777777777777,
+      -150.0,
+      1e-07
+     ],
+     "p1": [
+      177.77777777777777,
+      150.0,
+      1e-07
+     ],
+     "length": 300.0,
+     "normal": [
+      0.0,
+      0.0,
+      -1.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    }
+   ],
+   "twist_deg": 0.0,
+   "gaussian_scaled": 0.0,
+   "developable": true,
+   "kerf_offset": 3.5,
+   "coverage": 1.0
+  },
+  {
+   "index": 1,
+   "surface": "bspline",
+   "ruled": "exact",
+   "deviation": 0.0,
+   "family": "u",
+   "label": "wire",
+   "reason": "every ruling is free on both sides; corners keep the wire radius",
+   "max_ruling": 244.44444444444446,
+   "rulings": [
+    {
+     "p0": [
+      -177.77777777777777,
+      150.0,
+      1e-07
+     ],
+     "p1": [
+      -177.77777777777777,
+      150.0,
+      244.44444454444445
+     ],
+     "length": 244.44444444444446,
+     "normal": [
+      -0.0,
+      1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -133.33333333333334,
+      150.0,
+      1e-07
+     ],
+     "p1": [
+      -133.33333333333334,
+      150.0,
+      233.33333343333334
+     ],
+     "length": 233.33333333333334,
+     "normal": [
+      -0.0,
+      1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -88.88888888888889,
+      150.0,
+      1e-07
+     ],
+     "p1": [
+      -88.88888888888889,
+      150.0,
+      222.22222232222222
+     ],
+     "length": 222.22222222222223,
+     "normal": [
+      -0.0,
+      1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -44.44444444444446,
+      150.0,
+      1e-07
+     ],
+     "p1": [
+      -44.44444444444446,
+      150.0,
+      211.1111112111111
+     ],
+     "length": 211.11111111111111,
+     "normal": [
+      -0.0,
+      1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      0.0,
+      150.0,
+      1e-07
+     ],
+     "p1": [
+      0.0,
+      150.0,
+      200.0000001
+     ],
+     "length": 200.0,
+     "normal": [
+      -0.0,
+      1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      44.44444444444446,
+      150.0,
+      1e-07
+     ],
+     "p1": [
+      44.44444444444446,
+      150.0,
+      188.88888898888888
+     ],
+     "length": 188.88888888888889,
+     "normal": [
+      -0.0,
+      1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      88.88888888888891,
+      150.0,
+      1e-07
+     ],
+     "p1": [
+      88.88888888888891,
+      150.0,
+      177.77777787777777
+     ],
+     "length": 177.77777777777777,
+     "normal": [
+      -0.0,
+      1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      133.33333333333337,
+      150.0,
+      1e-07
+     ],
+     "p1": [
+      133.33333333333337,
+      150.0,
+      166.66666676666665
+     ],
+     "length": 166.66666666666666,
+     "normal": [
+      -0.0,
+      1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      177.77777777777777,
+      150.0,
+      1e-07
+     ],
+     "p1": [
+      177.77777777777777,
+      150.0,
+      155.55555565555554
+     ],
+     "length": 155.55555555555554,
+     "normal": [
+      -0.0,
+      1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    }
+   ],
+   "twist_deg": 0.0,
+   "gaussian_scaled": 0.0,
+   "developable": true,
+   "kerf_offset": 3.5,
+   "coverage": 1.0
+  },
+  {
+   "index": 2,
+   "surface": "bspline",
+   "ruled": "exact",
+   "deviation": 0.0,
+   "family": "u",
+   "label": "wire",
+   "reason": "every ruling is free on both sides; corners keep the wire radius",
+   "max_ruling": 312.8917297850829,
+   "rulings": [
+    {
+     "p0": [
+      -177.77777777777777,
+      150.0,
+      244.44444454444445
+     ],
+     "p1": [
+      -177.77777777777777,
+      -150.0000000000001,
+      155.55555565555554
+     ],
+     "length": 312.8917297850829,
+     "normal": [
+      0.0,
+      -0.2840883296913739,
+      0.9587981127083872
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -133.33333333333334,
+      150.0,
+      233.33333343333334
+     ],
+     "p1": [
+      -133.33333333333334,
+      -150.0000000000001,
+      166.66666676666665
+     ],
+     "length": 307.3181485764297,
+     "normal": [
+      0.0,
+      -0.21693045781865605,
+      0.9761870601839527
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -88.88888888888889,
+      150.0,
+      222.22222232222222
+     ],
+     "p1": [
+      -88.88888888888889,
+      -150.0000000000001,
+      177.77777787777777
+     ],
+     "length": 303.27431253235966,
+     "normal": [
+      0.0,
+      -0.14654866108946227,
+      0.9892034623538708
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -44.44444444444446,
+      150.0,
+      211.1111112111111
+     ],
+     "p1": [
+      -44.44444444444446,
+      -150.0000000000001,
+      188.88888898888888
+     ],
+     "length": 300.8219193484642,
+     "normal": [
+      0.0,
+      -0.07387168551531174,
+      0.997267754456709
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      0.0,
+      150.0,
+      200.0000001
+     ],
+     "p1": [
+      0.0,
+      -150.0000000000001,
+      200.0000001
+     ],
+     "length": 300.0000000000001,
+     "normal": [
+      -0.0,
+      0.0,
+      1.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      44.44444444444446,
+      150.0,
+      188.88888898888888
+     ],
+     "p1": [
+      44.44444444444446,
+      -150.0000000000001,
+      211.1111112111111
+     ],
+     "length": 300.8219193484642,
+     "normal": [
+      -0.0,
+      0.07387168551531177,
+      0.997267754456709
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      88.88888888888891,
+      150.0,
+      177.77777787777777
+     ],
+     "p1": [
+      88.88888888888891,
+      -150.0000000000001,
+      222.22222232222222
+     ],
+     "length": 303.27431253235966,
+     "normal": [
+      -0.0,
+      0.14654866108946227,
+      0.9892034623538708
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      133.33333333333337,
+      150.0,
+      166.66666676666665
+     ],
+     "p1": [
+      133.33333333333337,
+      -150.0000000000001,
+      233.33333343333334
+     ],
+     "length": 307.3181485764297,
+     "normal": [
+      -0.0,
+      0.21693045781865605,
+      0.9761870601839527
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      177.77777777777777,
+      150.0,
+      155.55555565555554
+     ],
+     "p1": [
+      177.77777777777777,
+      -150.0000000000001,
+      244.44444454444445
+     ],
+     "length": 312.8917297850829,
+     "normal": [
+      -0.0,
+      0.2840883296913739,
+      0.9587981127083872
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    }
+   ],
+   "twist_deg": 4.236394799058849,
+   "gaussian_scaled": 0.7222222231111106,
+   "developable": false,
+   "kerf_offset": 3.5,
+   "coverage": 1.0
+  },
+  {
+   "index": 3,
+   "surface": "bspline",
+   "ruled": "exact",
+   "deviation": 0.0,
+   "family": "u",
+   "label": "wire",
+   "reason": "every ruling is free on both sides; corners keep the wire radius",
+   "max_ruling": 244.44444444444446,
+   "rulings": [
+    {
+     "p0": [
+      -177.77777777777777,
+      -150.0,
+      155.55555565555554
+     ],
+     "p1": [
+      -177.77777777777777,
+      -150.0,
+      1e-07
+     ],
+     "length": 155.55555555555554,
+     "normal": [
+      0.0,
+      -1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -133.33333333333334,
+      -150.0,
+      166.66666676666665
+     ],
+     "p1": [
+      -133.33333333333334,
+      -150.0,
+      1e-07
+     ],
+     "length": 166.66666666666666,
+     "normal": [
+      0.0,
+      -1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -88.88888888888889,
+      -150.0,
+      177.77777787777777
+     ],
+     "p1": [
+      -88.88888888888889,
+      -150.0,
+      1e-07
+     ],
+     "length": 177.77777777777777,
+     "normal": [
+      0.0,
+      -1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -44.44444444444446,
+      -150.0,
+      188.88888898888888
+     ],
+     "p1": [
+      -44.44444444444446,
+      -150.0,
+      1e-07
+     ],
+     "length": 188.88888888888889,
+     "normal": [
+      0.0,
+      -1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      0.0,
+      -150.0,
+      200.0000001
+     ],
+     "p1": [
+      0.0,
+      -150.0,
+      1e-07
+     ],
+     "length": 200.0,
+     "normal": [
+      0.0,
+      -1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      44.44444444444446,
+      -150.0,
+      211.1111112111111
+     ],
+     "p1": [
+      44.44444444444446,
+      -150.0,
+      1e-07
+     ],
+     "length": 211.11111111111111,
+     "normal": [
+      0.0,
+      -1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      88.88888888888891,
+      -150.0,
+      222.22222232222222
+     ],
+     "p1": [
+      88.88888888888891,
+      -150.0,
+      1e-07
+     ],
+     "length": 222.22222222222223,
+     "normal": [
+      0.0,
+      -1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      133.33333333333337,
+      -150.0,
+      233.33333343333334
+     ],
+     "p1": [
+      133.33333333333337,
+      -150.0,
+      1e-07
+     ],
+     "length": 233.33333333333334,
+     "normal": [
+      0.0,
+      -1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      177.77777777777777,
+      -150.0,
+      244.44444454444445
+     ],
+     "p1": [
+      177.77777777777777,
+      -150.0,
+      1e-07
+     ],
+     "length": 244.44444444444446,
+     "normal": [
+      0.0,
+      -1.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    }
+   ],
+   "twist_deg": 0.0,
+   "gaussian_scaled": 0.0,
+   "developable": true,
+   "kerf_offset": 3.5,
+   "coverage": 1.0
+  },
+  {
+   "index": 4,
+   "surface": "plane",
+   "ruled": "exact",
+   "deviation": 0.0,
+   "family": "plane:112.5",
+   "label": "wire",
+   "reason": "every ruling is free on both sides; corners keep the wire radius",
+   "max_ruling": 224.570636630332,
+   "rulings": [
+    {
+     "p0": [
+      -200.0,
+      144.0849988880185,
+      248.02839198846047
+     ],
+     "p1": [
+      -200.0,
+      150.0000559018352,
+      229.04383213332721
+     ],
+     "length": 19.88470297414169,
+     "normal": [
+      -1.0,
+      0.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -200.0,
+      93.64944637965115,
+      231.21654115234287
+     ],
+     "p1": [
+      -200.0,
+      150.00005590179387,
+      50.35750347147316
+     ],
+     "length": 189.4343757198446,
+     "normal": [
+      -1.0,
+      0.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -200.0,
+      43.21389387121846,
+      214.40469031643508
+     ],
+     "p1": [
+      -200.0,
+      110.0164063867395,
+      -5.5802129801665976e-05
+     ],
+     "length": 224.570636630332,
+     "normal": [
+      -1.0,
+      0.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -200.0,
+      -7.221658636937548,
+      197.59283947963917
+     ],
+     "p1": [
+      -200.0,
+      54.34275212803715,
+      -5.580160630219998e-05
+     ],
+     "length": 206.96166055205435,
+     "normal": [
+      -1.0,
+      0.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -200.0,
+      -57.6572111453703,
+      180.78098864373132
+     ],
+     "p1": [
+      -200.0,
+      -1.3309021303884663,
+      -5.58019710379971e-05
+     ],
+     "length": 189.35268447563723,
+     "normal": [
+      -1.0,
+      0.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -200.0,
+      -108.09276365380299,
+      163.96913780782356
+     ],
+     "p1": [
+      -200.0,
+      -57.00455638909088,
+      -5.580144748879311e-05
+     ],
+     "length": 171.7437083982898,
+     "normal": [
+      -1.0,
+      0.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      -200.0,
+      -150.00005590160688,
+      119.78556984393593
+     ],
+     "p1": [
+      -200.0,
+      -112.6782106476139,
+      -5.5801499703026045e-05
+     ],
+     "length": 125.46519933603679,
+     "normal": [
+      -1.0,
+      0.0,
+      0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    }
+   ],
+   "twist_deg": 8.537736462515939e-07,
+   "gaussian_scaled": 0.0,
+   "developable": true,
+   "kerf_offset": 3.5,
+   "coverage": 1.0
+  },
+  {
+   "index": 5,
+   "surface": "plane",
+   "ruled": "exact",
+   "deviation": 0.0,
+   "family": "plane:45",
+   "label": "wire",
+   "reason": "every ruling is free on both sides; corners keep the wire radius",
+   "max_ruling": 226.3372103193051,
+   "rulings": [
+    {
+     "p0": [
+      200.0,
+      113.88887025493995,
+      -5.5801847218819964e-05
+     ],
+     "p1": [
+      200.0,
+      150.00005590175277,
+      108.33350113859115
+     ],
+     "length": 114.19359565310913,
+     "normal": [
+      1.0,
+      0.0,
+      -0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      200.0,
+      56.48146284770212,
+      -5.580133832811261e-05
+     ],
+     "p1": [
+      200.0,
+      110.83335101114835,
+      163.0556086890004
+     ],
+     "length": 171.8757617272362,
+     "normal": [
+      1.0,
+      0.0,
+      -0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      200.0,
+      -0.9259445596884746,
+      -5.580128781562953e-05
+     ],
+     "p1": [
+      200.0,
+      59.1666843444051,
+      180.27783091099295
+     ],
+     "length": 190.0295779242038,
+     "normal": [
+      1.0,
+      0.0,
+      -0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      200.0,
+      -58.333351967219016,
+      -5.580165721969242e-05
+     ],
+     "p1": [
+      200.0,
+      7.500017677629927,
+      197.50005313288963
+     ],
+     "length": 208.18339412151295,
+     "normal": [
+      1.0,
+      0.0,
+      -0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      200.0,
+      -115.74075937473134,
+      -5.580197181959411e-05
+     ],
+     "p1": [
+      200.0,
+      -44.166648988974316,
+      214.72227535529933
+     ],
+     "length": 226.3372103193051,
+     "normal": [
+      1.0,
+      0.0,
+      -0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      200.0,
+      -150.00005590173254,
+      69.44427683924673
+     ],
+     "p1": [
+      200.0,
+      -95.83331565579697,
+      231.94449757705345
+     ],
+     "length": 171.29027260386553,
+     "normal": [
+      1.0,
+      0.0,
+      -0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    },
+    {
+     "p0": [
+      200.0,
+      -150.00005590174322,
+      241.66649906143726
+     ],
+     "p1": [
+      200.0,
+      -147.4999823223382,
+      249.16671979965233
+     ],
+     "length": 7.905926828929692,
+     "normal": [
+      1.0,
+      0.0,
+      -0.0
+     ],
+     "wire_free": [
+      true,
+      true
+     ],
+     "tool_free": [
+      true,
+      true
+     ],
+     "wire_room": [
+      true,
+      true
+     ],
+     "tool_room": [
+      true,
+      true
+     ]
+    }
+   ],
+   "twist_deg": 1.2074182697257333e-06,
+   "gaussian_scaled": 0.0,
+   "developable": true,
+   "kerf_offset": 3.5,
+   "coverage": 1.0
+  }
+ ],
+ "rules": {
+  "wire_diameter": 7.0,
+  "tool_radius": 5.0,
+  "wire_length_max": null,
+  "ruled_tol": 0.01,
+  "n_rulings": 9,
+  "n_samples": 48,
+  "plane_angles": 8,
+  "trim_step": 1.0,
+  "vibration": 0.0,
+  "developable_tol": 0.01,
+  "curvature_samples": 9
+ },
+ "scale": 559.0169947148298
+}

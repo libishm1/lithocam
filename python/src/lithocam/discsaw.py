@@ -330,7 +330,10 @@ def profile_cuts(outline, *, top: float, thickness: float, blade_diameter: float
             def centre(u, dd=d):
                 return base + u * t3 + (R - dd) * up + 0.5 * kerf * N3
 
-            lift = (d + lead_clearance) * up
+            # The lead points keep the whole blade above the slab top. On an undercut mitre (sin(beta) < 0) the far
+            # kerf face sits kerf * |sin(beta)| lower than the mid-plane, so the lift along the blade plane grows by
+            # that drop over cos(beta); without it the far rim was 1.414 mm under the top at -45 deg with a 4 mm kerf.
+            lift = (d + lead_clearance + kerf * max(0.0, -sb[i]) / cb[i]) * up
             out.append(Cut(
                 edge=i, pass_index=k, start=tuple(centre(u_b)), end=tuple(centre(u_f)),
                 normal=tuple(N3), direction=tuple(t3), depth=float(d), bevel=float(betas[i]), kind="profile",
@@ -970,7 +973,13 @@ def ruled_disc_cuts(face, *, blade_diameter: float, kerf: float, flange_diameter
 
             oc_s, oc_e = max(0.0, -u_b), max(0.0, u_f - fr.L)
             un_s, un_e = max(0.0, u_b), max(0.0, fr.L - u_f)
-            lift = (d + lead_clearance) * up
+            # as in profile_cuts: the lower kerf face of a blade whose normal points down sits kerf * |N_z| under
+            # the mid-plane offset, so the lead lift along the blade plane grows by that drop over up_z
+            if up[2] <= 1e-9:                       # a blade plane that does not rise: no lead above the top exists
+                raise ValueError("ruling {}: the blade plane does not rise from the slab; no lead point above the top".format(
+                    rf_.index))
+            drop = kerf * max(0.0, -float(N[2])) / float(up[2])
+            lift = (d + lead_clearance + drop) * up
             bev = _bevel_deg(fr, tau_p)
             out.append(Cut(
                 edge=rf_.index, pass_index=k, start=tuple(centre(u_b)), end=tuple(centre(u_f)), normal=tuple(N),

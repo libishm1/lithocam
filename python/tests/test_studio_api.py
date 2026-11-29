@@ -5,6 +5,8 @@ import math
 
 import pytest
 
+from cable_example import EXAMPLE_CABLE, example_cable  # noqa: E402,F401
+
 np = pytest.importorskip("numpy")
 try:
     from lithocam.studio.core import lc  # noqa: F401
@@ -36,6 +38,7 @@ def test_program_from_code_simulates_posts_and_round_trips(tmp_path, robot):
     stl = tmp_path / "dome.stl"
     write_dome_stl(stl)
     s = api.Session(robot, material="granite")
+    example_cable(s)        # EXAMPLE cable data (tests/cable_example.py)
     s.load_part(stl, stock_margin=3.0)
     s.set_work_frame([0.55, 0.15, 0.05] if robot == "ur10e" else [1.6, 0.0, 0.3])
     home = np.degrees(program.HOME[robot]).tolist()
@@ -49,12 +52,13 @@ def test_program_from_code_simulates_posts_and_round_trips(tmp_path, robot):
     assert r.ok, r.summary() + "\n" + "\n".join(r.messages)
     native = program.ROBOTS[robot][2]
     for d in (native, "cl"):
-        assert s.post("Main", d).strip()
+        assert s.post("Main", d, collisions=False, allow_no_collisions=True).strip()
     other = "rapid"
     with pytest.raises(api.ApiError, match="another controller"):
-        s.post("Main", other)
+        s.post("Main", other, collisions=False, allow_no_collisions=True)
     f = s.save(tmp_path / "st.lcs.json")
     s2 = api.Session.open(f)
+    example_cable(s2)        # EXAMPLE cable data (tests/cable_example.py)
     assert s2.station.part_path and s2.part is not None       # relative part path resolves on open
     assert s2.simulate("Main").samples == r.samples
     assert post.write(s2.simulate("Main").expansion.records, "cl") == post.write(r.expansion.records, "cl")
@@ -88,6 +92,7 @@ def test_feed_error_blocks_posting(tmp_path):
     stl = tmp_path / "dome.stl"
     write_dome_stl(stl)
     s = api.Session("ur10e", material="granite")
+    example_cable(s)        # EXAMPLE cable data (tests/cable_example.py)
     s.load_part(stl)
     s.set_work_frame([0.55, 0.15, 0.05])
     s.station.material = "no_such_material"           # no cutting data, the tool has no feed
@@ -98,7 +103,7 @@ def test_feed_error_blocks_posting(tmp_path):
     r = s.simulate("Main")
     if r.errors:
         with pytest.raises(api.ApiError, match="no feed"):
-            s.post("Main", "urscript")
+            s.post("Main", "urscript", collisions=False, allow_no_collisions=True)
 
 
 def test_wire_cnc_export_from_a_station(tmp_path):

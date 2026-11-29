@@ -9,14 +9,47 @@ python cells/make_cells.py
 | Cell | Robot | Kinematics source | IK |
 |---|---|---|---|
 | `ur10e` | Universal Robots UR10e | published DH parameters (d1 0.1807, a2 -0.6127, a3 -0.57155, d4 0.17415, d5 0.11985, d6 0.11655) | Tesseract UR solver, verified, with a KDL fallback |
-| `kr120` | KUKA KR120 R2500 PRO | ROS-Industrial `kuka_experimental` (BSD) joint origins, axes and limits | OPW, verified, with a KDL fallback |
+| `kr120` | KUKA KR120 R2500 PRO | ROS-Industrial `kuka_experimental` (Apache-2.0) joint origins and axes; axis ranges and speeds from KUKA (below), not from that package | OPW, verified, with a KDL fallback |
+| `kr480_r3330_mt`, `kr500_r2830_mt` | KUKA KR 480 R3330 MT, KR 500 R2830 MT | KUKA KR 500 FORTEC operating instructions (dimensions); axis data from the KUKA MT data sheet (below) | OPW, with a KDL fallback |
 | `irb6700` | ABB IRB 6700-200/2.60 | ROS-Industrial `abb_irb6700_support` (Apache-2.0) joint origins, axes, limits and meshes; the two balancer mimic joints are left out | OPW, verified, with a KDL fallback; RAPID post, turntable as E1 |
+
+## Axis ranges and speeds: the maker documents
+
+Every cell's axis ranges and speeds were checked against the maker's own documents on 2026-11-24
+(`maker_data.json`, written by `make_cells.py`; the robot library is in docs/ROBOT_DATA.md). A cell file is for one
+robot variant only. A robot of another variant, or one with a dress pack or cable option, needs its own ranges and
+speeds.
+
+| Cell | Variant | Maker document | Number | Revision | Date | Where |
+|---|---|---|---|---|---|---|
+| `ur10e` | UR10e | UR10e User Manual, PolyScope 5 | 711-039-00 | Software 5.26, Document 10.17.215 | 2026 | section 3.1, printed p. 18 |
+| `kr120` | KR 120 R2500 pro, standard, floor | KUKA Robotik Typenuebersicht (axis data table) | RR/DE/10/0416 | Edition April 2016 | 2016-04 | PDF page 3, column 21 'KR QUANTEC pro', first row |
+| `kr500_r2830_mt` | KR 500 R2830 MT | KR 500 MT FORTEC data sheet; KUKA Robotik Typenuebersicht | none printed; RR/DE/10/0416 | none printed; April 2016 | 2014-05; 2016-04 | page 1 'Axis data'; PDF page 3, column 31 |
+| `kr480_r3330_mt` | KR 480 R3330 MT | KR 500 MT FORTEC data sheet; KUKA Robotik Typenuebersicht | none printed; RR/DE/10/0416 | none printed; April 2016 | 2014-05; 2016-04 | page 1 'Axis data'; PDF page 3, column 31 |
+| `irb6700` | IRB 6700-200/2.60 | IRB 6700 data sheet | ROB0252EN | J | not recorded | axis table, 200/2.60 column |
+
+Values and changes:
+
+- `ur10e`: every joint +-360 deg except the elbow +-160 deg; base and shoulder 120 deg/s, the others 180 deg/s. The
+  elbow is +-160 deg by the owner's choice (2026-11-25) from the PolyScope 5 manual above. The UR10e data sheet
+  (November 2026) and the PolyScope X manual 718-688-00 (p. 16) give the elbow +-360 deg.
+- `kr120`: A1 +-185, A2 -140/-5, A3 -120/+155, A4 +-350, A5 +-125, A6 +-350 deg; 136, 130, 120, 292, 258, 284 deg/s.
+  The upstream `kr120r2500pro_macro.xacro` carries another model's values (the KR 16-2 row of the same KUKA table);
+  the cell held them until 2026-11-25. The URDF uses KUKA's zero and signs.
+- `kr500_r2830_mt`, `kr480_r3330_mt`: A1 +-185, A2 -130/+20, A3 -100/+144, A4 +-350, A5 +-120, A6 +-350 deg;
+  45, 45, 45, 90, 83, 130 deg/s. The MT arms are slower on A1 to A3 than the standard KR 500 FORTEC arms
+  (90, 80, 75 deg/s), whose values the cells held until 2026-11-25.
+- `irb6700`: the cell is the IRB 6700-200/2.60. Its six ranges and six speeds match ROB0252EN Rev. J for that
+  variant: axis 1 +-170, axis 2 -65/+85, axis 3 -180/+70, axis 4 +-300, axis 5 +-130, axis 6 +-360 deg; 110, 110,
+  110, 190, 150, 210 deg/s. Other IRB 6700 variants in the same data sheet are slower (100, 90, 90, 170, 120,
+  190 deg/s): do not use this cell file for them unchanged. With ABB's integrated dress pack option axis 5 is
+  +-120 deg and axis 6 +-220 deg.
 
 ## How IK is verified
 
 `lithocam.robot.Cell.ik` keeps an analytic solution only when its forward kinematics reach the target and its joints are within limits. When no analytic solution survives, KDL is run from several seeds.
 
-With these files the analytic solvers agree with KDL on most poses, not all: about 83% of solutions for the UR10e and 54% for the KR120. The remaining frame-convention mismatch is an open item. Results are still correct, because every solution is checked.
+With these files the analytic solvers agree with KDL on most poses, not all: about 83% of solutions for the UR10e and 54% for the KR120 (measured with the joint limits before 2026-11-25). The remaining frame-convention mismatch is an open item. Results are still correct, because every solution is checked.
 
 ## Geometry
 
@@ -24,13 +57,34 @@ Visual and collision geometry are the official meshes (`meshes/`, from Universal
 
 ![UR10e wire sweep](../docs/media/robot_wire_sweep.gif) ![KR120 wire sweep](../docs/media/robot_wire_sweep_kr120.gif)
 
-Both robots are drawn with their official meshes (`meshes/`, licences there). The paths are verified for kinematics only: in the UR10e's face-2 sweep the arm passes through the column. Collision checking against the part is the next step; the cells already carry the official collision meshes.
+Both robots are drawn with their official meshes (`meshes/`, licences there). The paths are verified for kinematics only: in the UR10e's face-2 sweep the arm passes through the column. The cells carry the official collision meshes; collision checks are described in docs/COLLISION.md.
+
+## Self-collision exclusions (2026-11-17)
+
+The SRDF exclusions are sampled, not written by a fixed rule. `python cells/make_cells.py` (needs the
+tesseract-robotics wheel, about 100 s) writes the URDFs, then checks the candidate pairs in 10,000 seeded random
+poses (numpy default_rng(20261117)) in an oracle copy of each cell without exclusions:
+
+- Adjacent links and the bolted bow: excluded (reason `Adjacent`).
+- Candidates (links two apart; the bow with the link before the last): excluded only when they never met (reason
+  `Never`); a candidate that met is checked.
+- Pairs three or more links apart: always checked.
+- A candidate that meets in every sample is a hull too fat for its link: checked, and `make_cells.py` prints it (the
+  KR 480 and KR 500 primitive wrists).
+
+The run is deterministic: the same command writes the same files.
+
+## The wire
+
+Each bow carries `wiresaw_wire`, a cylinder on the wire's centre line between the pulley bottoms (0.1 mm across). A
+wire step gives it the wire tool's diameter (`lithocam.robot.Cell.set_wire_diameter`), and wire mode allows its
+contact with the part (the cut); against everything else it is checked.
 
 ## External axes
 
 The linear track and the turntable are handled by sampling in `lithocam.robot.wire_reach_ext` (`Positioners`). For each target it tries track positions and table angles nearest-first to the previous choice, then solves the arm's verified IK.
 
-Measured results:
+Measured results (with the joint limits before 2026-11-25; with the KUKA ranges the KR120 cell now holds, the track case reaches 89% of the rulings, tests/test_robot.py):
 
 | Robot and part | Fixed | With external axes | Positions used |
 |---|---|---|---|
