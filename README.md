@@ -208,9 +208,10 @@ Plug-in posts from ROS-Industrial robodk_postprocessors, Apache-2.0 ([ros-indust
 
 Cite the software with the data in `CITATION.cff` (on GitHub: "Cite this repository"):
 
-> Murugesan, L. lithocam: an open CAM layer for stone, version 0.1.0a1. https://github.com/libishm1/lithocam
+> Murugesan, L. (2026). lithocam: an open CAM layer for stone (0.1.0a1). Zenodo. https://doi.org/10.5281/zenodo.24643213
 
-A DOI is not assigned yet. Results in this version come from simulation only (see Known limits).
+DOI: [10.5281/zenodo.24643213](https://doi.org/10.5281/zenodo.24643213). Results in this version come from simulation, tests and review (see Known
+limits).
 
 ## Licence
 

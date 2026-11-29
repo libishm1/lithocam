@@ -11,6 +11,8 @@ authors:
     given-names: Libish
     orcid: "https://orcid.org/0009-0004-3238-4202"
 version: 0.1.0a1
+doi: 10.5281/zenodo.24643213
+date-released: 2026-11-29
 license: Apache-2.0
 repository-code: "https://github.com/libishm1/lithocam"
 keywords:
