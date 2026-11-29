@@ -5,11 +5,11 @@ from simulation, tests and review. The CAM layer is under test with partner fact
 no measured cut or controller run is published with this release. Read
 `docs/RELEASE_NOTES_0.1.0a1.md` ("Known limits") before you use a result.
 
-## [0.1.0a1] - unreleased
+## [0.1.0a1] - 2026-11-29
 
 The first pre-release after the public commit 9898f5f. The version is 0.1.0a1 in `python/pyproject.toml` and
 `python/src/lithocam/__init__.py`. `CMakeLists.txt` and `cells/package.xml` carry 0.1.0, because they take numbers only.
-No tag exists yet.
+Tag `v0.1.0a1`. DOI 10.5281/zenodo.24643213.
 
 ### Added
 
