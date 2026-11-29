@@ -21,6 +21,13 @@ The labels are geometric reachability for a straight wire or tool. They are not 
 inside a closed contour also needs a threading hole, and the robot and bow clearance are checked later in the
 motion planner.
 
+Wire metrics per face (port of Frahan WireSawFeasibility, see lithocam.ruledmesh): `twist_deg`, the largest axial
+angle between consecutive rulings; `gaussian_scaled`, the largest |K| times the face's bounding-box diagonal squared
+over a grid of points inside the trim, and `developable` when it is at most `Rules.developable_tol` (1e-2, Frahan's
+bound); `kerf_offset` = (wire_diameter + vibration) / 2 with `Rules.vibration` the caller's vibration and positioning
+allowance (0 when none is stated); `coverage`, the share of the sampled parameter lines that cross the face and gave a
+ruling (a wire plan should refuse a face below 1). Mesh face groups: lithocam.ruledmesh.
+
 Needs OpenCascade through OCP (`pip install cadquery-ocp`, or build123d which brings it).
 
     python -m lithocam.ruled part.step [--json out.json] [--wire-diameter 7] [--tool-radius 5]
@@ -38,6 +45,7 @@ from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepClass import BRepClass_FaceClassifier
 from OCP.BRepClass3d import BRepClass3d_SolidClassifier
 from OCP.BRepGProp import BRepGProp_Face
+from OCP.BRepLProp import BRepLProp_SLProps
 from OCP.BRepTools import BRepTools
 from OCP.GeomAbs import GeomAbs_SurfaceType as ST
 from OCP.gp import gp_Dir, gp_Lin, gp_Pnt, gp_Pnt2d, gp_Vec
@@ -67,6 +75,9 @@ class Rules:
     plane_angles: int = 8             # in-plane ruling directions tried on a planar face (0 to 180 degrees)
     trim_step: float = 1.0            # on planes, sample the trim at least this often (model units): finds gaps
                                       # in a face (openings, slots) at least this wide
+    vibration: float = 0.0            # wire vibration and positioning allowance in the kerf offset (model units)
+    developable_tol: float = 1e-2     # |K| x diagonal^2 at most this: developable (Frahan WireSawFeasibility)
+    curvature_samples: int = 9        # n x n parameter grid for the curvature check
 
 
 @dataclass
@@ -92,6 +103,11 @@ class FaceResult:
     reason: str
     max_ruling: float = 0.0
     rulings: List[Ruling] = field(default_factory=list)
+    twist_deg: float = 0.0                       # largest angle between consecutive rulings
+    gaussian_scaled: Optional[float] = None      # max |K| x face diagonal^2 inside the trim
+    developable: Optional[bool] = None
+    kerf_offset: float = 0.0                     # (wire_diameter + vibration) / 2
+    coverage: float = 0.0                        # share of the parameter lines across the face that gave a ruling
 
 
 @dataclass
@@ -329,11 +345,20 @@ def _normal(face, u: float, v: float) -> Vec3:
     return (vec.X() / m, vec.Y() / m, vec.Z() / m) if m > 0 else (0.0, 0.0, 0.0)
 
 
+class _RulingList(list):
+    """Rulings of one face, with the parameter lines that cross the face (for the coverage)."""
+    crossed: set = set()
+
+
 def _rulings(face, a, family: str, uv, rules: Rules, acc: _Access) -> List[Ruling]:
-    out = []
+    out = _RulingList()
+    out.crossed = set()
     tol = 1e-7 * acc.scale
-    for uv0, uv1 in _param_lines(a, family, uv, rules.n_rulings):
-        for t0, t1 in _clip(face, uv0, uv1, rules.n_samples, tol, rules.trim_step if family.startswith("plane") else 0.0):
+    for li, (uv0, uv1) in enumerate(_param_lines(a, family, uv, rules.n_rulings)):
+        ivs = _clip(face, uv0, uv1, rules.n_samples, tol, rules.trim_step if family.startswith("plane") else 0.0)
+        if ivs:
+            out.crossed.add(li)
+        for t0, t1 in ivs:
             q0 = (uv0[0] + t0 * (uv1[0] - uv0[0]), uv0[1] + t0 * (uv1[1] - uv0[1]))
             q1 = (uv0[0] + t1 * (uv1[0] - uv0[0]), uv0[1] + t1 * (uv1[1] - uv0[1]))
             p0, p1 = _pt(a.Value(*q0)), _pt(a.Value(*q1))
@@ -345,6 +370,7 @@ def _rulings(face, a, family: str, uv, rules: Rules, acc: _Access) -> List[Rulin
             tc, tr = acc.free_sides(p0, p1, n, rules.tool_radius)
             out.append(Ruling(p0=p0, p1=p1, length=ln, normal=n, wire_free=wc, tool_free=tc,
                               wire_room=wr, tool_room=tr))
+            out[-1].line = li                      # the parameter line it came from (coverage); not serialised
     return out
 
 
@@ -367,6 +393,47 @@ def _label(rulings: List[Ruling], rules: Rules) -> Tuple[str, str]:
     return "point", "{} of {} rulings blocked on both sides".format(blocked, len(rulings))
 
 
+# ---------------------------------------------------------------- wire metrics (port of Frahan WireSawFeasibility)
+
+def _face_diagonal(face) -> float:
+    box = Bnd_Box()
+    _static(BRepBndLib, "Add")(face, box)
+    return box.CornerMin().Distance(box.CornerMax())
+
+
+def gaussian_scaled(face, a, uv, rules: Rules) -> float:
+    """Largest |Gaussian curvature| x the face's bounding-box diagonal squared over an n x n grid of parameter points
+    inside the trim (Frahan: max |K| x charLen^2)."""
+    umin, umax, vmin, vmax = uv
+    n = max(2, rules.curvature_samples)
+    L = _face_diagonal(face)
+    tol = 1e-7 * max(L, 1e-300)
+    props = BRepLProp_SLProps(a, 2, tol)
+    kmax = 0.0
+    for i in range(n):
+        for j in range(n):
+            u = umin + (i + 0.5) / n * (umax - umin)
+            v = vmin + (j + 0.5) / n * (vmax - vmin)
+            if BRepClass_FaceClassifier(face, gp_Pnt2d(u, v), tol).State() == TopAbs_OUT:
+                continue
+            props.SetParameters(u, v)
+            if props.IsCurvatureDefined():
+                kmax = max(kmax, abs(props.GaussianCurvature()))
+    return kmax * L * L
+
+
+def wire_metrics(face, a, uv, rulings: List[Ruling], rules: Rules) -> dict:
+    """twist_deg, gaussian_scaled, developable, kerf_offset, coverage of one face (see the module text)."""
+    from .ruledmesh import kerf_offset, max_twist_deg  # noqa: PLC0415
+    tw = max_twist_deg([[r.p1[k] - r.p0[k] for k in range(3)] for r in rulings])
+    g = gaussian_scaled(face, a, uv, rules)
+    lines = len({getattr(r, "line", None) for r in rulings} - {None})
+    crossed = len(getattr(rulings, "crossed", ())) or lines
+    return {"twist_deg": tw, "gaussian_scaled": g, "developable": g <= rules.developable_tol,
+            "kerf_offset": kerf_offset(rules.wire_diameter, rules.vibration),
+            "coverage": (lines / crossed) if crossed else 0.0}
+
+
 # ---------------------------------------------------------------- driver
 
 _NAMES = {ST.GeomAbs_Plane: "plane", ST.GeomAbs_Cylinder: "cylinder", ST.GeomAbs_Cone: "cone",
@@ -387,8 +454,12 @@ def analyse_shape(shape, rules: Optional[Rules] = None) -> RuledReport:
         ruled, dev, fams = ruled_families(a, uv, rules, scale)
         name = _NAMES.get(a.GetType(), "other")
         if not fams:
+            from .ruledmesh import kerf_offset  # noqa: PLC0415
+            g = gaussian_scaled(face, a, uv, rules)
             results.append(FaceResult(i, name, ruled, dev, None, "point",
-                                      "not ruled (iso-curve deviation {:.4g})".format(dev)))
+                                      "not ruled (iso-curve deviation {:.4g})".format(dev), gaussian_scaled=g,
+                                      developable=g <= rules.developable_tol,
+                                      kerf_offset=kerf_offset(rules.wire_diameter, rules.vibration)))
             continue
         best = None
         for fam in fams:
@@ -399,7 +470,8 @@ def analyse_shape(shape, rules: Optional[Rules] = None) -> RuledReport:
             if best is None or key > best[0]:
                 best = (key, fam, label, reason, rs, longest)
         _, fam, label, reason, rs, longest = best
-        results.append(FaceResult(i, name, ruled, dev, fam, label, reason, longest, rs))
+        wm = wire_metrics(face, a, uv, rs, rules)
+        results.append(FaceResult(i, name, ruled, dev, fam, label, reason, longest, rs, **wm))
     return RuledReport(results, rules, scale)
 
 

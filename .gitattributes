@@ -1,3 +1,6 @@
 * text=auto eol=lf
 *.step -text
 *.stp -text
+# Windows batch files need CRLF (cmd mis-parses labels in LF files)
+*.cmd text eol=crlf
+*.bat text eol=crlf

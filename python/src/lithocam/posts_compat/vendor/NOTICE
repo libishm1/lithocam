@@ -1,0 +1,17 @@
+Plug-in posts from ROS-Industrial robodk_postprocessors, Apache-2.0.
+
+Source: https://github.com/ros-industrial-attic/robodk_postprocessors
+Commit: d7e6c1c07758d67d2906cfd638049bdff88cca72 (2018-10-01, "Merge pull request #15 from
+InstitutMaupertuis/motoman_speed_linear"), shallow clone of the default branch on 2026-11-14.
+Copyright 2017 RoboDK Software S.L. (header of every file). LICENSE in this folder is the repository's licence
+text; README.md is the repository's README.
+
+Files here: the 65 post files (*.py with a RobotPost class) and their toolbox robodk.py, copied unchanged except
+the six files below. Every original header is kept. lithocam loads these files as data in a sandbox
+(lithocam/posts_compat/adapter.py); they are not imported as Python modules.
+
+Modified by lithocam (2026-11-14), each file marked "Modified by lithocam" under its header:
+  Motoman.py, CLOOS.py, Panasonic.py   setSpeedJoints read an undefined name `speed`; it reads `speed_degs`.
+  KUKA_IIWA.py                         setSpeedJoints called the number `pi` as a function; it multiplies by `pi`.
+  KUKA_KRC2_CamRob.py,
+  KUKA_KRC2_CamRob_AvgSpeed.py         setSpeedJoints assigned an undefined name `accel_mmss`; the line is removed.

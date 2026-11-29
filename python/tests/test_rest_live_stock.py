@@ -4,6 +4,8 @@ steps, else the previous tool radius, and the log line that says which. No Qt.""
 import numpy as np
 import pytest
 
+from cable_example import EXAMPLE_CABLE, example_cable  # noqa: E402,F401
+
 try:
     from lithocam.studio.core import lc  # noqa: F401
 except ImportError:
@@ -38,7 +40,7 @@ def part():
 
 
 def _station(t):
-    return program.Station(robot="kr120", work_xyz=[1.6, 0.0, 0.3], stock=cam.stock_box(t, 3.0))
+    return example_cable(program.Station(robot="kr120", work_xyz=[1.6, 0.0, 0.3], stock=cam.stock_box(t, 3.0)))
 
 
 def _prog(*steps):

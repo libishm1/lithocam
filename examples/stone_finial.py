@@ -117,6 +117,7 @@ def main():
                     help="twoview: side and front silhouette profiles (default); hull: planes on the convex hull")
     ap.add_argument("--robots", default="ur10e,kr120", help="comma-separated: ur10e, kr120")
     ap.add_argument("--run", action="store_true", help="also expand, plan and post the programs")
+    pipeline.add_waste_args(ap)
     a = ap.parse_args()
     robots = [r.strip() for r in a.robots.split(",") if r.strip()]
     bad = [r for r in robots if r not in pipeline.CELLS]
@@ -132,7 +133,8 @@ def main():
     print("finial {:.1f} x {:.1f} x {:.1f} mm, {} triangles, volume {:.3f} dm3 (manifold3d {}, genus {})".format(
         *size, rep["faces"], rep["volume"] / 1e6, rep["manifold_status"], rep["manifold_genus"]))
     print("marble at 2.7 g/cm3: {:.1f} kg".format(rep["volume"] / 1e3 * 2.7 / 1e3))
-    pipeline.build_stations(V, F, a.out, "finial", a.cuts, robots=robots)
+    pipeline.build_stations(V, F, a.out, "finial", a.cuts, robots=robots, split_waste=a.split_waste,
+                            piece_mass_limit_kg=a.piece_mass_limit)
     if a.run:
         pipeline.run(Path(a.out), "finial", robots)
 

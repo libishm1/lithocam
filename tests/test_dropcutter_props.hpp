@@ -15,6 +15,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 
 #include "check.hpp"
 #include "lithocam/dropcutter.hpp"

@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from cable_example import EXAMPLE_CABLE, example_cable  # noqa: E402,F401
+
 np = pytest.importorskip("numpy")
 
 from lithocam import cell_io, post  # noqa: E402
@@ -226,6 +228,7 @@ def test_expansion_orders_process_records_and_posts_them(studio, tmp_path, robot
     dialect = NATIVE[robot]
     st = program.Station(robot=robot, work_xyz=work, stock=cam.stock_box(part[0], 3.0),
                          cell_io=_io_file(tmp_path, robot, FULL[dialect]))
+    example_cable(st)        # EXAMPLE cable data (tests/cable_example.py)
     ex = program.expand(st, program.load_robot(robot), raster_program(), tools, part)
     assert not ex.errors and ex.records[1].kind == "io_map"
     assert not any("no cell I/O" in m for m in ex.messages)

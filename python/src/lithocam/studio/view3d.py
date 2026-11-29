@@ -17,6 +17,7 @@ from PySide6.QtCore import QByteArray, QPoint, Qt
 from PySide6.QtGui import QColor, QMatrix4x4, QVector3D
 
 from .. import viz
+from . import theme
 from .gizmo import Camera, Gizmo, ring_points
 from .kinematics import Robot
 
@@ -64,13 +65,13 @@ def link_meshes(robot: Robot, cell: float = 0.003) -> Dict[str, List[Tuple[np.nd
                     if v.mesh.lower().endswith(".dae"):
                         loaded = viz.read_dae(v.mesh)
                     else:
-                        loaded = [(viz.read_stl(v.mesh) * np.asarray(v.scale), (0.7, 0.7, 0.72))]
+                        loaded = [(viz.read_stl(v.mesh) * np.asarray(v.scale), theme.rgb("scene_cell_mesh"))]
                     for tris, rgb in loaded:
                         parts.append((apply(v.origin, viz.decimate(tris, cell)), rgb))
                 elif v.box:
-                    parts.append((apply(v.origin, box_tris(v.box)), (0.72, 0.74, 0.78)))
+                    parts.append((apply(v.origin, box_tris(v.box)), theme.rgb("scene_cell_box")))
                 elif v.cylinder:
-                    parts.append((apply(v.origin, cylinder_tris(*v.cylinder)), (0.2, 0.2, 0.22)))
+                    parts.append((apply(v.origin, cylinder_tris(*v.cylinder)), theme.rgb("scene_cell_cyl")))
             except Exception:   # noqa: BLE001 - a missing visual must not stop the view
                 continue
         if parts:
@@ -121,7 +122,7 @@ def mesh_entity(parent, tris: np.ndarray, rgb, alpha: float = 1.0):
     c = QColor.fromRgbF(*rgb)
     mat.setDiffuse(c)
     mat.setAmbient(c.darker(260))
-    mat.setSpecular(QColor(40, 40, 40))
+    mat.setSpecular(QColor(theme.c("scene_specular")))
     tf = Qt3DCore.QTransform(ent)
     for comp in (rend, mat, tf):
         ent.addComponent(comp)
@@ -154,8 +155,57 @@ def colored_mesh_entity(parent, tris: np.ndarray, colors: np.ndarray):
     return ent, tf
 
 
-def lines_entity(parent, segments: np.ndarray, colors: np.ndarray):
-    """segments (m, 2, 3); colors (m, 3) 0..1."""
+# Lines are drawn unlit: Qt3D's per-vertex-colour material is Phong with the vertex colour as ambient AND diffuse,
+# which pushed every line colour toward white and yellow (the grid came out white, the air moves white, the cut
+# moves yellow). The shaders below replace its programs in each technique (OpenGL 3, OpenGL 2 / ES 2, RHI), so the
+# line shows the colour of the table; `alpha` < 1 blends it (a dense pass lets the surface under it show).
+_UNLIT = {
+    "gl3": ("#version 150 core\nin vec3 vertexPosition;\nin vec4 vertexColor;\nout vec4 color;\nuniform mat4 mvp;\n"
+            "void main() { color = vertexColor; gl_Position = mvp * vec4(vertexPosition, 1.0); }\n",
+            "#version 150 core\nin vec4 color;\nout vec4 fragColor;\n"
+            "void main() { fragColor = vec4(color.rgb, ALPHA); }\n"),
+    "es2": ("attribute vec3 vertexPosition;\nattribute vec4 vertexColor;\nvarying vec4 color;\nuniform mat4 mvp;\n"
+            "void main() { color = vertexColor; gl_Position = mvp * vec4(vertexPosition, 1.0); }\n",
+            "#define FP highp\nvarying FP vec4 color;\nvoid main() { gl_FragColor = vec4(color.rgb, ALPHA); }\n"),
+    "rhi": ("#version 450\nlayout(location = 0) in vec3 vertexPosition;\nlayout(location = 2) in vec4 vertexColor;\n"
+            "layout(location = 0) out vec4 color;\n"
+            "layout(std140, binding = 1) uniform qt3d_command_uniforms {\n  mat4 modelMatrix;\n  mat4 inverseModelMatrix;\n"
+            "  mat4 modelViewMatrix;\n  mat3 modelNormalMatrix;\n  mat4 inverseModelViewMatrix;\n  mat4 mvp;\n"
+            "  mat4 inverseModelViewProjectionMatrix;\n};\n"
+            "void main() { color = vertexColor; gl_Position = mvp * vec4(vertexPosition, 1.0); }\n",
+            "#version 450\nlayout(location = 0) in vec4 color;\nlayout(location = 0) out vec4 fragColor;\n"
+            "void main() { fragColor = vec4(color.rgb, ALPHA); }\n"),
+}
+
+
+def unlit_material(ent, alpha: float = 1.0):
+    """A per-vertex-colour material without lighting (see _UNLIT). Marked `lithocam_unlit` for the tests."""
+    mat = Qt3DExtras.QPerVertexColorMaterial(ent)
+    a = "{:.3f}".format(max(0.0, min(1.0, float(alpha))))
+    for tech in mat.effect().techniques():
+        f = tech.graphicsApiFilter()
+        key = "rhi" if f.api() == Qt3DRender.QGraphicsApiFilter.RHI else (
+            "gl3" if f.api() == Qt3DRender.QGraphicsApiFilter.OpenGL and f.majorVersion() >= 3 else "es2")
+        vert, frag = _UNLIT[key]
+        for rp in tech.renderPasses():
+            prog = rp.shaderProgram()
+            prog.setVertexShaderCode(QByteArray(vert.encode()))
+            prog.setFragmentShaderCode(QByteArray(frag.replace("ALPHA", a).encode()))
+            if float(a) < 1.0:
+                args = Qt3DRender.QBlendEquationArguments(rp)
+                args.setSourceRgb(Qt3DRender.QBlendEquationArguments.SourceAlpha)
+                args.setDestinationRgb(Qt3DRender.QBlendEquationArguments.OneMinusSourceAlpha)
+                rp.addRenderState(args)
+                eq = Qt3DRender.QBlendEquation(rp)
+                eq.setBlendFunction(Qt3DRender.QBlendEquation.Add)
+                rp.addRenderState(eq)
+                rp.addRenderState(Qt3DRender.QNoDepthMask(rp))
+    mat.setObjectName("lithocam_unlit")
+    return mat
+
+
+def lines_entity(parent, segments: np.ndarray, colors: np.ndarray, alpha: float = 1.0):
+    """segments (m, 2, 3); colors (m, 3) 0..1, drawn unlit (the colour as given); alpha < 1 blends them."""
     seg = np.asarray(segments, dtype=float).reshape(-1, 3)
     col = np.repeat(np.asarray(colors, dtype=float).reshape(-1, 3), 2, axis=0)
     nrm = np.tile([0.0, 0.0, 1.0], (len(seg), 1))   # the per-vertex-colour shader also reads a normal
@@ -170,23 +220,119 @@ def lines_entity(parent, segments: np.ndarray, colors: np.ndarray):
     rend = Qt3DRender.QGeometryRenderer(ent)
     rend.setGeometry(geom)
     rend.setPrimitiveType(Qt3DRender.QGeometryRenderer.Lines)
+    mat = unlit_material(ent, alpha)
+    tf = Qt3DCore.QTransform(ent)
+    for comp in (rend, mat, tf):
+        ent.addComponent(comp)
+    ent.colours = np.asarray(colors, dtype=float).reshape(-1, 3)      # as drawn (the tests read them)
+    return ent, tf
+
+
+def points_entity(parent, points: np.ndarray, colors: np.ndarray, size: float = 1.0):
+    """A point cloud (n, 3) with a colour per point (n, 3) 0..1 (scans without faces), `size` pixels per point."""
+    P = np.asarray(points, dtype=float).reshape(-1, 3)
+    col = np.asarray(colors, dtype=float).reshape(-1, 3)
+    data = np.concatenate([P, np.tile([0.0, 0.0, 1.0], (len(P), 1)), col], axis=1)
+    ent = Qt3DCore.QEntity(parent)
+    geom = Qt3DCore.QGeometry(ent)
+    buf = _buffer(geom, data)
+    cnt = len(data)
+    _attr(geom, buf, Qt3DCore.QAttribute.defaultPositionAttributeName(), 3, 36, 0, cnt)
+    _attr(geom, buf, Qt3DCore.QAttribute.defaultNormalAttributeName(), 3, 36, 12, cnt)
+    _attr(geom, buf, Qt3DCore.QAttribute.defaultColorAttributeName(), 3, 36, 24, cnt)
+    rend = Qt3DRender.QGeometryRenderer(ent)
+    rend.setGeometry(geom)
+    rend.setPrimitiveType(Qt3DRender.QGeometryRenderer.Points)
     mat = Qt3DExtras.QPerVertexColorMaterial(ent)
+    if size != 1.0 and mat.effect() is not None:
+        for tech in mat.effect().techniques():
+            for rp in tech.renderPasses():
+                ps = Qt3DRender.QPointSize(rp)
+                ps.setSizeMode(Qt3DRender.QPointSize.Fixed)
+                ps.setValue(float(size))
+                rp.addRenderState(ps)
     tf = Qt3DCore.QTransform(ent)
     for comp in (rend, mat, tf):
         ent.addComponent(comp)
     return ent, tf
 
 
+def dashes(segments: np.ndarray, dash: float = 0.006) -> np.ndarray:
+    """Segments (m, 2, 3) cut into dashes of length `dash` (m): every other piece is kept."""
+    out = []
+    for a, b in np.asarray(segments, dtype=float).reshape(-1, 2, 3):
+        L = float(np.linalg.norm(b - a))
+        n = max(1, int(L / dash))
+        t = np.linspace(0.0, 1.0, n + 1)
+        for k in range(0, n, 2):
+            out.append([a + (b - a) * t[k], a + (b - a) * t[k + 1]])
+    return np.array(out).reshape(-1, 2, 3)
+
+
+def end_marks(points: np.ndarray, size: float = 0.012) -> np.ndarray:
+    """A three-axis cross at each point (m, 3): 3 segments per point."""
+    P = np.asarray(points, dtype=float).reshape(-1, 3)
+    out = []
+    for p in P:
+        for ax in np.eye(3):
+            out.append([p - ax * size, p + ax * size])
+    return np.array(out).reshape(-1, 2, 3)
+
+
+def feature_edges(V: np.ndarray, F: np.ndarray, angle_deg: float = 25.0) -> np.ndarray:
+    """The outline of a mesh: boundary edges and edges whose two faces meet at more than `angle_deg` (m, 2, 3)."""
+    V, F = np.asarray(V, dtype=float), np.asarray(F, dtype=np.int64)
+    if not len(F):
+        return np.zeros((0, 2, 3))
+    n = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    faces = {}
+    for fi, f in enumerate(F):
+        for a, b in ((f[0], f[1]), (f[1], f[2]), (f[2], f[0])):
+            faces.setdefault((min(a, b), max(a, b)), []).append(fi)
+    cos = np.cos(np.radians(angle_deg))
+    keep = [e for e, fs in faces.items() if len(fs) != 2 or float(n[fs[0]] @ n[fs[1]]) < cos]
+    return np.array([[V[a], V[b]] for a, b in keep]).reshape(-1, 2, 3)
+
+
+def link_rgb(rgb) -> tuple:
+    """The colour a robot link is drawn in: a link the robot file colours near black is lifted to scene_dark_link,
+    so the lights still shade it (the large KUKA base was a flat black shape)."""
+    r = tuple(float(x) for x in rgb)
+    return theme.rgb("scene_dark_link") if max(r) < 0.18 else r
+
+
+def fit_distance(radius: float, fov_deg: float = 40.0, aspect: float = 16 / 9, margin: float = 1.08) -> float:
+    """The camera distance that shows a sphere of `radius` whole in a view of vertical field `fov_deg` and width /
+    height `aspect` (the narrower of the two fields decides)."""
+    half_v = math.radians(fov_deg) / 2
+    half_h = math.atan(math.tan(half_v) * max(aspect, 1e-3))
+    return margin * float(radius) / math.sin(min(half_v, half_h))
+
+
+def eye_position(center, yaw: float, pitch: float, dist: float) -> np.ndarray:
+    cp = math.cos(pitch)
+    return np.asarray(center, dtype=float) + dist * np.array([cp * math.cos(yaw), cp * math.sin(yaw), math.sin(pitch)])
+
+
 def frame_segments(T: np.ndarray, size: float):
     o = T[:3, 3]
     segs = np.array([[o, o + T[:3, 0] * size], [o, o + T[:3, 1] * size], [o, o + T[:3, 2] * size]])
-    return segs, np.array([[0.9, 0.2, 0.2], [0.2, 0.8, 0.3], [0.25, 0.45, 1.0]])
+    return segs, np.array([theme.rgb("frame_x"), theme.rgb("frame_y"), theme.rgb("frame_z")])
 
 
 class CellWindow(Qt3DExtras.Qt3DWindow):
+    def apply_theme(self):
+        """The ground of the 3D view in the look shown (studio.theme view_bg)."""
+        try:
+            self.defaultFrameGraph().setClearColor(QColor(theme.c("view_bg")))
+        except RuntimeError:          # the window was deleted
+            theme.remove_callback(self.apply_theme)
+
     def __init__(self):
         super().__init__()
-        self.defaultFrameGraph().setClearColor(QColor("#262a31"))
+        self.apply_theme()
+        theme.on_change(self.apply_theme)        # the ground follows the look
         self.root = Qt3DCore.QEntity()
         self.setRootEntity(self.root)
         cam = self.camera()
@@ -236,11 +382,20 @@ class CellWindow(Qt3DExtras.Qt3DWindow):
         if getattr(self, "on_camera", None):
             self.on_camera()
 
+    def aspect(self) -> float:
+        return max(self.width(), 1) / max(self.height(), 1)
+
+    def frame_box(self, lo, hi, min_dist: float = 0.3) -> None:
+        """Centre on a box and back off until its bounding sphere is whole in view: the camera is then outside
+        the box (and outside every body inside it)."""
+        lo, hi = np.asarray(lo, dtype=float), np.asarray(hi, dtype=float)
+        self.center = (lo + hi) / 2
+        self.dist = max(min_dist, fit_distance(0.5 * float(np.linalg.norm(hi - lo)), 40.0, self.aspect()))
+
     def view(self, which: str, bbox: Optional[Tuple[np.ndarray, np.ndarray]] = None):
         if bbox is not None:
             lo, hi = bbox
-            self.center = (lo + hi) / 2
-            self.dist = max(0.5, 1.6 * float(np.linalg.norm(hi - lo)))
+            self.frame_box(lo, hi)
         if which == "iso":
             self.yaw, self.pitch = math.radians(-50), math.radians(25)
         elif which == "top":
@@ -251,8 +406,11 @@ class CellWindow(Qt3DExtras.Qt3DWindow):
             self.yaw, self.pitch = 0.0, 0.0
         self.update_camera()
 
+    on_click = None                      # callback(x, y) for a left click without a drag (scan point picking)
+
     def mousePressEvent(self, e):
         self._last, self._button = e.position().toPoint(), e.button()
+        self._press = e.position().toPoint()
         if e.button() == Qt.LeftButton and self.gizmo_on:
             shift = bool(e.modifiers() & Qt.ShiftModifier)
             self.gizmo.snap_m, self.gizmo.snap_rad = (self.snap if shift else (0.0, 0.0))
@@ -267,6 +425,10 @@ class CellWindow(Qt3DExtras.Qt3DWindow):
             if self.on_gizmo:
                 self.on_gizmo(self.gizmo.frame.copy(), True)
             self.gizmo.end()
+        elif self.on_click and e.button() == Qt.LeftButton and getattr(self, "_press", None) is not None:
+            p = e.position().toPoint()
+            if abs(p.x() - self._press.x()) + abs(p.y() - self._press.y()) <= 4:
+                self.on_click(float(p.x()), float(p.y()))
 
     def mouseMoveEvent(self, e):
         if self._dragging:
@@ -314,7 +476,19 @@ class CellView:
         self._gizmo_tf = None
         self.win.on_camera = self._place_gizmo
         self.win.on_gizmo_hover = self.highlight_gizmo
+        self._args: Dict[str, tuple] = {}               # the last arguments of what depends on the look
         self._grid()
+        theme.on_change(self.restyle)
+
+    def restyle(self) -> None:
+        """The look changed: the grid, the stock outline, the path and the freed pieces are drawn again in its
+        colours (the 3D ground follows by itself: CellWindow.apply_theme). The part's frame axes and the table's
+        mark keep theirs until they are drawn again (they turn with the table: rebuilding them here would lose the
+        turn)."""
+        self._grid()
+        for key, fn in (("stock", self.set_stock), ("path", self.set_path), ("pieces", self.set_pieces)):
+            if key in self._args:
+                fn(*self._args[key])
 
     def _replace(self, key: str, ents: List):
         for e in self._ents.get(key, []):
@@ -325,13 +499,13 @@ class CellView:
     def _grid(self, half: float = 2.0, step: float = 0.25):
         segs, cols = [], []
         for v in np.arange(-half, half + 1e-9, step):
-            c = (0.36, 0.38, 0.42) if abs(v) > 1e-9 else (0.5, 0.52, 0.56)
+            c = theme.rgb("view_grid") if abs(v) > 1e-9 else theme.rgb("view_grid_axis")
             segs += [[[v, -half, 0], [v, half, 0]], [[-half, v, 0], [half, v, 0]]]
             cols += [c, c]
         fs, fc = frame_segments(np.eye(4), 0.3)
         e1, _ = lines_entity(self.root, np.array(segs), np.array(cols))
         e2, _ = lines_entity(self.root, fs, fc)
-        self._ents["grid"] = [e1, e2]
+        self._replace("grid", [e1, e2])
 
     # robot
     def set_robot(self, robot: Robot, meshes):
@@ -339,17 +513,43 @@ class CellView:
             e.setParent(None)
             e.deleteLater()
         self.robot_entities, self.robot_links, self._wire_entities = [], {}, []
+        self._alert, self._alert_saved = False, {}       # new entities carry their own colours
         for link, parts in meshes.items():
             holder = Qt3DCore.QEntity(self.root)
             tf = Qt3DCore.QTransform(holder)
             holder.addComponent(tf)
             for tris, rgb in parts:
-                mesh_entity(holder, tris, rgb)
+                mesh_entity(holder, tris, link_rgb(rgb))
             self.robot_links[link] = tf
             self.robot_entities.append(holder)
             if link.startswith("wiresaw"):
                 self._wire_entities = getattr(self, "_wire_entities", []) + [holder]
         self.show_wire_tool(False)
+
+    ALERT_RGB = theme.rgb("view_alert")
+
+    def set_robot_alert(self, on: bool):
+        """Colour the robot red (the jog collision check found contact) or back to its own colours."""
+        on = bool(on)
+        if getattr(self, "_alert", False) == on:
+            return
+        self._alert = on
+        if not hasattr(self, "_alert_saved"):
+            self._alert_saved = {}
+        red = QColor.fromRgbF(*self.ALERT_RGB)
+        for holder in self.robot_entities:
+            for ent in [holder] + list(holder.findChildren(Qt3DCore.QEntity)):
+                for c in ent.components():
+                    if not isinstance(c, (Qt3DExtras.QPhongMaterial, Qt3DExtras.QPhongAlphaMaterial)):
+                        continue
+                    if on:
+                        self._alert_saved.setdefault(id(c), (c.diffuse(), c.ambient()))
+                        c.setDiffuse(red)
+                        c.setAmbient(red.darker(260))
+                    elif id(c) in self._alert_saved:
+                        d, a = self._alert_saved.pop(id(c))
+                        c.setDiffuse(d)
+                        c.setAmbient(a)
 
     def show_wire_tool(self, on: bool):
         """The diamond-wire bow is part of the cell URDF; show it only while a wire tool is active."""
@@ -371,7 +571,9 @@ class CellView:
                 self._tool_tf.setMatrix(qmatrix(self._tool_flange(tcp)))
 
     # TCP handle (studio.gizmo): arrows translate, rings rotate, the centre square moves in the screen plane
-    AXIS_RGB = ((0.92, 0.25, 0.22), (0.3, 0.8, 0.3), (0.3, 0.5, 1.0))
+    @property
+    def AXIS_RGB(self):
+        return (theme.rgb("axis_x"), theme.rgb("axis_y"), theme.rgb("axis_z"))   # the look shown now
 
     def show_gizmo(self, on: bool):
         self.win.gizmo_on = on
@@ -404,7 +606,7 @@ class CellView:
               np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], float),     # z -> y
               np.eye(3)]
         for k in range(3):
-            rgb = (1.0, 0.85, 0.2) if hot == ("axis", k) else self.AXIS_RGB[k]
+            rgb = theme.rgb("gizmo_hot") if hot == ("axis", k) else self.AXIS_RGB[k]
             shaft = cylinder_tris(0.018, 0.62, 10, z0=0.22)
             tip = cylinder_tris(0.05, 0.16, 12, z0=0.84)
             tip[:, :, :2] *= ((tip[:, :, 2:3] - 0.84) / -0.16 + 1.0)    # taper to a cone
@@ -413,12 +615,12 @@ class CellView:
         segs, cols = [], []
         for k in range(3):
             pts = ring_points(np.eye(4), k, Gizmo.RING, 72)
-            rgb = (1.0, 0.85, 0.2) if hot == ("ring", k) else self.AXIS_RGB[k]
+            rgb = theme.rgb("gizmo_hot") if hot == ("ring", k) else self.AXIS_RGB[k]
             segs += [[a, b] for a, b in zip(pts[:-1], pts[1:])]
             cols += [rgb] * (len(pts) - 1)
         s = 0.09
         sq = np.array([[-s, -s, 0], [s, -s, 0], [s, s, 0], [-s, s, 0]])
-        rgb = (1.0, 0.85, 0.2) if hot == ("plane", -1) else (0.95, 0.95, 0.95)
+        rgb = theme.rgb("gizmo_hot") if hot == ("plane", -1) else theme.rgb("gizmo")
         segs += [[sq[i], sq[(i + 1) % 4]] for i in range(4)]
         cols += [rgb] * 4
         e2, _ = lines_entity(holder, np.array(segs), np.array(cols))
@@ -444,8 +646,7 @@ class CellView:
             self._draw_gizmo(hot)
 
     # spindle and cutter on the flange, drawn in the flange frame
-    SPINDLE_RGB = {"plate": (0.35, 0.36, 0.4), "body": (0.78, 0.8, 0.84), "nose": (0.3, 0.3, 0.33),
-                   "shank": (0.62, 0.62, 0.66), "flutes": (0.9, 0.68, 0.2)}
+    SPINDLE_RGB = {k: theme.rgb("spindle_" + k) for k in ("plate", "body", "nose", "shank", "flutes")}
 
     def set_tool(self, spindle, cutter_parts, tcp_offset: np.ndarray):
         """spindle: studio.spindles.Spindle or None; cutter_parts: [(name, D mm, z0 mm from the collet face,
@@ -473,7 +674,7 @@ class CellView:
         if tris_mm is None:
             self._replace("part", [])
             return
-        e, tf = mesh_entity(self.root, tris_mm * 1e-3, (0.82, 0.78, 0.7))
+        e, tf = mesh_entity(self.root, tris_mm * 1e-3, theme.rgb("scene_part"))
         tf.setMatrix(qmatrix(work))
         e.setEnabled(self._part_on)
         fs, fc = frame_segments(work, 0.12)
@@ -489,14 +690,15 @@ class CellView:
             return
         d, h = float(turntable.get("diameter", 0.8)), float(turntable.get("height", 0.04))
         disc = cylinder_tris(d / 2, h, 48, z0=-h - 0.002)
-        e, tf = mesh_entity(self.root, disc, (0.42, 0.44, 0.48))
+        e, tf = mesh_entity(self.root, disc, theme.rgb("scene_table"))
         tf.setMatrix(qmatrix(work))
         mark = np.array([[[0, 0, 0.001], [d / 2, 0, 0.001]]])
         mark = (mark.reshape(-1, 3) @ work[:3, :3].T + work[:3, 3]).reshape(-1, 2, 3)
-        e2, _ = lines_entity(self.root, mark, np.array([[1.0, 0.85, 0.2]]))
+        e2, _ = lines_entity(self.root, mark, np.array([theme.rgb("view_mark")]))
         self._replace("table", [e, e2])
 
     def set_stock(self, stock: Optional[dict], work: np.ndarray):
+        self._args["stock"] = (stock, work)
         if not stock:
             self._replace("stock", [])
             return
@@ -506,11 +708,11 @@ class CellView:
         edges = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
         segs = np.array([[c[a], c[b]] for a, b in edges])
         segs = (segs.reshape(-1, 3) @ work[:3, :3].T + work[:3, 3]).reshape(-1, 2, 3)
-        e, _ = lines_entity(self.root, segs, np.tile([0.95, 0.85, 0.3], (len(segs), 1)))
+        e, _ = lines_entity(self.root, segs, np.tile(theme.rgb("scene_stock_edge"), (len(segs), 1)))
         e.setEnabled(not self._stock_mesh_on)
         self._replace("stock", [e])
 
-    STOCK_RGB = (0.72, 0.6, 0.44)
+    STOCK_RGB = theme.rgb("scene_stock")
     _stock_mesh_on = False
 
     def set_stock_mesh(self, V_mm: Optional[np.ndarray], F: Optional[np.ndarray], work: np.ndarray,
@@ -535,6 +737,39 @@ class CellView:
         for e in self._ents.get("stock", []):
             e.setEnabled(not self._stock_mesh_on)
 
+    def set_pieces(self, pieces, work: np.ndarray):
+        """Pieces freed by wire cuts (Expansion.pieces, lithocam.offcut) where they were cut, in the work frame: red
+        when it tips, slides or falls, amber when its fall zone meets something, else green; an arrow from the
+        centre of mass in the tipping direction. Drawn as outlines (their sharp edges), so the part inside stays in
+        view and nothing is sorted by transparency. An empty list removes them."""
+        self._args["pieces"] = (pieces, work)
+        ents = []
+        for p in pieces or []:
+            mesh = p.get("mesh")
+            if mesh is None or len(mesh[1]) == 0:
+                continue
+            V, F = np.asarray(mesh[0], dtype=float) * 1e-3, np.asarray(mesh[1], dtype=np.int64)
+            st = str(p.get("state", ""))
+            rgb = theme.rgb("piece_fails") if (st.startswith("tips") or st.startswith("falls") or st == "slides") \
+                else theme.rgb("piece_contact" if p.get("contacts") else "piece_ok")
+            edges = feature_edges(V, F)
+            if len(edges):
+                e, tf = lines_entity(self.root, edges, np.tile(rgb, (len(edges), 1)))
+                tf.setMatrix(qmatrix(work))
+                ents.append(e)
+            d = p.get("tip_dir")
+            if d is not None and not p.get("stable", True):
+                c = np.asarray(p["com_mm"], dtype=float) * 1e-3
+                d = np.asarray(d, dtype=float)
+                tip = c + d * 0.1
+                side = np.cross(d, [0.0, 0.0, 1.0])
+                side = side / np.linalg.norm(side) if np.linalg.norm(side) > 1e-9 else np.array([1.0, 0, 0])
+                segs = np.array([[c, tip], [tip, tip - d * 0.025 + side * 0.012], [tip, tip - d * 0.025 - side * 0.012]])
+                segs = (segs.reshape(-1, 3) @ work[:3, :3].T + work[:3, 3]).reshape(-1, 2, 3)
+                a, _ = lines_entity(self.root, segs, np.tile(rgb, (len(segs), 1)))
+                ents.append(a)
+        self._replace("pieces", ents)
+
     def show_part(self, on: bool):
         """Show or hide the part surface (its frame axes stay); kept across set_part calls."""
         self._part_on = bool(on)
@@ -542,19 +777,41 @@ class CellView:
         if ents:
             ents[0].setEnabled(on)
 
+    CUT_ALPHA = 0.55          # a dense pass is blended: the surface under it stays readable
+
     def set_path(self, pts: Optional[np.ndarray], feed: Optional[np.ndarray], ok: Optional[np.ndarray] = None):
+        """The toolpath: cut moves in path_cut, blended (CUT_ALPHA); moves in air in path_air; refused moves
+        (ok False) in path_bad, dashed, with a cross at each end of a refused run, drawn over everything."""
+        self._args["path"] = (pts, feed, ok)
         if pts is None or len(pts) < 2:
             self._replace("path", [])
             return
+        pts = np.asarray(pts, dtype=float)
         segs = np.stack([pts[:-1], pts[1:]], 1)
         f = np.asarray(feed[1:], bool)
-        cols = np.where(f[:, None], [1.0, 0.55, 0.1], [0.45, 0.6, 0.85])
-        if ok is not None:
-            bad = ~np.asarray(ok[1:], bool)
-            cols[bad] = [1.0, 0.1, 0.1]
-        e, _ = lines_entity(self.root, segs, cols)
-        e.setEnabled(self._path_on)
-        self._replace("path", [e])
+        bad = ~np.asarray(ok[1:], bool) if ok is not None else np.zeros(len(segs), bool)
+        ents = []
+        cut, air = f & ~bad, ~f & ~bad
+        if cut.any():
+            e, _ = lines_entity(self.root, segs[cut], np.tile(theme.rgb("path_cut"), (int(cut.sum()), 1)),
+                                self.CUT_ALPHA)
+            ents.append(e)
+        if air.any():
+            e, _ = lines_entity(self.root, segs[air], np.tile(theme.rgb("path_air"), (int(air.sum()), 1)))
+            ents.append(e)
+        if bad.any():
+            d = dashes(segs[bad])
+            k = np.flatnonzero(bad)
+            starts = k[np.r_[True, np.diff(k) > 1]]
+            ends = k[np.r_[np.diff(k) > 1, True]]
+            marks = end_marks(np.vstack([segs[starts, 0], segs[ends, 1]]))
+            allb = np.vstack([d, marks])
+            e, _ = lines_entity(self.root, allb, np.tile(theme.rgb("path_bad"), (len(allb), 1)))
+            self._on_top(e)
+            ents.append(e)
+        for e in ents:
+            e.setEnabled(self._path_on)
+        self._replace("path", ents)
 
     _path_on = True
 

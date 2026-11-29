@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from . import cam
-from .core import lc
+from .core import cut_passes, cut_passes_arrays, drop_grid, drop_points, lc, zigzag_arrays  # noqa: F401
 
 Move = tuple
 _Z = np.array([0.0, 0.0, 1.0])
@@ -362,13 +362,8 @@ def _resized(cutter, radius: float):
 def _field_on(fld, cutter, allowance) -> np.ndarray:
     """h of another cutter on fld's grid (allowance as in cam._Field)."""
     g = cam._offset_cutter(cutter, float(allowance))
-    H = np.full(fld.H.shape, -math.inf)
-    for j, y in enumerate(fld.ys):
-        for i, x in enumerate(fld.xs):
-            z = lc.drop_cutter(g, fld.mesh, float(x), float(y))
-            if math.isfinite(z):
-                H[j, i] = z + float(allowance)
-    return H
+    Z = drop_grid(g, fld.mesh, fld.xs, fld.ys)                # one native call over the grid
+    return np.where(np.isfinite(Z), Z + float(allowance), -math.inf)
 
 
 def _stock_top(stock, xs, ys) -> np.ndarray:
@@ -438,7 +433,26 @@ SKIM_GAP = 2.0      # mm above the highest stone a skim link can meet (above the
 
 
 def _max_filter(A: np.ndarray, r: int) -> np.ndarray:
-    """Max over a (2r+1)^2 window (edges padded with -inf); -inf stays -inf only where the whole window is."""
+    """Max over a (2r+1)^2 window (edges padded with -inf); -inf stays -inf only where the whole window is.
+
+    The square window is the row window of the column window, and a max is exact, so the separable form (2 (2r+1)
+    shifts instead of (2r+1)^2) gives the same array bit for bit for inputs without NaN (callers pass -inf for
+    unknown cells). LITHOCAM_SP2_VECTOR=0 runs the square loop below."""
+    from .core import _flag
+    if _flag("LITHOCAM_SP2_VECTOR") and not np.isnan(A).any():
+        out = A.copy()
+        for axis in (0, 1):
+            src = out.copy()
+            n = src.shape[axis]
+            for d in range(1, r + 1):
+                if d >= n:
+                    break
+                lo = [slice(None)] * 2
+                hi = [slice(None)] * 2
+                lo[axis], hi[axis] = slice(0, n - d), slice(d, n)
+                out[tuple(lo)] = np.fmax(out[tuple(lo)], src[tuple(hi)])      # neighbour d ahead
+                out[tuple(hi)] = np.fmax(out[tuple(hi)], src[tuple(lo)])      # neighbour d behind
+        return out
     out = A.copy()
     for dj in range(-r, r + 1):
         for di in range(-r, r + 1):
@@ -513,15 +527,14 @@ def rest(tris, mesh, tool, stock, previous_tool_radius=None, previous_tool=None,
         runs = cam._waterline_runs(fld, stepdown, tolerance, direction, mask)
     elif mode == "raster":
         R = tool.diameter / 2
-        passes = lc.zigzag(fld.cutter, mesh, *cam._part_rect(fld.lo, fld.hi, R), max(stepover, 0.05),
-                           cam._params(tolerance, fld.lo[2], fld.cutter.radius))
+        passes = zigzag_arrays(fld.cutter, mesh, *cam._part_rect(fld.lo, fld.hi, R), max(stepover, 0.05),
+                               cam._params(tolerance, fld.lo[2], fld.cutter.radius))
         runs = []
-        for ps in passes:
-            if not len(ps):
+        for A in passes:
+            if not len(A):
                 continue
-            P = np.array([[c.x, c.y, c.z + fld.a] for c in ps])
-            contact = np.array([bool(c.contact) for c in ps])
-            runs += cam._runs(P, contact & fld.lookup(mask, P[:, 0], P[:, 1]))
+            P = np.column_stack([A[:, 0], A[:, 1], A[:, 2] + fld.a])
+            runs += cam._runs(P, (A[:, 3] > 0) & fld.lookup(mask, P[:, 0], P[:, 1]))
     else:
         raise ValueError("rest mode must be 'raster' or 'waterline'")
     clear_z = stock["zmax"] + clearance
@@ -664,7 +677,7 @@ def pencil_paths(tris, mesh, tool, min_angle_deg=15.0, cell=0.0, min_length=0.0,
         u /= np.linalg.norm(u)
         t = np.arange(-c, c + e / 2, e)
         x0, y0 = fld.xs[i], fld.ys[j]
-        h = np.array([lc.drop_cutter(cut, mesh, x0 + s * u[0], y0 + s * u[1]) for s in t])
+        h = drop_points(cut, mesh, x0 + t * u[0], y0 + t * u[1])
         if not np.all(np.isfinite(h)):
             continue
         ang = np.arctan(np.diff(h) / e)                    # slope angle of each sub-interval
@@ -868,6 +881,20 @@ def cl_passes(moves: Sequence[Move]):
     return passes
 
 
+def cl_arrays(moves: Sequence[Move]):
+    """cl_passes as one (n, 3) float array per pass (x, y, z; the same doubles), for core.cut_passes_arrays."""
+    passes, cur = [], []
+    for m in moves:
+        if m[0] in ("feed", "plunge"):
+            cur.append((float(m[1][0]), float(m[1][1]), float(m[1][2])))
+        elif cur:
+            passes.append(np.array(cur, dtype=float))
+            cur = []
+    if cur:
+        passes.append(np.array(cur, dtype=float))
+    return passes
+
+
 def zmap_leftover(cuts, stock, cell: float = 1.0):
     """The stock top after earlier milling: (xs, ys, Z) with Z in mm (rows y, columns x), the form `rest` takes as
     `leftover`. cuts: [(tool, moves), ...] in program order, vertical-axis paths of tools with a drop-cutter model.
@@ -876,9 +903,9 @@ def zmap_leftover(cuts, stock, cell: float = 1.0):
         raise ValueError("leftover_cell must be > 0")
     zm = lc.make_stock(stock["xmin"], stock["xmax"], stock["ymin"], stock["ymax"], float(cell), stock["zmax"])
     for tool, moves in cuts:
-        passes = cl_passes(moves)
+        passes = cl_arrays(moves)
         if passes:
-            lc.cut_passes(zm, lc.cutter_of(tool), passes)
+            cut_passes_arrays(zm, lc.cutter_of(tool), passes)
     xs = zm.x0 + zm.cell * np.arange(zm.nx)
     ys = zm.y0 + zm.cell * np.arange(zm.ny)
     return xs, ys, np.asarray(zm.z, dtype=float).reshape(zm.ny, zm.nx)

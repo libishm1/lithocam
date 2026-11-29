@@ -1,0 +1,215 @@
+{
+ "schema": "lithocam.end_effector/1",
+ "id": "bow_saw_440",
+ "name": "Diamond-wire bow saw, 440 mm wire span (example size)",
+ "kind": "wire_saw",
+ "units": {
+  "length": "mm",
+  "angle": "deg",
+  "mass": "kg"
+ },
+ "source": "exported from cells/make_cells.py WIRE_TOOLS['ur10e'] (example geometry; no mass stated)",
+ "bodies": [
+  {
+   "name": "plate",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     0.0,
+     0.0,
+     7.5
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    100.0,
+    100.0,
+    15.0
+   ]
+  },
+  {
+   "name": "beam",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     0.0,
+     0.0,
+     32.5
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    520.0,
+    35.0,
+    35.0
+   ]
+  },
+  {
+   "name": "arm_a",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -220.0,
+     0.0,
+     121.25
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    35.0,
+    35.0,
+    177.5
+   ]
+  },
+  {
+   "name": "arm_b",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     220.0,
+     0.0,
+     121.25
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    35.0,
+    35.0,
+    177.5
+   ]
+  },
+  {
+   "name": "pulley_a",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     -220.0,
+     0.0,
+     210.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 80.0,
+   "length": 28.0
+  },
+  {
+   "name": "pulley_b",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     220.0,
+     0.0,
+     210.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 80.0,
+   "length": 28.0
+  },
+  {
+   "name": "motor",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -110.0,
+     0.0,
+     95.0
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    70.0,
+    70.0,
+    90.0
+   ]
+  }
+ ],
+ "tcp": [
+  {
+   "name": "wire_mid",
+   "origin": {
+    "xyz": [
+     0.0,
+     0.0,
+     250.0
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "note": "middle of the wire; x along the wire, z the travel into the cut"
+  }
+ ],
+ "wire": {
+  "guide_a": [
+   -220.0,
+   0.0,
+   250.0
+  ],
+  "guide_b": [
+   220.0,
+   0.0,
+   250.0
+  ],
+  "travel": [
+   0.0,
+   0.0,
+   1.0
+  ],
+  "diameter_mm": null,
+  "span_mm": 440.0,
+  "guide_bodies": [
+   "pulley_a",
+   "pulley_b"
+  ],
+  "tcp": "wire_mid"
+ },
+ "mass": {
+  "total_kg": null,
+  "cog_mm": null,
+  "density_kg_m3": null,
+  "source": "not stated"
+ },
+ "io": {
+  "requires": [
+   "wire"
+  ]
+ }
+}

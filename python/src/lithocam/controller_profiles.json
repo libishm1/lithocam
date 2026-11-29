@@ -1,0 +1,54 @@
+{
+ "schema": "lithocam.controller_suggestions/2",
+ "comment": "Suggested controller profiles. Every value names its source; none comes from a controller manual or was measured. The numbers are the per-program line limits stated by the vendored Apache-2.0 robodk posts (python/src/lithocam/posts_compat/vendor/). A KUKA robot has no single suggestion: the limit depends on the controller generation (kuka_generations below), which the user chooses or a robot row or cell I/O file states (default_generation, controller_generation). A generation without a source says so. Edit here, not in code; a test compares each number with its vendored file.",
+ "confidence_label": "suggested, from the open post for this controller family, not verified on a controller",
+ "kuka_generations": {
+  "KR C4": {
+   "family": "KUKA KR C4", "post": "kuka_krc4", "max_lines": 1400, "max_bytes": null,
+   "source": "posts_compat/vendor/KUKA_KRC4.py line 113: MAX_LINES_X_PROG = 1400",
+   "source_file": "KUKA_KRC4.py", "source_symbol": "MAX_LINES_X_PROG",
+   "note": "From the open post for KR C4. No byte limit is stated by any open post."
+  },
+  "KR C2": {
+   "family": "KUKA KR C2", "post": "kuka_krc2", "max_lines": 2500, "max_bytes": null,
+   "source": "posts_compat/vendor/KUKA_KRC2.py line 108: MAX_LINES_X_PROG = 2500",
+   "source_file": "KUKA_KRC2.py", "source_symbol": "MAX_LINES_X_PROG",
+   "note": "From the open post for KR C2. No byte limit is stated by any open post."
+  },
+  "KR C5": {
+   "family": "KUKA KR C5", "post": "", "max_lines": null, "max_bytes": null,
+   "source": "", "source_file": "", "source_symbol": "",
+   "note": "no suggestion until a source is added: no open post for KR C5 is vendored. Set the limits for your controller; the KRL is posted as lithocam writes it today and the header says no KR C5 rule is sourced."
+  }
+ },
+ "robots": {
+  "kr120": {
+   "dialect": "krl", "family": "KUKA KRC", "generations": "kuka_generations", "default_generation": null,
+   "module_naming": "{name}_p{k}",
+   "note": "The controller generation (KR C2 or KR C4) is not stated for this robot: the user chooses it before a KRL post."
+  },
+  "kr480_r3330_mt": {
+   "dialect": "krl", "family": "KUKA KRC", "generations": "kuka_generations", "default_generation": null,
+   "module_naming": "{name}_p{k}",
+   "note": "The controller generation (KR C2 or KR C4) is not stated for this robot: the user chooses it before a KRL post."
+  },
+  "kr500_r2830_mt": {
+   "dialect": "krl", "family": "KUKA KRC", "generations": "kuka_generations", "default_generation": null,
+   "module_naming": "{name}_p{k}",
+   "note": "The controller generation (KR C2 or KR C4) is not stated for this robot: the user chooses it before a KRL post."
+  },
+  "irb6700": {
+   "dialect": "rapid", "family": "ABB IRC5", "post": "abb_rapid_irc5", "max_lines": 5000, "max_bytes": null,
+   "module_naming": "{name}_p{k}",
+   "source": "posts_compat/vendor/ABB_RAPID_IRC5.py line 101: MAX_LINES_X_PROG = 5000",
+   "source_file": "ABB_RAPID_IRC5.py", "source_symbol": "MAX_LINES_X_PROG",
+   "note": "No byte limit is stated by any open post."
+  },
+  "ur10e": {
+   "dialect": "urscript", "family": "Universal Robots", "post": "", "max_lines": null, "max_bytes": null,
+   "module_naming": "{name}_p{k}",
+   "source": "",
+   "note": "lithocam posts URScript as one program and does not split it, so the profile is not used. The open UR posts state different values (Universal_Robots.py 250, Universal_Robots_Sync.py 1000, Universal_Robots_URP.py 5000), so there is no single suggestion."
+  }
+ }
+}

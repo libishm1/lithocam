@@ -340,10 +340,84 @@ CELLS = {"ur10e": ([0.55, -0.25, 0.0], [0.0, -90.0, 90.0, -90.0, -90.0, 0.0]),
          "kr120": ([1.45, -0.45, 0.0], [0.0, -90.0, 90.0, 0.0, 28.6, 0.0])}
 
 
-def build_stations(V, F, out, stem, cuts="twoview", what=None, robots=None, margin=12.0):
+TABLE_RADIUS = 300.0      # mm, the example turntable (diameter 0.6 m in station())
+MATERIAL = "marble"       # the stations' material; its density comes from lithocam.materials_mechanics
+
+
+def freed_pieces(blank, faces, wire_r, limit_kg=None, split_waste=False, quiet=False):
+    """Cut the wire faces in order into a voxel model of the blank (lithocam.offcut) and report the pieces each one
+    frees: mass, centre of mass, support, stability and fall zone (no robot here; the studio's wire step checks the
+    robot). With split_waste and a mass limit, plunge cuts that slice each heavier piece are inserted before the cut
+    that frees it (offcut.slice_faces) and checked the same way. Returns (faces, pieces, lines); the faces include the
+    slicing cuts (ordered ruled faces, index 100 + k, the table angle of the cut they precede)."""
+    from lithocam import offcut
+    seq = offcut.CutSequence(blank, offcut.Support(0.0, TABLE_RADIUS), density=MATERIAL, wire_radius=wire_r)
+    lines = ["offcut: blank model {:.1f} mm grid; density {} kg/m3 ({})".format(
+        seq.occ.cell, "{:g}".format(seq.density_value) if seq.density_value else "unknown", seq.density_source)]
+    out, pieces, extra = [], [], 0
+    for f in faces:
+        rs = offcut.rulings_of(f)
+        ordered = bool(f.get("ordered", False))
+        if split_waste and limit_kg:
+            sl, why = offcut.slice_faces(seq, rs, ordered, limit_kg, first_index=100 + extra)
+            lines += ["face {}: {}".format(f["index"], w) for w in why]
+            for s in sl:
+                s["yaw_deg"] = f.get("yaw_deg")
+                s["slice"] = True
+                rep = seq.cut(offcut.rulings_of(s), True)
+                for p in rep.pieces:
+                    lines.append("slice {} before face {} frees {} (unexpected)".format(s["index"], f["index"],
+                                                                                    p.summary()))
+                out.append(s)
+            extra += len(sl)
+        rep = seq.cut(rs, ordered)
+        for p in rep.pieces:
+            z = rep.zones[p.id]
+            over = limit_kg is not None and p.mass_kg is not None and p.mass_kg > limit_kg
+            lines.append("face {} frees {}; {}{}{}".format(
+                f["index"], p.summary(), z.summary(), "; closes the kerf (wedges)" if rep.closes_kerf[p.id] else "",
+                "; OVER the {:g} kg limit".format(limit_kg) if over else ""))
+            pieces.append({"face": f["index"], "id": p.id, "mass_kg": p.mass_kg, "volume_mm3": p.volume_mm3,
+                           "state": p.state(), "margin_mm": p.margin_mm, "fall": z.summary(),
+                           "closes_kerf": rep.closes_kerf[p.id], "over_limit": over})
+        seq.remove()                                   # the operator takes the pieces away after each cut
+        out.append(f)
+    if not quiet:
+        for ln in lines:
+            print("   ", ln)
+    return out, pieces, lines
+
+
+def _slices_by_face(faces_all):
+    """{face index: [slicing faces cut just before it]} from the face list freed_pieces returns."""
+    out, run = {}, []
+    for f in faces_all:
+        if f.get("slice"):
+            run.append(f)
+        else:
+            out[f["index"]] = run
+            run = []
+    return out
+
+
+def _with_slices(faces, sliced):
+    """The robot's faces with the slicing cuts (from freed_pieces) inserted before the face each one precedes, at
+    that face's table angle."""
+    out = []
+    for f in faces:
+        for s in sliced.get(f["index"], []):
+            out.append(dict(s, yaw_deg=f.get("yaw_deg")))
+        out.append(f)
+    return out
+
+
+def build_stations(V, F, out, stem, cuts="twoview", what=None, robots=None, margin=12.0, split_waste=False,
+                   piece_mass_limit_kg=None):
     """Everything after the part mesh: write OUT/<stem>.stl, plan the wire blank (two-view silhouette profiles or
     planes on the convex hull), cut the stock with Manifold, write the tool library and one studio station per
     robot (programs WireBlank and Mill). V (n x 3, mm, z up, on z = 0) and F (m x 3) must bound a solid.
+    The pieces each wire cut frees are reported (lithocam.offcut); with split_waste and piece_mass_limit_kg the wire
+    program slices every heavier piece before it frees, and the stations' wire step refuses pieces over the limit.
     Returns a summary dict."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -368,6 +442,8 @@ def build_stations(V, F, out, stem, cuts="twoview", what=None, robots=None, marg
             rs = plane_rulings(n, h, blank_lo, blank_hi, spacing=18.0, overhang=15.0)
             if len(rs) >= 2:
                 faces.append({"index": k, "label": "wire", "rulings": rs})
+        print("pieces freed by the {} planar cuts (lithocam.offcut):".format(len(faces)))
+        faces, pieces, _ = freed_pieces(blank, faces, 3.6, piece_mass_limit_kg, split_waste)
         for name in cells:
             (out / "{}_cuts_{}.json".format(stem, name)).write_text(json.dumps(
                 {"faces": faces, "rules": {"source": "planar cuts tangent to the convex hull + 3 mm"}, "scale": 1.0},
@@ -383,10 +459,16 @@ def build_stations(V, F, out, stem, cuts="twoview", what=None, robots=None, marg
         front = silhouette(tris[:, :, [1, 2]], close_r=rw + 2.0, clearance=3.0)
         Qs, Ns = open_profile(side, v_floor=2.0, spacing=6.0)
         Qf, Nf = open_profile(front, v_floor=2.0, spacing=6.0)
+        pieces, sliced = [], None
         for name, (work, _) in cells.items():
             phi = math.degrees(math.atan2(-work[1], -work[0]))   # direction from the part to the robot base
             faces = [profile_face(0, Qs, Ns, "side", blank_lo, blank_hi, 15.0, 4, 6.0, phi),
                      profile_face(1, Qf, Nf, "front", blank_lo, blank_hi, 15.0, 4, 6.0, phi - 90.0)]
+            if sliced is None:            # the same cuts on every robot, only the table angle differs: check once
+                print("pieces freed by the side and front profile cuts (lithocam.offcut):")
+                faces_all, pieces, _ = freed_pieces(blank, faces, rw, piece_mass_limit_kg, split_waste)
+                sliced = _slices_by_face(faces_all)
+            faces = _with_slices(faces, sliced)
             (out / "{}_cuts_{}.json".format(stem, name)).write_text(json.dumps(
                 {"faces": faces, "rules": {"source": "two-view silhouette profiles, closed by {:.1f} mm, +3 mm "
                                                      "clearance".format(rw + 2.0)}, "scale": 1.0}, indent=1))
@@ -406,12 +488,16 @@ def build_stations(V, F, out, stem, cuts="twoview", what=None, robots=None, marg
     for name, (work, home) in cells.items():
         st = station(name, work, home, stock_box, stem=stem, what=what)
         st["ruled_path"] = "{}_cuts_{}.json".format(stem, name)
+        if piece_mass_limit_kg:
+            for s in st["programs"][0]["steps"]:
+                if s["kind"] == "wire_ruled":
+                    s["params"]["piece_mass_limit_kg"] = float(piece_mass_limit_kg)
         path = out / "{}_{}.lcs.json".format(stem, name)
         path.write_text(json.dumps(st, indent=1))
         stations.append(path)
     print("wrote", ", ".join(sorted(p.name for p in out.iterdir() if p.name.startswith(stem) or p.name == "tools.csv")))
     return {"size": (hi - lo).tolist(), "blank_volume": blank.volume(), "stock_volume": stock.volume(),
-            "hull_volume": hull.volume(), "stations": stations}
+            "hull_volume": hull.volume(), "stations": stations, "pieces": pieces}
 
 
 def main():
@@ -423,6 +509,7 @@ def main():
     ap.add_argument("--run", action="store_true", help="expand and post both programs on both robots")
     ap.add_argument("--cuts", choices=["twoview", "hull"], default="twoview",
                     help="twoview: side and front silhouette profiles (default); hull: planes on the convex hull")
+    add_waste_args(ap)
     a = ap.parse_args()
     if a.fetch:
         if len(a.paths) != 1:
@@ -434,9 +521,17 @@ def main():
         ply, out = Path(a.paths[0]), Path(a.paths[1])
     print(BUNNY_CREDIT)
     V, F = load_bunny(ply, a.height)
-    build_stations(V, F, out, "bunny", a.cuts)
+    build_stations(V, F, out, "bunny", a.cuts, split_waste=a.split_waste, piece_mass_limit_kg=a.piece_mass_limit)
     if a.run:
         run(out, "bunny")
+
+
+def add_waste_args(ap):
+    ap.add_argument("--piece-mass-limit", type=float, default=None, metavar="KG",
+                    help="largest freed piece your lifting means take, kg (no default: set it for your shop); the "
+                         "wire step refuses heavier pieces")
+    ap.add_argument("--split-waste", action="store_true",
+                    help="slice every freed piece heavier than --piece-mass-limit before the cut that frees it")
 
 
 def _rotate_to(m, n):
@@ -471,7 +566,9 @@ def run(out, stem="bunny", robots=("ur10e", "kr120")):
             be = planner.make_backend(st, program.CELLS)
             ex = program.expand(st, robot, prog, tools, part, backend=be)
             dialect = program.ROBOTS[name][2]
-            text = post.write(ex.records, dialect, **program.post_options(name, dialect))
+            # simulation programs: example spindles state no mass, so KRL/RAPID carry a PLACEHOLDER load (D10)
+            text = post.write(ex.records, dialect, allow_unknown_payload=True,
+                              **program.post_options(name, dialect))
             fn = out / "{}_{}_{}{}".format(stem, prog.name, name, post.EXTENSIONS[dialect])
             fn.write_text(text)
             print("{} {}: {} samples, {} not converged or colliding; posted {} lines to {}".format(

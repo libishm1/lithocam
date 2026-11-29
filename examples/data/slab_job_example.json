@@ -1,0 +1,83 @@
+{
+ "schema": "lithocam.slab_job/1",
+ "placeholder": true,
+ "note": "EXAMPLE slab job for lithocam.slabplan (docs/SLAB_WORKFLOW.md). Every value is an EXAMPLE or an assumption, labelled in the source text of its block. No real job, slab, blade, machine or shop practice is matched. Simulation only: no program from this job ran on a control or a machine. Lengths are mm, angles degrees, feeds mm/min, in the work frame of the machine file (the table corner on the bed top).",
+ "machine": "../gcode_machines/example_bridge_saw_5axis.json",
+ "policy": "guillotine_first",
+ "slab": {
+  "source": "EXAMPLE: a 3000 x 1600 mm slab, assumed, laid 200 mm from the table corner inside the EXAMPLE 3500 x 2000 mm table of the machine file (READING D1). Thickness 30 mm: the EXAMPLE slab of examples/disc_saw_slab.py. top_z 30: the slab lies on the bed top, which is the work frame. Material: a name only, no rule reads it. Defect: an EXAMPLE marked region, assumed. bed_depth 30: the assumed 30 mm bed of the example machine file (READING A3: no public source).",
+  "outline": [[200.0, 200.0], [3200.0, 200.0], [3200.0, 1800.0], [200.0, 1800.0]],
+  "thickness": 30.0,
+  "top_z": 30.0,
+  "material": "EXAMPLE granite",
+  "defects": [[[1400.0, 1300.0], [1650.0, 1350.0], [1600.0, 1550.0], [1380.0, 1500.0]]],
+  "bed_depth": 30.0
+ },
+ "parts": [
+  {
+   "source": "EXAMPLE: a 1500 x 600 mm rectangle with a 500 x 400 mm sink cutout, corner radius 15 mm. Assumed shapes and sizes, no real job.",
+   "id": "counter",
+   "outline": [[0.0, 0.0], [1500.0, 0.0], [1500.0, 600.0], [0.0, 600.0]],
+   "edge_bevels": [0.0, 0.0, 0.0, 0.0],
+   "cutouts": [{"outline": [[500.0, 100.0], [1000.0, 100.0], [1000.0, 500.0], [500.0, 500.0]], "kind": "sink", "corner_radius": 15.0}],
+   "quantity": 1
+  },
+  {
+   "source": "EXAMPLE: a 2960 x 150 mm strip. Assumed, no real job.",
+   "id": "splash",
+   "outline": [[0.0, 0.0], [2960.0, 0.0], [2960.0, 150.0], [0.0, 150.0]],
+   "edge_bevels": [0.0, 0.0, 0.0, 0.0],
+   "cutouts": [],
+   "quantity": 1
+  },
+  {
+   "source": "EXAMPLE: a 600 x 600 mm square. Assumed, no real job.",
+   "id": "side",
+   "outline": [[0.0, 0.0], [600.0, 0.0], [600.0, 600.0], [0.0, 600.0]],
+   "edge_bevels": [0.0, 0.0, 0.0, 0.0],
+   "cutouts": [],
+   "quantity": 1
+  },
+  {
+   "source": "EXAMPLE: an L-shaped polygon with one reflex corner, after the tread of examples/disc_saw_slab.py, with an undercut 45 degree mitre on edge 1. Assumed sizes, no real job.",
+   "id": "tread",
+   "outline": [[0.0, 0.0], [600.0, 0.0], [600.0, 250.0], [300.0, 250.0], [300.0, 600.0], [0.0, 600.0]],
+   "edge_bevels": [0.0, -45.0, 0.0, 0.0, 0.0, 0.0],
+   "cutouts": [],
+   "quantity": 1
+  }
+ ],
+ "layout": {
+  "source": "EXAMPLE: placements chosen by hand, assumed. The parts lie 20 mm inside the slab edges; counter, side and tread stand one EXAMPLE kerf (4 mm) below the splash strip, and side one kerf beside counter, so that these edges share cuts.",
+  "placements": [
+   {"part_id": "counter", "x": 220.0, "y": 220.0, "rot_deg": 0.0},
+   {"part_id": "splash", "x": 220.0, "y": 824.0, "rot_deg": 0.0},
+   {"part_id": "side", "x": 1724.0, "y": 220.0, "rot_deg": 0.0},
+   {"part_id": "tread", "x": 2580.0, "y": 220.0, "rot_deg": 0.0}
+  ]
+ },
+ "blade": {
+  "source": "EXAMPLE: diameter 625 mm from READING D1 (blade 350 to 625 mm; the median of the makers' largest blades is 625, range 400 to 825). Kerf, core, flange and guard: assumed, no public source (READING A3 lists one flange only, 213 mm for an 825 mm blade, and no guard drawing).",
+  "tool_id": "EXAMPLE_625",
+  "diameter": 625.0,
+  "kerf": 4.0,
+  "core_thickness": 3.0,
+  "flange_diameter": 160.0,
+  "guard_radius": 320.0,
+  "guard_half_angle_deg": 100.0
+ },
+ "rules": {
+  "source": "EXAMPLE: stepdown 10 mm from examples/disc_saw_slab.py. clearance 1, corner_clearance 2, lead_clearance 2 and through_extra 1 mm: the defaults of lithocam.discsaw.profile_cuts. bed_depth 30 mm: the assumed bed of the example machine file. safe_height 50 mm: assumed, no public rule (READING A5). feed 1500 and plunge_feed 300 mm/min, 1500 rev/min: TEST values, not a cutting recommendation.",
+  "stepdown": 10.0,
+  "clearance": 1.0,
+  "corner_clearance": 2.0,
+  "lead_clearance": 2.0,
+  "through_extra": 1.0,
+  "bed_depth": 30.0,
+  "safe_height": 50.0,
+  "both_directions": true,
+  "feed": 1500.0,
+  "plunge_feed": 300.0,
+  "rpm": 1500.0
+ }
+}

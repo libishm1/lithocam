@@ -79,6 +79,12 @@ C = J Kq^-1 J^T, with Kq = diag(joint stiffness). Deflection = C @ wrench (force
 `wire_forces(specific_energy, kerf, contact_length, feed_speed, wire_speed, normal_ratio)`:
 P = u * kerf * Lc * v_feed, Ft = P / v_wire, Fn = ratio * Ft, q = Fn / Lc.
 
+`u` is the NET cutting energy (idle power subtracted), the materials_mechanics quantity `specific_energy_wire_net`
+(granite: 2.8 J/mm3, the high end of Huang et al. 2009). A gross machine energy (motor power x time / volume,
+`specific_energy_wire_gross`, Khoshouei 2020) overstates the force. It goes only to
+`wire_machine_power(gross_specific_energy, kerf, contact_length, feed_speed)`, which returns the machine power draw
+in W for motor sizing. No force is derived from it.
+
 Contact length: pass it, or compute it with `wire_contact_length(points, occupancy, origin, cell)`. Each polyline segment counts fully when the cell at its midpoint is occupied (`occupancy_lookup`, nearest cell). The error is about one cell per entry or exit.
 
 `wire_bow(normal_force, span, contact_length, tension)`: taut string, pinned ends, constant tension T, load q over a length Lc centred in the span. Small-deflection assumption: slopes are small, T does not change with the bow, no bending stiffness, no wire sag, no wire speed effect on the shape. From T y'' = -q:

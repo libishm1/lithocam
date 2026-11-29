@@ -13,7 +13,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
-# (key, label, kind, default, unit). kind: "float", "int", "bool", "text", "choice:a|b|c", "tool", "joints", "pose"
+from . import theme
+
+# (key, label, kind, default, unit). kind: "float", "int", "bool", "text", "choice:a|b|c", "tool", "joints", "pose",
+# "selection" (the name of a saved selection of the station)
 Param = Tuple[str, str, str, object, str]
 
 
@@ -29,15 +32,11 @@ class StepSpec:
     doc: str = ""
 
 
-CATEGORIES: List[Tuple[str, str]] = [   # (name, colour)
-    ("Robot", "#3d7bd9"),
-    ("Setup", "#6c6f7d"),
-    ("Stone", "#b5651d"),
-    ("2.5-axis", "#2f9e44"),
-    ("3-axis", "#1c7ed6"),
-    ("5-axis", "#ae3ec9"),
-    ("Holes", "#e8590c"),
-    ("Finishing", "#c2255c"),
+CATEGORIES: List[Tuple[str, str]] = [   # (name, colour of the light look; studio.theme holds both looks)
+    (name, theme.TOKENS[theme.CATEGORY_TOKEN[name]][0])
+    for name in ("Robot", "Setup", "Stone", "2.5-axis", "3-axis", "5-axis", "Holes", "Finishing",
+                 "Printing",      # robot extrusion printing (studio/print_ops.py, docs/PRINTING.md)
+                 "Drawing")       # pen drawing on a surface (studio/draw_ops.py, docs/DRAWING.md)
 ]
 
 _CUT = (("stepdown", "Step-down", "float", 5.0, "mm"), ("stepover", "Stepover", "float", 4.0, "mm"),
@@ -92,8 +91,15 @@ STEPS: List[StepSpec] = [
                      ("table_step_deg", "Table angle step (E1)", "float", 10.0,
                       "deg between candidate table angles; E1 only"),
                      ("table_weight", "Table step weight (E1)", "float", 0.1,
-                      "cost of a table step relative to an arm joint step of the same angle; E1 only")),
-             doc="Sweeps the diamond wire over the part's ruled faces (Station.ruled_path, from lithocam.ruled)."),
+                      "cost of a table step relative to an arm joint step of the same angle; E1 only"),
+                     ("secure_pieces", "Freed-piece stops", "choice:auto|always|never", "auto",
+                      "auto: stops where a freed piece tips, falls, closes the kerf or meets the robot (lithocam.offcut)"),
+                     ("wedge_at", "Wedge stop at", "float", 70.0, "% of the cut length (0 = off)"),
+                     ("piece_mass_limit_kg", "Piece mass limit", "float", 0.0,
+                      "kg; a heavier freed piece refuses posting (0 = no limit; there is no sourced default)"),
+                     ("remove_pieces", "Stop to remove freed pieces", "bool", True, "after the cut that frees them")),
+             doc="Sweeps the diamond wire over the part's ruled faces (Station.ruled_path, from lithocam.ruled). "
+                 "Freed pieces are checked (lithocam.offcut) and get operator stops: wedges, securing, removal."),
     StepSpec("wire_planar", "Diamond wire: planar cut", "Stone", "W|", "partial", "wire_cut"),
     StepSpec("disc_cut", "Disc saw: profile with kerf", "Stone", "D", "done", "disc_cut",
              (("outline", "Outline", "text", "", "x,y; x,y; ... mm, CCW, work frame (empty = stock box)"),
@@ -149,7 +155,8 @@ STEPS: List[StepSpec] = [
     StepSpec("slot", "Slot", "2.5-axis", "Sl", "planned", "slot", _CUT + _LINK),
     StepSpec("chamfer", "Chamfer", "2.5-axis", "Ch", "done", "chamfer",
              (("width", "Chamfer width", "float", 0.0, "mm on the top face, required; at most the tool radius"),
-              ("paths", "Edges", "text", "", "x,y; x,y | x,y; ... mm (empty = the outline of the part's highest flat top)"),
+              ("paths", "Edges", "text", "", "x,y; x,y | x,y; ... mm (empty = the outline of the part's highest flat top; "
+                                            "auto = every detected top edge, lithocam.edgedetect)"),
               ("max_slope_deg", "Flat top within", "float", 1.0, "deg of +z (the outline search)"),
               ("step", "Sample spacing", "float", 0.5, "mm"),
               ("feed", "Feed", "float", 0.0, "mm/min (0 = tool / cutting data)"),
@@ -160,13 +167,13 @@ STEPS: List[StepSpec] = [
              (("paths", "Paths", "text", "", "x,y; x,y | x,y; ... mm, polylines separated by |"),
               ("width", "Groove width", "float", 0.0, "mm at the surface; sets the depth from the V angle (0 = use depth)"),
               ("depth", "Depth", "float", 0.0, "mm below the top surface (used when the width is 0)"),
-              ("text", "Text", "text", "", "not available: lithocam ships no single-stroke font; give the strokes as paths"),
+              ("text", "Text", "text", "", "not read by the step: Session.engrave_text(TEXT, height) gives the paths (Hershey single-stroke fonts)"),
               ("step", "Sample spacing", "float", 0.5, "mm"),
               ("feed", "Feed", "float", 0.0, "mm/min (0 = tool / cutting data)"),
               ("rpm", "Spindle", "float", 0.0, "rev/min (0 = tool / cutting data)")) + _LINK,
              doc="V-bit engraving along polylines. The tip follows the part's top surface at the depth, or at the "
-                 "depth that gives the groove width. Letters need a single-stroke font, which is not shipped: "
-                 "give the strokes as paths."),
+                 "depth that gives the groove width. Letters: Session.engrave_text gives the strokes of a Hershey "
+                 "single-stroke font as paths."),
     StepSpec("flat_land", "Flat lands (horizontal areas)", "2.5-axis", "FL", "done", "pocket",
              (("max_slope_deg", "Flat within", "float", 1.0, "deg of +z"),
               ("stepover", "Stepover", "float", 0.0, "mm, 0 = 0.7 x the tool diameter"),
@@ -263,6 +270,109 @@ STEPS: List[StepSpec] = [
                  "free whatever the axis); the axis is the surface normal leaned back by the lead angle so the ball "
                  "never cuts on its zero-speed tip; the planner picks the spin about the axis per point."),
     StepSpec("rotary4", "4-axis rotary", "5-axis", "4D", "planned", "raster", _LINK),
+    # statue on a turntable (studio/statue_ops.py, lithocam.statue, docs/STATUE_MILLING.md)
+    StepSpec("statue_rough", "Statue: rough a setup (any tilt)", "5-axis", "SR", "done", "raster",
+             (("setups", "Setups", "text", "", "table,tilt; table,tilt; ... deg, in roughing order"),
+              ("index", "This setup", "int", 0, "0-based index into the setups"),
+              ("blank", "Blank after the wire", "text", "", "STL of the stock the wire cuts left (empty = the stock box)"),
+              ("stepdown", "Step-down", "float", 10.0, "mm along the setup axis"),
+              ("stepover", "Stepover", "float", 8.0, "mm"), ("allowance", "Stock to leave", "float", 2.0, "mm"),
+              ("stock_cell", "Stock voxel", "float", 0.0, "mm, 0 = a quarter of the tool diameter (min 2)"),
+              ("facing_deg", "Robot direction", "float", 180.0, "deg, from the table axis to the robot base"),
+              ("facing_offset", "Facing offset", "float", 0.0, "deg added to the table angle of the setup (wrist off its singularity)"),
+              ("spindle", "Spindle preset", "text", "", "for the holder check (empty = shank only)"),
+              ("table_radius", "Table radius", "float", 0.0, "mm (an obstacle; 0 = none)"),
+              ("table_height", "Table thickness", "float", 40.0, "mm"),
+              ("spins", "Spindle spins tried", "int", 8, "per point (planner)"),
+              ("feed", "Feed", "float", 0.0, "mm/min"), ("rpm", "Spindle", "float", 0.0, "rev/min")) + _LINK,
+             doc="Z-level roughing in the frame of one setup (table angle and tool tilt) on the stock the setups before "
+                 "it left; undercuts of the setup stay; the collet and spindle body must clear the standing stock, "
+                 "else the position is refused and the stickout that would reach it is reported. Put a setup step "
+                 "with the setup's table angle before it."),
+    StepSpec("statue_finish5", "Statue: 5-axis ball finishing on the mesh", "5-axis", "SF", "done", "raster",
+             (("stepover", "Stepover", "float", 4.0, "mm between slices"), ("scallop", "Cusp target", "float", 0.0,
+               "mm; > 0 spaces the slices from the scallop formula of the ball and each face's slope "
+               "(Stepover is then unused)"),
+              ("step", "Point spacing", "float", 2.0, "mm"),
+              ("chord_tol", "Chord tolerance", "float", 0.05,
+               "mm the ball on the straight move between two points may enter or leave the surface (points are added; 0 = off)"),
+              ("threshold_deg", "Contours from", "float", 45.0, "deg of slope (steeper: horizontal slices)"),
+              ("allowance", "Stock to leave", "float", 0.0, "mm"),
+              ("tilt_max_deg", "Largest tilt", "float", 110.0, "deg from vertical"),
+              ("axis_rate", "Largest axis turn", "float", 2.0, "deg per mm"), ("smooth", "Axis smoothing", "int", 7, "points"),
+              ("region", "Region", "text", "", "zmin,zmax or xmin,ymin,zmin,xmax,ymax,zmax mm (empty = all)"),
+              ("reference", "Reference mesh", "text", "",
+               "STL of the part as scanned (same frame, mm): the cutter guard, the chord check and the leftover areas "
+               "refer to it; empty = the planning mesh"),
+              ("table", "Table", "choice:index|e1", "index", "index: a sector per step; e1: the angle per move"),
+              ("table_deg", "Table index", "float", 0.0, "deg (index)"), ("sector_deg", "Sector", "float", 360.0, "deg (index)"),
+              ("e1_rate", "Table turn rate", "float", 1.0, "deg per mm (e1)"),
+              ("facing_deg", "Robot direction", "float", 180.0, "deg"),
+              ("facing_offset", "Facing offset", "float", 0.0, "deg the tool axis is turned off the robot direction (keeps the wrist off its singularity)"), ("spindle", "Spindle preset", "text", "", ""),
+              ("extension", "Extension holder", "text", "",
+               "diameter,length; ... mm, tool collet face back to the spindle nut; empty = none"),
+              ("table_radius", "Table radius", "float", 0.0, "mm"), ("table_height", "Table thickness", "float", 40.0, "mm"),
+              ("field_cell", "Clearance voxel", "float", 4.0, "mm"),
+              ("spins", "Spindle spins tried", "int", 8, "per point (planner)"),
+              ("feed", "Feed", "float", 0.0, "mm/min"), ("rpm", "Spindle", "float", 0.0, "rev/min")) + _LINK,
+             doc="Ball finishing on the mesh in any direction: horizontal slices on steep faces, vertical slices on "
+                 "shallow ones; the ball pushed off the mesh until it touches; the axis in the collision-free cone "
+                 "about the normal, smoothed and rate limited."),
+    StepSpec("statue_rest", "Statue: rest and pencil (tapered ball)", "5-axis", "SRe", "done", "rest",
+             (("previous_radius", "Previous ball radius", "float", 0.0, "mm (0 = the smallest ball of Earlier tools)"),
+              ("previous", "Earlier tools", "text", "",
+               "JSON [{kind, tool, params}] of earlier steps: their leftover sets the region (empty = concave map)"),
+              ("leftover_tol", "Leftover limit", "float", 0.0,
+               "mm left above which a face is worked (0 = the cusp target, else 1 mm)"),
+              ("scallop", "Cusp target", "float", 0.0,
+               "mm; > 0 spaces the slices from the scallop formula of the ball and each face's slope "
+               "(Stepover is then unused)"),
+              ("mode", "Mode", "choice:both|rest|pencil", "both", ""),
+              ("stepover", "Stepover", "float", 1.0, "mm"), ("step", "Point spacing", "float", 1.0, "mm"),
+              ("chord_tol", "Chord tolerance", "float", 0.05,
+               "mm the ball on the straight move between two points may enter or leave the surface (points are added; 0 = off)"),
+              ("region", "Region", "text", "", "zmin,zmax or a box mm (empty = all)"),
+              ("reference", "Reference mesh", "text", "",
+               "STL of the part as scanned (same frame, mm): the cutter guard, the chord check and the leftover areas "
+               "refer to it; empty = the planning mesh"),
+              ("table", "Table", "choice:index|e1", "index", ""), ("table_deg", "Table index", "float", 0.0, "deg"),
+              ("sector_deg", "Sector", "float", 360.0, "deg"), ("e1_rate", "Table turn rate", "float", 1.0, "deg per mm"),
+              ("facing_deg", "Robot direction", "float", 180.0, "deg"),
+              ("facing_offset", "Facing offset", "float", 0.0, "deg the tool axis is turned off the robot direction (keeps the wrist off its singularity)"), ("spindle", "Spindle preset", "text", "", ""),
+              ("extension", "Extension holder", "text", "",
+               "diameter,length; ... mm, tool collet face back to the spindle nut; empty = none"),
+              ("table_radius", "Table radius", "float", 0.0, "mm"), ("table_height", "Table thickness", "float", 40.0, "mm"),
+              ("field_cell", "Clearance voxel", "float", 4.0, "mm"),
+              ("spins", "Spindle spins tried", "int", 8, "per point (planner)"),
+              ("feed", "Feed", "float", 0.0, "mm/min"), ("rpm", "Spindle", "float", 0.0, "rev/min")) + _LINK,
+             doc="Where the concave-radius map says the previous ball could not reach: slices with the small tool, and "
+                 "pencil passes along the valley lines with the ball touching both sides."),
+    StepSpec("statue_trace", "Statue: V-tool feature tracing", "5-axis", "SV", "done", "engrave",
+             (("min_curvature", "Valley curvature", "float", 0.3, "1/mm across the line"),
+              ("previous", "Earlier tools", "text", "",
+               "JSON [{kind, tool, params}] of earlier steps: their leftover sets the region (empty = concave map)"),
+              ("leftover_tol", "Leftover limit", "float", 0.0,
+               "mm left above which a face is worked (0 = the cusp target, else 1 mm)"),
+              ("min_length", "Shortest line", "float", 6.0, "mm"), ("step", "Point spacing", "float", 1.0, "mm"),
+              ("previous_radius", "Previous ball radius", "float", 0.0, "mm (for the depth report)"),
+              ("gouge_lift", "Gouge lift", "bool", True,
+               "lift cut samples the link guard refuses (0.3 mm) along the tool axis until it passes"),
+              ("region", "Region", "text", "", "zmin,zmax or a box mm (empty = all)"),
+              ("reference", "Reference mesh", "text", "",
+               "STL of the part as scanned (same frame, mm): the cutter guard, the chord check and the leftover areas "
+               "refer to it; empty = the planning mesh"),
+              ("table", "Table", "choice:index|e1", "index", ""), ("table_deg", "Table index", "float", 0.0, "deg"),
+              ("sector_deg", "Sector", "float", 360.0, "deg"), ("e1_rate", "Table turn rate", "float", 1.0, "deg per mm"),
+              ("facing_deg", "Robot direction", "float", 180.0, "deg"),
+              ("facing_offset", "Facing offset", "float", 0.0, "deg the tool axis is turned off the robot direction (keeps the wrist off its singularity)"), ("spindle", "Spindle preset", "text", "", ""),
+              ("extension", "Extension holder", "text", "",
+               "diameter,length; ... mm, tool collet face back to the spindle nut; empty = none"),
+              ("table_radius", "Table radius", "float", 0.0, "mm"), ("table_height", "Table thickness", "float", 40.0, "mm"),
+              ("field_cell", "Clearance voxel", "float", 4.0, "mm"),
+              ("spins", "Spindle spins tried", "int", 8, "per point (planner)"),
+              ("feed", "Feed", "float", 0.0, "mm/min"), ("rpm", "Spindle", "float", 0.0, "rev/min")) + _LINK,
+             doc="A V tool along the valley lines of the mesh (curvature extrema): the tip on the line, the axis along "
+                 "the normal, lifted until the flanks clear, so the depth follows from the cone angle."),
     # ---------------------------------------------------------------- holes
     StepSpec("drill", "Drill", "Holes", "Dr", "done", "drill",
              (("points", "Hole points", "text", "", "x,y[,z_top]; ... mm (empty = the vertical holes found in the part)"),
@@ -336,18 +446,66 @@ STEPS: List[StepSpec] = [
              doc="One pad pass per grit with a pad change before each (lithocam.polish). The pad axis follows the "
                  "surface normal like 5-axis surfacing; the planner chooses the spin. Pressure and grit go to the "
                  "program as comments; force control stays off."),
+    StepSpec("slice_passes", "Plane-slice passes (any mesh)", "Finishing", "Sl", "done", "polish",
+             (("stepover", "Stepover", "float", 10.0, "mm between slicing planes"),
+              ("step", "Point spacing", "float", 0.0, "mm, 0 = a quarter of the stepover"),
+              ("direction", "Slicing direction", "text", "auto", "auto, x, y, z or a,b,c (the planes' normal)"),
+              ("lead", "Lead angle", "float", 0.0, "deg the axis leans back from the normal against the feed"),
+              ("zigzag", "Zigzag", "bool", True, "alternate the travel plane to plane"),
+              ("axis_rate", "Largest axis turn", "float", 2.0, "deg per mm of travel"),
+              ("allowance", "Stock to leave", "float", 0.0, "mm along the normal"),
+              ("flip_normals", "Flip normals", "bool", False, "the mesh winding points into the stone"),
+              ("region", "Region", "text", "", "xmin,ymin,zmin,xmax,ymax,zmax mm (empty = the whole part)"),
+              ("spins", "Spindle spins tried", "int", 12, "per point (planner)"),
+              ("feed", "Feed", "float", 0.0, "mm/min"), ("rpm", "Spindle", "float", 0.0, "rev/min")) + _LINK,
+             doc="Passes on any mesh, walls and overhangs included, by slicing it with parallel planes "
+                 "(lithocam.meshslice; the plane-slice idea of the ROS-Industrial bezier planner, reimplemented). "
+                 "The tool axis is the surface normal leaned back by the lead angle, for polishing, grinding and "
+                 "sanding pads or wheels. Links go up to the clearance height; the planner checks collisions."),
     StepSpec("sand", "Sand / brush", "Finishing", "Sa", "planned", "polish"),
     StepSpec("flame", "Flame finish", "Finishing", "Fl", "planned", "flame"),
 ]
 
+from .print_ops import print_steps as _print_steps  # noqa: E402  (robot printing steps)
+STEPS += _print_steps(StepSpec)
+from .draw_steps import DRAW_IDS as _DRAW_IDS, draw_steps as _draw_steps  # noqa: E402  (pen drawing, chisel)
+STEPS += _draw_steps(StepSpec)
+from .stone_steps import stone_steps as _stone_steps  # noqa: E402  (pointing step, edge rules: docs/POINTING.md)
+STEPS[:] = _stone_steps(StepSpec, STEPS)
+from .calib_ops import calib_steps as _calib_steps  # noqa: E402  (cell calibration, scan poses: docs/CALIBRATION.md)
+STEPS += _calib_steps(StepSpec)
+from .stoneplan_steps import stoneplan_steps as _stoneplan_steps  # noqa: E402  (stone planning: docs/STONE_PLANNING.md)
+STEPS += _stoneplan_steps(StepSpec)
+
+
+def _with_selection(steps: List[StepSpec]) -> List[StepSpec]:
+    """Every step that takes a selection (lithocam.edgeselect.OP_TABLE) gets the optional parameter `selection`: the
+    name of a saved selection of the station. Before a simulation the selection is resolved on the part again and
+    fills the step's own parameter (studio.model_api); one that does not resolve is an error."""
+    from dataclasses import replace
+    from ..edgeselect import OP_TABLE
+    out = []
+    for s in steps:
+        acc = OP_TABLE[s.id].accepts if s.id in OP_TABLE else {}
+        if acc and s.status == "done" and "selection" not in [p[0] for p in s.params]:
+            fills = sorted({par for par, _ in acc.values()})
+            s = replace(s, params=s.params + ((
+                "selection", "Selection", "selection", "",
+                "name of a saved selection ({}); fills {}".format(", ".join(k.replace("_", " ") for k in acc),
+                                                                 " / ".join(fills))),))
+        out.append(s)
+    return out
+
+
+STEPS[:] = _with_selection(STEPS)
 BY_ID: Dict[str, StepSpec] = {s.id: s for s in STEPS}
 # generator steps whose tool needs no drop-cutter model (drills, taps, pads): any library tool of the family fits
-NO_CUTTER_MODEL = {"drill", "core_drill", "tap", "polish"}
+NO_CUTTER_MODEL = {"drill", "core_drill", "tap", "polish", "slice_passes"} | set(_DRAW_IDS)
 CATEGORY_COLOUR: Dict[str, str] = dict(CATEGORIES)
 
 
 def default_params(spec: StepSpec) -> Dict[str, object]:
-    return {k: d for k, _, _, d, _ in spec.params}
+    return {k: d for k, _, kind, d, _ in spec.params if kind != "selection"}   # a selection is set by picking
 
 
 def steps_in(category: str) -> List[StepSpec]:

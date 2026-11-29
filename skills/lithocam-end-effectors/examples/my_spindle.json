@@ -1,0 +1,29 @@
+{
+ "schema": "lithocam.end_effector/1",
+ "id": "my_spindle",
+ "name": "Example electrospindle on an adapter plate (EXAMPLE sizes, replace from the maker's drawing)",
+ "kind": "spindle",
+ "units": {"length": "mm", "angle": "deg", "mass": "kg"},
+ "source": "example values for the lithocam agent skill; not a real product",
+ "note": "Edit the numbers, keep the keys. Lengths mm, angles deg, mass kg. Frames are in the flange frame (tool0), z out of the flange.",
+ "bodies": [
+  {"name": "plate", "shape": "cylinder", "diameter": 90.0, "length": 15.0,
+   "origin": {"xyz": [0.0, 0.0, 7.5], "rpy": [0.0, 0.0, 0.0]}, "role": "rigid"},
+  {"name": "body", "shape": "cylinder", "diameter": 65.0, "length": 180.0,
+   "origin": {"xyz": [0.0, 0.0, 105.0], "rpy": [0.0, 0.0, 0.0]}, "role": "rigid"},
+  {"name": "nose", "shape": "cylinder", "diameter": 24.0, "length": 20.0,
+   "origin": {"xyz": [0.0, 0.0, 205.0], "rpy": [0.0, 0.0, 0.0]}, "role": "rigid"}
+ ],
+ "tcp": [
+  {"name": "collet", "origin": {"xyz": [0.0, 0.0, 215.0], "rpy": [0.0, 0.0, 0.0]},
+   "note": "the collet face; the cutter's stickout is added by the tool"}
+ ],
+ "spindle": {
+  "collet_frame": {"xyz": [0.0, 0.0, 215.0], "rpy": [0.0, 0.0, 0.0]},
+  "collet": "ER11",
+  "max_collet_mm": 7.0,
+  "min_rpm": null,
+  "max_rpm": null
+ },
+ "mass": {"total_kg": null, "cog_mm": null, "source": "not stated: ask the owner; the post refuses an unknown mass on KRL and RAPID"}
+}

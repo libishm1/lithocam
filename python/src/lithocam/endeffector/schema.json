@@ -1,0 +1,108 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "https://github.com/libishm1/lithocam/endeffector/end_effector-1.json",
+ "title": "lithocam end-effector file",
+ "description": "One end effector on the robot flange (tool0): its collision bodies, display meshes, TCP frames, wire or spindle data, mass, required cell I/O. Units are fixed by the schema version: millimetres, degrees, kilograms. A frame is xyz (mm) then rpy (deg): roll about x, pitch about y, yaw about z, fixed axes (the URDF origin convention, R = Rz(yaw) Ry(pitch) Rx(roll)). A null number means not stated; nothing is filled in for it.",
+ "type": "object",
+ "required": ["schema", "id", "name", "kind", "units", "source", "bodies", "tcp"],
+ "additionalProperties": false,
+ "definitions": {},
+ "properties": {
+  "schema": {"enum": ["lithocam.end_effector/1"]},
+  "id": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+  "name": {"type": "string", "minLength": 3},
+  "kind": {"enum": ["spindle", "wire_saw", "other"]},
+  "units": {
+   "type": "object", "required": ["length", "angle", "mass"], "additionalProperties": false,
+   "properties": {"length": {"enum": ["mm"]}, "angle": {"enum": ["deg"]}, "mass": {"enum": ["kg"]}}
+  },
+  "source": {"type": "string", "minLength": 3},
+  "note": {"type": "string"},
+  "mount": {
+   "type": "object", "additionalProperties": false,
+   "properties": {
+    "origin": {"type": "object", "required": ["xyz", "rpy"], "additionalProperties": false,
+               "properties": {"xyz": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                              "rpy": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}}},
+    "allow_links": {
+     "type": "array",
+     "items": {"type": "object", "required": ["link", "reason"], "additionalProperties": false,
+               "properties": {"link": {"type": "string"}, "reason": {"type": "string", "minLength": 3}}}
+    }
+   }
+  },
+  "bodies": {
+   "type": "array", "minItems": 1,
+   "items": {
+    "type": "object", "required": ["name", "shape", "origin"], "additionalProperties": false,
+    "properties": {
+     "name": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+     "shape": {"enum": ["box", "cylinder", "sphere", "mesh"]},
+     "size": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": 0}},
+     "diameter": {"type": "number", "minimum": 0},
+     "length": {"type": "number", "minimum": 0},
+     "file": {"type": "string"},
+     "scale": {"type": "number", "minimum": 0},
+     "origin": {"type": "object", "required": ["xyz", "rpy"], "additionalProperties": false,
+                "properties": {"xyz": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                               "rpy": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}}},
+     "role": {"enum": ["rigid", "cutting"]},
+     "mass_kg": {"type": ["number", "null"], "minimum": 0},
+     "density_kg_m3": {"type": ["number", "null"], "minimum": 0},
+     "note": {"type": "string"}
+    }
+   }
+  },
+  "display": {
+   "type": "array",
+   "items": {"type": "object", "required": ["file", "origin"], "additionalProperties": false,
+             "properties": {"file": {"type": "string"}, "scale": {"type": "number", "minimum": 0},
+                            "origin": {"type": "object", "required": ["xyz", "rpy"]}}}
+  },
+  "tcp": {
+   "type": "array", "minItems": 1,
+   "items": {"type": "object", "required": ["name", "origin"], "additionalProperties": false,
+             "properties": {"name": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+                            "origin": {"type": "object", "required": ["xyz", "rpy"]},
+                            "note": {"type": "string"}}}
+  },
+  "wire": {
+   "type": "object", "required": ["guide_a", "guide_b", "travel"], "additionalProperties": false,
+   "properties": {
+    "guide_a": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "guide_b": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "travel": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "diameter_mm": {"type": ["number", "null"], "minimum": 0},
+    "span_mm": {"type": ["number", "null"], "minimum": 0},
+    "guide_bodies": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "string"}},
+    "tcp": {"type": "string"}
+   }
+  },
+  "spindle": {
+   "type": "object", "required": ["collet_frame"], "additionalProperties": false,
+   "properties": {
+    "collet_frame": {"type": "object", "required": ["xyz", "rpy"]},
+    "collet": {"type": "string"},
+    "max_collet_mm": {"type": ["number", "null"], "minimum": 0},
+    "min_rpm": {"type": ["number", "null"], "minimum": 0},
+    "max_rpm": {"type": ["number", "null"], "minimum": 0},
+    "stickout_min_mm": {"type": ["number", "null"], "minimum": 0},
+    "stickout_max_mm": {"type": ["number", "null"], "minimum": 0},
+    "control": {"type": "string"}
+   }
+  },
+  "mass": {
+   "type": "object", "additionalProperties": false,
+   "properties": {
+    "total_kg": {"type": ["number", "null"], "minimum": 0},
+    "cog_mm": {"type": ["array", "null"], "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "density_kg_m3": {"type": ["number", "null"], "minimum": 0},
+    "source": {"type": "string"}
+   }
+  },
+  "io": {
+   "type": "object", "additionalProperties": false,
+   "properties": {"requires": {"type": "array", "items": {"type": "string"}}}
+  }
+ }
+}

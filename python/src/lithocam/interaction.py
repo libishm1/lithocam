@@ -1,3 +1,4 @@
+# Copyright 2026 The lithocam authors. SPDX-License-Identifier: Apache-2.0
 """Simplified tool-to-stock interaction models.
 
 Every input is caller supplied. No physical constant is defined here.
@@ -202,6 +203,10 @@ def wire_forces(specific_energy, kerf, contact_length, feed_speed, wire_speed, n
 
     P = u * kerf * Lc * v_feed (u in J/m^3, kerf and Lc in m, v_feed in m/s).
     Ft = P / v_wire. Fn = normal_ratio * Ft. q = Fn / Lc.
+
+    u must be the NET cutting energy (idle power subtracted): materials_mechanics quantity
+    specific_energy_wire_net. A gross machine energy (motor power x time / volume) overstates the force; it belongs
+    to wire_machine_power only.
     """
     if wire_speed <= 0 or contact_length <= 0:
         raise ValueError("wire_speed and contact_length must be > 0")
@@ -209,6 +214,17 @@ def wire_forces(specific_energy, kerf, contact_length, feed_speed, wire_speed, n
     Ft = P / wire_speed
     Fn = normal_ratio * Ft
     return WireForces(P, Ft, Fn, Fn / contact_length)
+
+
+def wire_machine_power(gross_specific_energy, kerf, contact_length, feed_speed):
+    """Machine power draw of a wire cut [W] from a GROSS machine energy (materials_mechanics quantity
+    specific_energy_wire_gross: motor power x cutting time / volume, idle not subtracted).
+
+    P = u_gross * kerf * Lc * v_feed (SI units, as wire_forces). For motor sizing and power draw only. No force is
+    derived from it: wire_forces takes the net energy."""
+    if contact_length <= 0 or kerf <= 0 or feed_speed < 0:
+        raise ValueError("kerf and contact_length must be > 0 and feed_speed >= 0")
+    return gross_specific_energy * kerf * contact_length * feed_speed
 
 
 @dataclass

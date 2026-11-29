@@ -94,7 +94,7 @@ The Manifold figure is for a young stock. Its per-move time was about 1 ms over 
 
 ### Limitations
 
-- Only `cut_ball` is an exact sweep. Flat and bull-nose end mills, discs and moving wires are sampled at spacing <= cell/2 along the motion. Check the gap between samples against the tolerance you need.
+- Only `cut_ball` is an exact sweep. Flat and bull-nose end mills, discs and moving wires are sampled at spacing <= cell/2 along the motion. Check the gap between samples against the tolerance you need: between two poses s apart on a line a round tool of radius r leaves a cusp of r - sqrt(r^2 - s^2/4), the spherical cap of Drysdale and Jerard (1987, 10.1145/41958.41971, Lemma 1); at s = cell/2 and r = 2 cells that is 0.016 cell. An exact envelope of a general tool move is given by the sweep-envelope differential equation of Blackmore, Leu and Wang (1997, 10.1016/S0010-4485(96)00101-7), for smooth tools only; it states an error of order max(tool mesh, time step)^2 without a constant, so it gives no rule for the pose spacing.
 - The field is dense. Memory is nx*ny*nz*4 bytes: 53 MB at 237^3, 0.5 GB at about 500^3. Pick the cell for the finishing tolerance, or cut a sub-block.
 - The field is a narrow band (3 cells by default). The sign is exact everywhere. The distance is exact only inside the band, so distance queries (gouge, leftover) are valid near the surface only.
 - `from_mesh` needs a closed mesh. Its distance is an upper bound of the true distance (minimum over three axes), corrected by the gradient norm near the surface. The zero set is exact on the scan lines.

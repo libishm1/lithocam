@@ -23,7 +23,19 @@ ITEM = {
     "specific_energy_milling": 2, "specific_energy_grinding": 2, "specific_energy_disc_saw": 2, "force_ratio_disc": 3,
     "g_ratio": 5, "wear_rate_saw_segment": 5, "wear_rate_wire": 5,
     "preston_coefficient": 6, "polish_removal_rate": 6, "grit_sequence": 6, "polish_pressure": 6, "polish_speed": 6,
+    "wear_per_area": 5, "specific_energy_chisel": 2, "chisel_blow_energy": 3, "kerf_width": 3, "bead_diameter": 3,
+    "wire_feed": 3, "material_removal_rate": 2, "friction_coefficient": 7,
+    "specific_energy_wire_net": 2, "specific_energy_wire_gross": 2,
 }
+# Wire sawing energy comes in two quantities that must not be mixed (decision of 2026-11-15):
+#   specific_energy_wire_net    net cutting energy (idle power subtracted). The only energy wire forces and bow
+#                               loads may use (lithocam.interaction.wire_forces, studio process wire steps).
+#   specific_energy_wire_gross  gross machine energy (motor power x cutting time / volume, idle not subtracted). For
+#                               motor sizing and power draw only (interaction.wire_machine_power); never for a force.
+# specific_cutting_energy is the milling energy of lithocam.materials.feed_limit; no wire row belongs there.
+WIRE_NET = "specific_energy_wire_net"
+WIRE_GROSS = "specific_energy_wire_gross"
+HUANG09 = "https://doi.org/10.3901/JME.2009.03.234"
 
 BAI = "https://doi.org/10.1016/j.jclepro.2021.126922"
 TUR19 = "https://doi.org/10.1016/j.diamond.2019.107579"
@@ -51,6 +63,16 @@ KHO = "https://hrcak.srce.hr/file/350490"
 KORMAN = "https://hrcak.srce.hr/file/450842"
 POLITO = "https://webthesis.biblio.polito.it/7150/"
 TOOLWITS = "https://www.toolwits.com/info/improve-granite-quarry-cutting-efficiency-103178923.html"
+# 2026-11-14 validation pass (open full texts; NC-licensed papers: numbers only)
+RABAT = "https://doi.org/10.1007/s10064-022-02687-y"
+MUHL = "https://doi.org/10.1016/j.geothermics.2026.103826"
+OZ25 = "https://doi.org/10.35414/akufemubid.1509025"
+YAN19 = "https://doi.org/10.5755/j01.mech.25.2.23309"
+ICSCM = "https://doi.org/10.13154/icscm.3.2015.61-71"
+ZHANG24 = "https://doi.org/10.1093/jcde/qwae094"
+KON_PRE = ("read from the CC BY preprint of the same paper (Research Square, doi 10.21203/rs.3.rs-377624/v1, posted "
+           "2021-04-07; the Springer page sits behind a bot check and was not opened), so the published numbers may "
+           "differ")
 
 
 def _r(material, quantity, low, high, unit, source, source_type, read, note=""):
@@ -80,6 +102,8 @@ TABLE: List[Dict] = [
     # ---- item 1: rock, specific stones
     _r("marble", "density", 2.7, 2.7, "g/cm3", STONELINE, "vendor", "snippet", "Carrara datasheet"),
     _r("marble", "density", 2500, 2700, "kg/m3", SPOT, "vendor", "snippet", "marble in general, materials database"),
+    _r("marble", "density", 2705, 2740, "kg/m3", TUR11, "paper", "page read",
+       "Turchetta 2012, Int J Adv Manuf Technol 61:441-448, Table 1: White Carrara 2705, Coreno Perlato Royal 2740"),
     _r("marble", "poissons_ratio", 0.2, 0.2, "-", SPOT, "vendor", "snippet", "marble in general, materials database"),
     _r("marble", "youngs_modulus", 21.53, 21.53, "GPa",
        "https://airdrive.eventsair.com/eventsairwesteuprod/production-atlanticmice-public/8f7fdf2218664bc2874fd37f40e7d4d5",
@@ -104,7 +128,9 @@ TABLE: List[Dict] = [
        "same table; rock type not named"),
     _r("hard rock (unnamed)", "tensile_strength", 6.67, 6.67, "MPa", WANG, "paper", "page read", "same table"),
     _r("hard rock (unnamed)", "poissons_ratio", 0.209, 0.209, "-", WANG, "paper", "page read", "same table"),
-    _r("granite", "density", None, None, "kg/m3", "", "", "", "no clean source found in this pass"),
+    _r("granite", "density", 2610, 2610, "kg/m3", "https://doi.org/10.4028/www.scientific.net/AMM.437.241", "paper",
+       "page read", "Ye and Kang 2013, Appl. Mech. Mater. 437:241-244, Table 1 'Basic parameters of granite specimen', "
+       "G603 granite; the paper does not say how the density was measured"),
     _r("granite", "compressive_strength", None, None, "MPa", "", "", "",
        "no clean source found in this pass; Kendrick et al. 2023 Adv. Geosci. 62 (G603 granite, UCS and Brazilian) is "
        "the lead, not read"),
@@ -157,24 +183,24 @@ TABLE: List[Dict] = [
     _r("softwood: Scots pine, Norway spruce, European beech", "youngs_modulus", None, None, "GPa", "", "", "",
        "European species were not in the tables read; Finnish and other studies exist but were not read"),
     # ---- item 2: specific cutting energy and cutting force
-    _r("granite", "specific_cutting_energy", 19.71, 19.71, "J/mm3", KHO, "paper", "page read",
-       "sample RS1. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
-    _r("granite", "specific_cutting_energy", 17.1, 17.1, "J/mm3", KHO, "paper", "page read",
-       "sample RS2. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
-    _r("andesite", "specific_cutting_energy", 8.36, 8.36, "J/mm3", KHO, "paper", "page read",
-       "sample RS3. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
-    _r("gabbro", "specific_cutting_energy", 18.9, 18.9, "J/mm3", KHO, "paper", "page read",
-       "sample RS5. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
-    _r("granite", "specific_cutting_energy", 9.45, 9.45, "J/mm3", KHO, "paper", "page read",
-       "sample RS6. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
-    _r("diorite", "specific_cutting_energy", 26.45, 26.45, "J/mm3", KHO, "paper", "page read",
-       "sample RS7. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
-    _r("granite", "specific_cutting_energy", 9.15, 9.15, "J/mm3", KHO, "paper", "page read",
-       "sample RS10. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
-    _r("andesite", "specific_cutting_energy", 6.07, 6.07, "J/mm3", KHO, "paper", "page read",
-       "sample RS11. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
-    _r("igneous rocks (granite, andesite, gabbro, diorite)", "specific_cutting_energy", 6.07, 26.45, "J/mm3", KHO, "paper", "page read",
-       "range of the 8 measured values in Table 4 (journal p.23). 11 samples were cut but only 8 measured values are tabulated; "
+    _r("granite", "specific_energy_wire_gross", 19.71, 19.71, "J/mm3", KHO, "paper", "page read",
+       "GROSS machine energy (motor power x cutting time / volume; idle not subtracted): for motor sizing and power draw only, never for forces. sample RS1. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
+    _r("granite", "specific_energy_wire_gross", 17.1, 17.1, "J/mm3", KHO, "paper", "page read",
+       "GROSS machine energy (motor power x cutting time / volume; idle not subtracted): for motor sizing and power draw only, never for forces. sample RS2. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
+    _r("andesite", "specific_energy_wire_gross", 8.36, 8.36, "J/mm3", KHO, "paper", "page read",
+       "GROSS machine energy (motor power x cutting time / volume; idle not subtracted): for motor sizing and power draw only, never for forces. sample RS3. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
+    _r("gabbro", "specific_energy_wire_gross", 18.9, 18.9, "J/mm3", KHO, "paper", "page read",
+       "GROSS machine energy (motor power x cutting time / volume; idle not subtracted): for motor sizing and power draw only, never for forces. sample RS5. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
+    _r("granite", "specific_energy_wire_gross", 9.45, 9.45, "J/mm3", KHO, "paper", "page read",
+       "GROSS machine energy (motor power x cutting time / volume; idle not subtracted): for motor sizing and power draw only, never for forces. sample RS6. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
+    _r("diorite", "specific_energy_wire_gross", 26.45, 26.45, "J/mm3", KHO, "paper", "page read",
+       "GROSS machine energy (motor power x cutting time / volume; idle not subtracted): for motor sizing and power draw only, never for forces. sample RS7. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
+    _r("granite", "specific_energy_wire_gross", 9.15, 9.15, "J/mm3", KHO, "paper", "page read",
+       "GROSS machine energy (motor power x cutting time / volume; idle not subtracted): for motor sizing and power draw only, never for forces. sample RS10. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
+    _r("andesite", "specific_energy_wire_gross", 6.07, 6.07, "J/mm3", KHO, "paper", "page read",
+       "GROSS machine energy (motor power x cutting time / volume; idle not subtracted): for motor sizing and power draw only, never for forces. sample RS11. Khoshouei, Jalalian, Bagherpour 2020, Rudarsko-geolosko-naftni zbornik 35(3) 17-27, doi 10.17794/rgn.2020.3.2 (open access), Table 4, journal p.23 (PDF p.7). Lab diamond wire saw, 30 kW, 20-24 m/s. Energy = motor power x cutting time / (cut length x height x bead thickness), p.21. "),
+    _r("igneous rocks (granite, andesite, gabbro, diorite)", "specific_energy_wire_gross", 6.07, 26.45, "J/mm3", KHO, "paper", "page read",
+       "GROSS machine energy (motor power x cutting time / volume; idle not subtracted): for motor sizing and power draw only, never for forces. range of the 8 measured values in Table 4 (journal p.23). 11 samples were cut but only 8 measured values are tabulated; "
        "RS4 granite, RS8 syenite and RS9 diorite have no printed value. Table 7 (p.24) reuses samples 1-3 of Table 4 as test data, "
        "so the reported R2 0.9474 is not an independent check. Four granites span 9.15-19.71. SE rises with density, Schimazek abrasivity "
        "and P-wave velocity and falls with pullback amperage (Eq. 4, p.22; R2 0.858, RMSE 3.47, Table 8 p.25). Unit J/mm3 from Eq. 1 p.19 and Table 6 p.24."),
@@ -200,7 +226,9 @@ TABLE: List[Dict] = [
     _r("granite", "specific_cutting_energy", None, None, "J/mm3", "https://www.sciencegate.app/document/10.4028/www.scientific.net/msf.471-472.625",
        "paper", "snippet", "diamond grinding of granite; energy depends on removal mechanism; no number seen"),
     _r("marble", "specific_cutting_energy", None, None, "J/mm3", "https://dergipark.org.tr/en/download/article-file/4039035",
-       "paper", "snippet", "marble milling: one white marble about 77% higher than another; no absolute number seen"),
+       "paper", "snippet", "marble milling: one white marble about 77% higher than another; no absolute number seen. "
+       "2026-11-14: this is Oz and Ozkan 2025 (doi 10.35414/akufemubid.1509025); its Table 5 values are now the "
+       "specific_energy_milling rows below. This row stays empty so the feed limit does not pick them up by default."),
     _r("steel-type work (not stone)", "specific_cutting_energy", 13.5, 30, "J/mm3",
        "https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/8945253", "vendor", "snippet",
        "patent definition of ultra high removal rate grinding; not stone, a scale reference only"),
@@ -218,18 +246,41 @@ TABLE: List[Dict] = [
        "Mandic, Porankiewicz, Danon 2015 BioResources 10(3) 5489: pedunculate oak peripheral milling, force model in "
        "feed per tooth, depth, rake, density, moisture, hardness; the first 100000 characters held no force values"),
     # ---- item 3: diamond wire and disc forces
-    _r("granite", "wire_tension", 2000, 2400, "N", KON, "paper", "snippet",
-       "Konstanty 2021 Int J Adv Manuf Technol; tension rises about 3.5% of the set value along the cut"),
-    _r("granite", "wire_speed", 24, 30, "m/s", KON, "paper", "snippet", "same paper"),
+    _r("granite", "wire_tension", 2000, 2400, "N", KON, "paper", "page read",
+       "Konstanty 2021 Int J Adv Manuf Technol, preprint p.5: 'FT typically ranges from 2000 to 2400 N'; along the cut "
+       "the tension rises by FF Lbl nL, 75.6 N (3.5%) in the Ref [2] case and 1.5% in the Table 1 case. " + KON_PRE),
+    _r("granite", "wire_speed", 24, 30, "m/s", KON, "paper", "page read",
+       "Konstanty 2021, preprint p.3: wire pulled across the block 'at a linear speed of between 24 and 30 m/s'; "
+       "cutting rates 0.6-1.5 m2/h. " + KON_PRE),
     _r("granite", "wire_speed", 25, 35, "m/s", TOOLWITS, "vendor", "snippet", "vendor marketing page"),
     _r("granite", "wire_speed", 20, 40, "m/s", "https://www.toolwits.com/info/what-is-a-diamond-wire-saw-and-how-does-work-103200646.html",
        "vendor", "snippet", "second vendor page; conflicts with the paper range"),
-    _r("granite", "bead_normal_force", 3.28, 3.28, "N", KON, "paper", "snippet",
-       "per bead, class 1 granite at 0.98 m2/h; mean bead surface pressure about 58 kPa"),
-    _r("granite", "bead_tangential_force", 0.35, 0.35, "N", KON, "paper", "snippet",
-       "per bead, friction force, same condition"),
-    _r("granite", "force_ratio", 9.4, 9.4, "Fn/Ft", KON, "paper", "snippet",
-       "derived: 3.28 N / 0.35 N; the paper argues wire bead loads are much lower than in circular sawing"),
+    _r("granite", "bead_normal_force", 3.28, 3.28, "N", KON, "paper", "page read",
+       "per bead, Blue Night class 1 granite on a multi-diamond-wire machine at 0.98 m2/h (163 cm2/min); mean bead "
+       "surface pressure 58 kPa. Konstanty 2021, preprint p.6, text under Table 1 (Table 1 itself is an image; its "
+       "inputs were not read). " + KON_PRE),
+    _r("granite", "bead_tangential_force", 0.35, 0.35, "N", KON, "paper", "page read",
+       "per bead, friction force FF, same condition and locator. Model (preprint Eqs. 6-7, p.5): FF = P / (vs Lbl nL), "
+       "P = sqrt(3) U I cos(phi), I = cutting minus idle current. " + KON_PRE),
+    _r("granite", "force_ratio", 9.4, 9.4, "Fn/Ft", KON, "paper", "page read",
+       "derived: 3.28 N / 0.35 N per bead (preprint p.6); one machine and one granite. The paper argues wire bead loads "
+       "are much lower than in circular sawing. " + KON_PRE),
+    _r("granite (class 1, multi-wire, derived from Konstanty 2021)", "specific_energy_wire_net", 1.61, 1.61, "J/mm3",
+       KON, "paper", "page read",
+       "NET cutting energy (idle subtracted). DERIVED here, an upper bound: the Ref [2] case of preprint p.5 (U 380 V, "
+       "I 3.31 A net of idle, vs 28.8 m/s, Lbl nL 108 beads, 0.66 m2/h, 7.4 mm wire) gives P <= sqrt(3) U I = 2179 W "
+       "(cos(phi) <= 1) and FF <= 0.70 N per bead (the paper's own figure); u = P / (bead diameter x 0.66 m2/h) = "
+       "1.61 J/mm3. Kerf taken equal to the bead diameter; a wider kerf lowers u. Not picked by default (its material "
+       "name is not 'granite'); it lies inside the Huang 2009 band. " + KON_PRE),
+    _r("granite", "specific_energy_wire_net", 0.93, 2.8, "J/mm3", HUANG09, "paper", "page read",
+       "NET cutting energy of diamond wire sawing of granite, the quantity for wire forces and bow loads. Huang, Huang, "
+       "Guo & Xu 2009, J Mech Eng (China) 45(3):234-239 (in Chinese), lab wire saw, granite of 25% quartz, 60% "
+       "plagioclase, UCS 185 MPa (Table 2), sintered beads 7.3 mm, 37 per m (Table 1), tension 1.5 kN, vs 16-28 m/s, "
+       "vf 0.5-2.0 m/h, L 200-500 mm (Table 3). Power by a three-phase power meter; every value is the steady mean "
+       "minus the no-load mean, so net of idle (p.236, Fig. 2b). u = P / (vf x bead diameter x L) (Eq. 6, 8). High "
+       "end 2.8: Fig. 12 as plotted (figure read; the text p.238 says below 3). Low end 0.93: Eq. 6 and 8 applied to "
+       "the paper's own power regression (Fig. 10), derived here. The two readings differ by about 2x inside the "
+       "paper; the paper does not say why. lithocam takes the high end for forces (the conservative end)."),
     _r("granite", "force_ratio", None, None, "Fn/Ft", "https://mechanika.ktu.lt/index.php/Mech/article/view/23309/9931",
        "paper", "snippet",
        "circular blade sawing of granite: a strong relation between normal and tangential force, depth of cut the "
@@ -246,11 +297,13 @@ TABLE: List[Dict] = [
     _r("marble", "specific_energy_milling", None, None, "J/mm3", TUR11, "paper", "page read",
        "Turchetta 2012 IJAMT 61:441-448 (Coreno Perlato Royal marble, 20 mm electroplated diamond mill, 3000 rpm, depth 0.1-1.0 mm, feed 200-600 mm/min). "
        "The energy and force models are power laws in equivalent chip thickness with fitted constants shown only in figure legends (Figs 4-9, pp.4-6, labels garbled). "
-       "No tabulated J/mm3. The parent paper Polini and Turchetta 2004 (E235, IJMTM 44:1189) is not in the pipeline and its page was not opened."),
+       "No tabulated J/mm3. Polini & Turchetta 2004 (IJMTM 44:1189, doi 10.1016/j.ijmachtools.2004.04.001) is read: "
+       "dynamometer only, Ec from Fc (Eq. 13); no power was measured, so its Ec is not an independent energy (2026-11-15)."),
     _r("granite", "specific_energy_grinding", None, None, "J/mm3", XU01, "paper", "page read",
        "Xu 2001 Tribol Int 34:419-426, dry grinding of gray granite, resin diamond wheel 305 mm, 43 m/s. Reports net power about 90 W per pass (p.3) and energy partition: "
-       "about 31% to the granite, about 70% to the wheel (p.5, Fig. 7). No specific energy in J/mm3. The related Xu and Malkin 2001 J Manuf Sci Eng 123 (E232, doi 10.1115/1.1344900) "
-       "is the lead for that number; it is not in the pipeline and was not opened."),
+       "about 31% to the granite, about 70% to the wheel (p.5, Fig. 7). No specific energy in J/mm3. "
+       "Xu, Li & Malkin 2001 J Manuf Sci Eng 123:13-22 (doi 10.1115/1.1344900) is read: net sawing u about 1.4 J/mm3, "
+       "p.15 (circular saw, idle power subtracted, p.14); net grinding about 2.2 J/mm3, p.15 (2026-11-15)."),
     _r("marble (Coreno Perlato Royal, milling)", "force_ratio", 2.3, 4.3, "Fn/Ft", TUR11, "paper", "page read",
        "derived from Turchetta 2012 p.6: tangential Fc rises from about 30 to about 70 N and radial Ft from about 70 to about 300 N with tool wear at the largest chip thickness "
        "(feed 200 mm/min). Ratio radial/tangential is 70/30 to 300/70. Diamond mill, not a disc. The pairing of the quoted values is by wear stage and is an assumption."),
@@ -346,6 +399,88 @@ TABLE: List[Dict] = [
     _r("stones (lapping test, Sidorko 2008)", "polish_pressure", 60, 60, "kPa",
        "https://doi.org/10.3103/S1063457608060087", "paper", "page read",
        "600 N on a 100 x 100 mm plate = 60 kPa; the lapping test of the Preston rows."),
+    # ---- item 7: static friction of sawn stone on sawn stone (2026-11-14 validation pass). mu = tan(sliding angle).
+    # The low end is the conservative one for a sliding check (a smaller mu slides earlier).
+    _r("limestone (calcarenite S-1, saw-cut, dry)", "friction_coefficient", 0.503, 0.776, "-", RABAT, "paper",
+       "page read",
+       "Rabat et al. 2022 Bull Eng Geol Environ 81:223 (CC BY), tilt tests, sliding angle 26.7-37.8 deg, mean and "
+       "median 31.8 deg (mu 0.620), SD 2.5 deg, 20 tilts (4 slab pairs x 5), text p.10 and Table 3 p.11. Slabs "
+       "10 x 7.5 x 1.5 cm cut with a 600 mm, 3.5 mm circular saw blade, oven-dried at 105 C, tested at 20 C, RH 50%. "
+       "Read from the authors' repository copy (rua.ua.es, hdl 10045/123407)."),
+    _r("limestone (calcarenite S-2, saw-cut, dry)", "friction_coefficient", 0.608, 0.891, "-", RABAT, "paper",
+       "page read", "Rabat 2022, sliding angle 31.3-41.7 deg, mean 37.4 deg (mu 0.765), SD 2.9 deg; p.10-11, Table 3."),
+    _r("limestone (calcarenite S-3, saw-cut, dry)", "friction_coefficient", 0.618, 0.813, "-", RABAT, "paper",
+       "page read", "Rabat 2022, sliding angle 31.7-39.1 deg, mean 36.8 deg (mu 0.748), SD 2.1 deg; p.11, Table 3."),
+    _r("limestone (calcarenite S-1, saw-cut, water saturated)", "friction_coefficient", 0.545, 1.061, "-", RABAT,
+       "paper", "page read",
+       "Rabat 2022, fully saturated, not submerged: sliding angle 28.6-46.7 deg, mean 34.8 deg (mu 0.695), SD 4.4 deg; "
+       "p.11, Table 3. Wire and disc cuts are wet, so the saturated rows are the ones for a fresh kerf."),
+    _r("limestone (calcarenite S-2, saw-cut, water saturated)", "friction_coefficient", 0.466, 0.770, "-", RABAT,
+       "paper", "page read", "Rabat 2022, saturated: 25.0-37.6 deg, mean 31.2 deg (mu 0.606); p.11, Table 3."),
+    _r("limestone (calcarenite S-3, saw-cut, water saturated)", "friction_coefficient", 0.394, 0.801, "-", RABAT,
+       "paper", "page read", "Rabat 2022, saturated: 21.5-38.7 deg, mean 32.0 deg (mu 0.625); p.11, Table 3."),
+    _r("granite (Malsburg, saw-cut, triaxial)", "friction_coefficient", 0.45, 0.53, "-", MUHL, "paper", "page read",
+       "Muhl et al. 2026 Geothermics 142:103826 (CC BY), untreated 45 deg saw-cut, dry, first dynamic slip in tests A "
+       "of three samples: 0.45, 0.53, 0.47, reported as 0.48 +- 0.03 (PDF p.6). Triaxial cell, axial 55 MPa, "
+       "confining 30 MPa: a high normal stress, unlike a freed piece on a kerf. Read from the GFZ repository copy "
+       "(gfzpublic.gfz.de item 5040114)."),
+    # ---- item 2: marble milling energy (Oz 2025 is CC BY-NC: numbers only). Not used by feed_limit by default.
+    _r("marble (Mugla white, vacuum-brazed diamond mill)", "specific_energy_milling", 0.397, 0.746, "J/mm3", OZ25,
+       "paper", "page read",
+       "Oz and Ozkan 2025, Afyon Kocatepe Univ J Sci Eng, Table 5 (journal p.156, PDF p.5), printed in J/cm3 "
+       "(396.57-746.09). 6 mm tools of 30/40, 40/50, 50/60 mesh, full slot ae 6 mm, ap 1 mm, wet; 6000/9000/12000 rpm "
+       "with 1500/2250/3000 mm/min. The same table gives the cutting force Fc 2.57-8.33 N for this marble. Power from "
+       "a power analyser; whether idle power was removed is not stated."),
+    _r("marble (Bursa white, vacuum-brazed diamond mill)", "specific_energy_milling", 0.224, 0.548, "J/mm3", OZ25,
+       "paper", "page read", "Oz and Ozkan 2025, Table 5 (p.156): 224.17-548.23 J/cm3; Fc 1.68-4.02 N; as above."),
+    _r("marble (white, CVD diamond-coated ball mill)", "specific_energy_milling", 2.324, 3.983, "J/mm3", YAN19,
+       "paper", "page read",
+       "Yan et al. 2019 Mechanika 25(2):165-171 (CC BY), text p.168 (PDF p.4): the MAXIMUM specific energy per feed "
+       "level falls from 3.983 J/mm3 at 100 mm/min to 2.324 J/mm3 at 400 mm/min (power law in chip thickness, Fig. 8). "
+       "6 mm ball end mill, 3000 rpm, axial 3 mm, radial 0.2-2.0 mm (Table 2). Per-run values are in figures only."),
+    _r("marble (white, CVD diamond-coated ball mill, Yan 2019)", "force_ratio", 3.02, 4.60, "Fn/Ft", YAN19, "paper",
+       "page read",
+       "derived from the maxima on p.168: radial 61.51 N over tangential 13.36 N at 100 mm/min, 100.74 N over 33.32 N "
+       "at 400 mm/min. Pairing the two maxima of one feed is an assumption (both rise with depth, Fig. 5)."),
+    # ---- item 2/3: chiselling (ICSCM 2015 licence not confirmed: numbers only)
+    _r("sandstone (Leistaedter)", "specific_energy_chisel", 0.1579, 0.1922, "J/mm3", ICSCM, "paper", "page read",
+       "Steinhagen and Kuhlenkoetter 2015, Proc. ICSCM 3:61-71, Table 2 p.70: inverse slope of removed groove volume "
+       "against chisel kinetic energy ('intrinsic energy', printed in MPa = J/cm3): 157.9 with the 25.4 mm chisel "
+       "(edge 62.5 deg), 192.2 with the 50.8 mm chisel (64 deg), tool at 45 deg (aligned tooling). Includes friction "
+       "and losses (p.70). UCS 49.5 MPa (Table 1 p.67). Read from the lit pipeline Markdown (K214) of the open "
+       "proceedings PDF."),
+    _r("quartzite (Steigerwald)", "specific_energy_chisel", 0.2581, 0.3755, "J/mm3", ICSCM, "paper", "page read",
+       "ICSCM 2015 Table 2: 258.1 and 375.5 J/cm3; UCS 96.8 MPa."),
+    _r("sandstone (Neckartaeler Hartsandstein)", "specific_energy_chisel", 0.6964, 0.7223, "J/mm3", ICSCM, "paper",
+       "page read", "ICSCM 2015 Table 2: 696.4 and 722.3 J/cm3; UCS 100.4 MPa; the paper calls these much higher."),
+    _r("sandstone (Udelfanger Schilfsandstein)", "specific_energy_chisel", 0.1450, 0.1993, "J/mm3", ICSCM, "paper",
+       "page read", "ICSCM 2015 Table 2: 145.0 and 199.3 J/cm3; UCS 55 MPa."),
+    _r("sandstone (Sander Schilfsandstein)", "specific_energy_chisel", 0.1296, 0.1705, "J/mm3", ICSCM, "paper",
+       "page read", "ICSCM 2015 Table 2: 129.6 and 170.5 J/cm3; UCS 57.3 MPa."),
+    _r("sandstone (Mainsandstein weiss grau)", "specific_energy_chisel", 0.2617, 0.3851, "J/mm3", ICSCM, "paper",
+       "page read", "ICSCM 2015 Table 2: 261.7 and 385.1 J/cm3; UCS 78.3 MPa."),
+    _r("sandstone (Roettbacher), hand tooling", "chisel_blow_energy", 19.46, 19.46, "J", ICSCM, "paper", "page read",
+       "ICSCM 2015 p.63: estimated from high-speed video of a mason, 76.2 mm drove chisel and mallet."),
+    _r("sandstone, rough punching", "chisel_blow_energy", 23.99, 23.99, "J", ICSCM, "paper", "page read",
+       "ICSCM 2015 p.63: hammer and punch, estimated from video."),
+    _r("sandstone, pneumatic bush hammer", "chisel_blow_energy", 1.14, 1.14, "J", ICSCM, "paper", "page read",
+       "ICSCM 2015 p.64: pneumatic tool, 9-36 tips."),
+    # ---- item 3: a measured robot wire-saw case (Zhang et al. 2024 JCDE is CC BY-NC: numbers only)
+    _r("marble (robot wire saw, brazed diamond wire)", "kerf_width", 3.5, 3.5, "mm", ZHANG24, "paper", "page read",
+       "Zhang et al. 2024 J Comput Des Eng 11(6):75-85, p.82: largest measured cut seam 3.5 mm, hence the compensation "
+       "1.75 mm; beads 2.8-3.0 mm on a 2 mm rope (p.81). Read from the lit pipeline Markdown (K2057)."),
+    _r("marble (robot wire saw, brazed diamond wire)", "bead_diameter", 2.8, 3.0, "mm", ZHANG24, "paper", "page read",
+       "p.81: brazed beads 10 mm long, about 15 mm apart, 40-45 per m, grit 425-500 um."),
+    _r("marble (robot wire saw, brazed diamond wire)", "wire_tension", 1200, 1200, "N", ZHANG24, "paper", "page read",
+       "p.82: machining parameters of the robot diamond wire cutting system."),
+    _r("marble (robot wire saw, brazed diamond wire)", "wire_speed", 18, 18, "m/s", ZHANG24, "paper", "page read",
+       "p.82, cutting speed."),
+    _r("marble (robot wire saw, brazed diamond wire)", "wire_feed", 9, 9, "mm/min", ZHANG24, "paper", "page read",
+       "p.82, feed speed."),
+    _r("marble (robot wire saw, brazed diamond wire)", "material_removal_rate", 1.20e5, 10.94e5, "mm3/min", ZHANG24,
+       "paper", "page read",
+       "p.83: freed volume per minute, 10.94e5 in the first and 1.20e5 in the fourth of four ruled-surface passes on "
+       "the Stanford Bunny (block 591.7 x 484.7 x 586.1 mm). The average is in Fig. 17 only and was not read."),
 ]
 
 # Joint stiffness rows by lithocam robot key. Robots match their row EXACTLY: a substring match let a row that named

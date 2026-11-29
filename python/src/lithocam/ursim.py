@@ -25,6 +25,7 @@ The robot program itself is unchanged; only the copy sent to the simulator is ed
 """
 from __future__ import annotations
 
+import math
 import re
 import socket
 import struct
@@ -286,11 +287,125 @@ def run(script: str, host: str = "127.0.0.1", speed_scale: float = 30.0, max_spe
                      int((errs > tol_deg).sum()), tol_deg, time.time() - t0, finished, errs)
 
 
+# ---------------------------------------------------------------- kinematics check (controller calibration)
+URCONTROL_DIR = "/ursim/.urcontrol"      # URSim e-Series; a real controller keeps them in /root/.urcontrol
+
+
+def container_file(path: str, container: str = "lithocam_ursim", docker_host: str = "") -> str:
+    """Text of a file inside the URSim container ("" when it does not exist). Uses the docker CLI; on Windows
+    without one it runs docker inside WSL. docker_host: DOCKER_HOST for the call (e.g. a WSL socket)."""
+    import os
+    import shutil
+    import subprocess
+    env = dict(os.environ, **({"DOCKER_HOST": docker_host} if docker_host else {}))
+    if shutil.which("docker"):
+        cmd = ["docker", "exec", container, "sh", "-c", "cat {} 2>/dev/null || true".format(path)]
+    else:
+        pre = "DOCKER_HOST={} ".format(docker_host) if docker_host else ""
+        cmd = ["wsl", "-e", "sh", "-c", "{}docker exec {} sh -c 'cat {} 2>/dev/null || true'".format(
+            pre, container, path)]
+    out = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
+    if out.returncode != 0:
+        raise RuntimeError("docker exec failed: " + out.stderr.strip())
+    return out.stdout
+
+
+def controller_calibration(container: str = "lithocam_ursim", docker_host: str = "", folder: str = URCONTROL_DIR):
+    """The controller's kinematics as lithocam.urcal.Calibration: urcontrol.conf [DH] plus calibration.conf
+    (missing in URSim: zero deltas, `source` says so)."""
+    from . import urcal
+    uc = container_file(folder + "/urcontrol.conf", container, docker_host)
+    cc = container_file(folder + "/calibration.conf", container, docker_host)
+    cal = urcal.Calibration.from_text(cc, uc)
+    cal.source = "{}:{}/calibration.conf".format(container, folder) if cc.strip() else \
+        "{}:{}/urcontrol.conf [DH], no calibration.conf (nominal)".format(container, folder)
+    return cal
+
+
+def forward_kin(qs, host: str = "127.0.0.1", timeout: float = 30.0) -> np.ndarray:
+    """The controller's own forward kinematics (get_forward_kin with a zero TCP) at each joint set: (n, 6) poses
+    p[x, y, z, rx, ry, rz] in the controller base frame. Sends a program that computes and reports them with
+    textmsg (as integers of 1e-7 m and 1e-7 rad); the arm does not move. Stops a running program."""
+    qs = np.asarray(qs, dtype=float).reshape(-1, 6)
+    if "RUNNING" not in dashboard("robotmode", host):
+        ready(host)
+    lines = ["def lc_fk():"]
+    for k, q in enumerate(qs):
+        lines.append("  x = get_forward_kin([{}], p[0, 0, 0, 0, 0, 0])".format(", ".join("{:.12f}".format(v) for v in q)))
+        lines.append('  textmsg("LCFK {} ", [{}])'.format(k, ", ".join("floor(x[{}] * 10000000 + 0.5)".format(i)
+                                                                      for i in range(6))))
+    lines += ["end", "lc_fk()", ""]
+    prim = _Primary(host)
+    time.sleep(0.5)
+    with socket.create_connection((host, 30002), timeout=5.0) as s:
+        s.sendall("\n".join(lines).encode("utf-8"))
+        time.sleep(1.0)
+    t0 = time.time()
+    got = {}
+    while time.time() - t0 < timeout and len(got) < len(qs):
+        for m in re.finditer(rb"LCFK (\d+) \[([-\d, ]+)\]", prim.buf):
+            got[int(m.group(1))] = [int(v) * 1e-7 for v in m.group(2).split(b",")]
+        time.sleep(0.2)
+    errs = prim.errors()
+    prim.close()
+    if len(got) < len(qs):
+        raise RuntimeError("URSim reported {} of {} poses{}".format(len(got), len(qs),
+                                                                     "; " + "; ".join(errs[:3]) if errs else ""))
+    return np.array([got[k] for k in range(len(qs))])
+
+
+def _rotvec_matrix(r) -> np.ndarray:
+    r = np.asarray(r, dtype=float)
+    a = float(np.linalg.norm(r))
+    if a < 1e-15:
+        return np.eye(3)
+    k = r / a
+    Kx = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + math.sin(a) * Kx + (1 - math.cos(a)) * Kx @ Kx
+
+
+def kinematics_check(qs=None, host: str = "127.0.0.1", container: str = "lithocam_ursim", docker_host: str = "",
+                     cal=None, n: int = 12, seed: int = 0) -> dict:
+    """lithocam's UR10e kinematics against the controller's: reads the controller's calibration from the
+    container (or uses `cal`), asks the controller for its forward kinematics at `qs` (default: n random joint
+    sets) and compares with lithocam.urcal (the calibrated DH chain) and with the studio's URDF model carrying the
+    same calibration. Distances in mm, angles in deg."""
+    from . import urcal
+    from .studio import kinematics as K
+    from pathlib import Path
+    CELLS = Path(__file__).resolve().parents[3] / "cells"
+    if cal is None:
+        cal = controller_calibration(container, docker_host)
+    if qs is None:
+        rng = np.random.default_rng(seed)
+        qs = rng.uniform(-math.pi, math.pi, (n, 6))
+        qs[:, 2] = rng.uniform(-2.6, 2.6, n)
+    qs = np.asarray(qs, dtype=float).reshape(-1, 6)
+    ctrl = forward_kin(qs, host)
+    studio = cal.apply_to_robot(K.load_urdf(CELLS / "ur10e.urdf"))
+    base = np.diag([-1.0, -1.0, 1.0, 1.0])               # studio base_link -> controller base
+    out = {"source": cal.source, "poses": len(qs)}
+    for name, fk in (("urcal", cal.fk), ("studio", lambda q: base @ studio.link_transforms(q)["tool0"])):
+        dp, da = [], []
+        for q, p in zip(qs, ctrl):
+            T = fk(q)
+            dp.append(np.linalg.norm(T[:3, 3] - p[:3]) * 1000)
+            R = _rotvec_matrix(p[3:]).T @ T[:3, :3]
+            da.append(math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(R) - 1) / 2)))))
+        out[name] = {"max_mm": float(max(dp)), "mean_mm": float(np.mean(dp)), "max_deg": float(max(da))}
+    return out
+
+
 def main(argv=None):
     import argparse
     import json
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("script")
+    ap.add_argument("script", nargs="?", default="")
+    ap.add_argument("--kinematics", action="store_true",
+                    help="compare lithocam's UR10e kinematics with the controller's (no motion, no script)")
+    ap.add_argument("--container", default="lithocam_ursim")
+    ap.add_argument("--docker-host", default="")
+    ap.add_argument("--calibration", default="", help="calibration.conf to use instead of the container's")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--speed-scale", type=float, default=30.0)
     ap.add_argument("--max-speed", type=float, default=0.25, help="m/s cap for scaled linear moves")
@@ -298,6 +413,14 @@ def main(argv=None):
     ap.add_argument("--timeout", type=float, default=3600.0)
     ap.add_argument("--json", default="")
     a = ap.parse_args(argv)
+    if a.kinematics:
+        from . import urcal
+        cal = urcal.read_calibration(a.calibration) if a.calibration else None
+        res = kinematics_check(host=a.host, container=a.container, docker_host=a.docker_host, cal=cal)
+        print(json.dumps(res, indent=1))
+        return 0 if res["urcal"]["max_mm"] < 0.01 and res["studio"]["max_mm"] < 0.01 else 1
+    if not a.script:
+        ap.error("give a script, or --kinematics")
     with open(a.script, encoding="utf-8") as f:
         text = f.read()
     r = run(text, a.host, a.speed_scale, a.max_speed, a.tol, a.timeout)

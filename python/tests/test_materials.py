@@ -41,20 +41,64 @@ def test_available_has_rows():
 
 
 def test_value_ends_and_source_row():
-    v, row = mt.value("granite", "specific_cutting_energy")        # conservative = high end
-    rows = [r for r in mm.TABLE if r["material"] == "granite" and r["quantity"] == "specific_cutting_energy"
-            and r["low"] is not None]
-    assert v == max(r["high"] for r in rows)
-    assert row["source"] and row["unit"] == "J/mm3" and row["table"] == "materials_mechanics"
-    assert mt.value("granite", "specific_cutting_energy", "low")[0] == min(r["low"] for r in rows)
+    for q in (mm.WIRE_NET, mm.WIRE_GROSS):
+        v, row = mt.value("granite", q)                             # conservative = high end
+        rows = [r for r in mm.TABLE if r["material"] == "granite" and r["quantity"] == q and r["low"] is not None]
+        assert v == max(r["high"] for r in rows)
+        assert row["source"] and row["unit"] == "J/mm3" and row["table"] == "materials_mechanics"
+        assert mt.value("granite", q, "low")[0] == min(r["low"] for r in rows)
     assert mt.value("oak", "youngs_modulus")[0] == min(r["low"] for r in mm.lookup("oak", "youngs_modulus")
                                                        if r["low"] is not None)
     with pytest.raises(ValueError):
-        mt.value("granite", "specific_cutting_energy", "mid")
+        mt.value("granite", mm.WIRE_NET, "mid")
+
+
+def test_wire_energy_split_net_and_gross():
+    """Decision of 2026-11-15: granite wire energy is two quantities. Net (idle subtracted) 2.8 J/mm3, the high end of
+    Huang 2009's net band; gross 19.71 J/mm3 (Khoshouei 2020, motor power x time / volume). No wire row is a milling
+    energy any more."""
+    net, nrow = mt.value("granite", mm.WIRE_NET)
+    gross, grow = mt.value("granite", mm.WIRE_GROSS)
+    assert net == pytest.approx(2.8) and "JME.2009.03.234" in nrow["source"] and "NET" in nrow["note"]
+    assert gross == pytest.approx(19.71) and "GROSS" in grow["note"]
+    assert mt.value("granite", "specific_cutting_energy") is None
+    assert not [r for r in mm.TABLE if r["quantity"] == "specific_cutting_energy" and r["source"] in (mm.KHO, mm.KON)]
+
+
+def test_gross_wire_energy_is_never_used_for_a_force():
+    """The gross machine energy reaches only the power-draw helper. (1) The studio fills the wire force constant from
+    the net row and the machine-power constant from the gross row. (2) In the package source, no force function
+    (wire_forces, milling_forces, tangential_force_per_feed, power_limited_feed) gets an argument that names the gross
+    quantity or its constant, and the gross names appear only where they are declared or fed to wire_machine_power."""
+    import ast
+    import pathlib
+    import warnings
+    process = pytest.importorskip("lithocam.studio.process")
+    c = process.sourced_constants("granite", "")
+    assert c["wire_specific_energy"].value == pytest.approx(mt.value("granite", mm.WIRE_NET)[0])
+    assert c["wire_machine_energy"].value == pytest.approx(mt.value("granite", mm.WIRE_GROSS)[0])
+    assert "specific_energy" not in c                      # no milling energy for granite, and no wire row fills it
+    assert process.SPECS["wire_specific_energy"].quantity == mm.WIRE_NET
+    assert process.SPECS["wire_machine_energy"].quantity == mm.WIRE_GROSS
+    gross_names = ("wire_machine_energy", "specific_energy_wire_gross", "WIRE_GROSS", "gross")
+    force_fns = {"wire_forces", "milling_forces", "tangential_force_per_feed", "power_limited_feed", "wire_bow"}
+    root = pathlib.Path(mt.__file__).parent
+    for path in root.rglob("*.py"):
+        with warnings.catch_warnings():         # some modules hold docstrings with backslashes; not this test's concern
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+                if fn in force_fns:
+                    args = " ".join(ast.unparse(a) for a in list(node.args) + [k.value for k in node.keywords])
+                    assert not any(g in args for g in gross_names), (path.name, node.lineno, args)
+    # the gross power helper gives power only
+    assert ia.wire_machine_power(19.71e9, 7.2e-3, 0.2, 1.25e-3) == pytest.approx(19.71e9 * 7.2e-3 * 0.2 * 1.25e-3)
 
 
 def test_value_missing_is_none_and_cutting_needs_tool():
-    assert mt.value("granite", "density") is None                 # a row records that nothing was found
+    assert mt.value("granite", "compressive_strength") is None    # a row records that nothing was found
     assert mt.value("mdf", "youngs_modulus") is None
     assert mt.value("nonsense", "rpm", tool="flat_end_mill") is None
     assert mt.value("mdf", "chip_load") is None                   # no tool given
@@ -72,8 +116,11 @@ def test_units_do_not_mix():
 
 def test_report_statuses():
     tab = {(t["material"], t["quantity"]): t["status"] for t in mt.report_table()}
-    assert tab[("granite", "specific_cutting_energy")] == "sourced"
-    assert tab[("granite", "density")] == "missing"
+    assert tab[("granite", "specific_energy_wire_net")] == "sourced"
+    assert tab[("granite", "specific_energy_wire_gross")] == "sourced"
+    assert tab[("granite", "specific_cutting_energy")] == "missing"   # no milling energy row for granite
+    assert tab[("granite", "compressive_strength")] == "missing"
+    assert tab[("granite", "density")] == "sourced"          # Ye and Kang 2013, G603 granite (offcut masses)
     assert tab[("marble", "youngs_modulus")] == "snippet"
     assert tab[("granite", "g_ratio")] == "sourced"          # Huang et al. 2004 (2026-11-14 constants review)
     assert tab[("granite", "wear_per_area")] == "sourced"    # Rajpurohit et al. 2024
@@ -198,12 +245,16 @@ def test_chip_load_wood_from_sourced_row_and_depth_factor():
     assert c2.feed == pytest.approx(c.feed * 0.75)
 
 
-def test_sourced_energy_used_for_stone_and_marked():
+def test_granite_milling_power_skips_and_never_uses_the_wire_energy():
+    """Granite has no milling energy row; the wire saw rows (net and gross) are not used for milling: the power check
+    is skipped and says why. A caller value still drives it."""
     f = mt.feed_limit(TOOL, "granite", (2.0, 5.0), 10000, SPINDLE)
-    u, row = mt.value("granite", "specific_cutting_energy")
-    p = [c for c in f.candidates if c.name == "power"][0]
-    assert p.feed == pytest.approx(60 * 1000 / (u * 10.0))
-    assert row["source"] in p.source
+    assert all(c.name != "power" for c in f.candidates)
+    why = dict(f.skipped)["power"]
+    assert "specific cutting energy" in why and "wire sawing energy rows" in why
+    g = mt.feed_limit(TOOL, "granite", (2.0, 5.0), 10000, SPINDLE, constants={"specific_energy": 2.0})
+    p = [c for c in g.candidates if c.name == "power"][0]
+    assert p.feed == pytest.approx(60 * 1000 / (2.0 * 10.0))
 
 
 def test_wood_uses_specific_cutting_force_when_no_energy_row():

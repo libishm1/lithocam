@@ -1,0 +1,352 @@
+{
+ "schema": "lithocam.cell_maker_data/1",
+ "date_checked": "2026-11-24",
+ "cells": {
+  "ur10e": {
+   "status": "verified",
+   "variant": "UR10e (e-Series)",
+   "documents": [
+    {
+     "title": "UR10e User Manual, PolyScope 5, section 3.1 Technical Specifications UR10e",
+     "number": "711-039-00",
+     "revision": "Software Version 5.26, Document Version 10.17.215",
+     "date": "2026",
+     "page": "printed p. 18",
+     "url": "https://www.universal-robots.com/manuals/EN/PDF/SW5_26/user-manual-UR10e-PDF_online/711-039-00_UR10e_User_Manual_en_Global.pdf",
+     "host": "Universal Robots"
+    },
+    {
+     "title": "UR10e User Manual, PolyScope X, section 3.1 Technical Specifications",
+     "number": "718-688-00",
+     "revision": "Software Version 10.15, Document Version 10.20.620",
+     "date": "2026",
+     "page": "p. 16",
+     "url": "https://www.universal-robots.com/manuals/EN/PDF/SW10_15/user-manual-UR10e-PolyX-PDF_online/718-688-00_UR10e_User_Manual_PolyScopeX_en_Global.pdf",
+     "host": "Universal Robots"
+    }
+   ],
+   "notes": [
+    "elbow_joint +-160 deg: the PolyScope 5 manual 711-039-00 p. 18, chosen by the owner on 2026-11-25 (was +-180 until then); the data sheet and the PolyScope X manual give +-360 deg",
+    "other joints +-360 deg; base and shoulder 120 deg/s, other joints 180 deg/s"
+   ],
+   "cable_options": [
+    "the arm is cabled inside; PolyScope 'Joint Limits' (safety settings) sets a position range and a speed per joint, position accuracy 5 deg (711-039-00 p. 118, p. 132); a tool cable outside the arm needs its own allowance"
+   ],
+   "date_checked": "2026-11-24",
+   "joint_limits": [
+    {
+     "name": "shoulder_pan_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 2.094395
+    },
+    {
+     "name": "shoulder_lift_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 2.094395
+    },
+    {
+     "name": "elbow_joint",
+     "lower": -2.792527,
+     "upper": 2.792527,
+     "velocity": 3.141593
+    },
+    {
+     "name": "wrist_1_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 3.141593
+    },
+    {
+     "name": "wrist_2_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 3.141593
+    },
+    {
+     "name": "wrist_3_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 3.141593
+    }
+   ]
+  },
+  "kr120": {
+   "status": "verified",
+   "variant": "KR 120 R2500 pro (KR QUANTEC pro), standard floor version",
+   "documents": [
+    {
+     "title": "KUKA Robotik Typenuebersicht / Produktpalette, axis data table (DE)",
+     "number": "RR/DE/10/0416",
+     "revision": "Edition April 2016",
+     "date": "2016-04",
+     "url": "https://wtp.hoechsmann.com/de/lexikon/pdf/kuk_katalog_2016.pdf",
+     "host": "KUKA distributor (Hoechsmann)",
+     "page": "PDF page 3, column 21 'KR QUANTEC pro', first row (120 kg)"
+    }
+   ],
+   "notes": [
+    "until 2026-11-25 the cell held the KR 16-2 values of the upstream kr120r2500pro_macro.xacro",
+    "ceiling variants have other axis data (table footnote 3); speeds are with rated payload",
+    "the KUKA download centre lists no current KR 120 R2500 pro document (owner, 2026-11-25)"
+   ],
+   "cable_options": [
+    "the table states no energy supply system limits; not known for this cell"
+   ],
+   "date_checked": "2026-11-24",
+   "joint_limits": [
+    {
+     "name": "joint_a1",
+     "lower": -3.228859,
+     "upper": 3.228859,
+     "velocity": 2.373648
+    },
+    {
+     "name": "joint_a2",
+     "lower": -2.443461,
+     "upper": -0.087266,
+     "velocity": 2.268928
+    },
+    {
+     "name": "joint_a3",
+     "lower": -2.094395,
+     "upper": 2.70526,
+     "velocity": 2.094395
+    },
+    {
+     "name": "joint_a4",
+     "lower": -6.108652,
+     "upper": 6.108652,
+     "velocity": 5.096361
+    },
+    {
+     "name": "joint_a5",
+     "lower": -2.181662,
+     "upper": 2.181662,
+     "velocity": 4.502949
+    },
+    {
+     "name": "joint_a6",
+     "lower": -6.108652,
+     "upper": 6.108652,
+     "velocity": 4.956735
+    }
+   ]
+  },
+  "kr500_r2830_mt": {
+   "status": "verified",
+   "variant": "KR 500 R2830 MT (KR 500 FORTEC MT)",
+   "documents": [
+    {
+     "title": "KR 500 MT FORTEC data sheet (KR 500 R2830 MT, KR 480 R3330 MT)",
+     "number": "none printed",
+     "revision": "none printed",
+     "date": "2014-05 (file date)",
+     "page": "page 1, 'Axis data'",
+     "url": "not recorded (copy from the KUKA download centre, supplied by the owner)"
+    },
+    {
+     "title": "KUKA Robotik Typenuebersicht / Produktpalette, axis data table (DE)",
+     "number": "RR/DE/10/0416",
+     "revision": "Edition April 2016",
+     "date": "2016-04",
+     "url": "https://wtp.hoechsmann.com/de/lexikon/pdf/kuk_katalog_2016.pdf",
+     "host": "KUKA distributor (Hoechsmann)",
+     "page": "PDF page 3, column 31 'KR 500 FORTEC MT', first row"
+    },
+    {
+     "title": "KR 500 FORTEC operating instructions (dimensions only)",
+     "number": "BA KR 500 FORTEC V2",
+     "revision": "V2",
+     "date": "2014-04-16",
+     "page": "section 4, working envelope figures 4-2 and 4-27",
+     "url": "http://supportwop.com/IntegrationRobot/content/2-Robots/Charges_lourdes(300-1300kg)/Fortec/BA_KR_500_FORTEC_en.pdf"
+    }
+   ],
+   "notes": [
+    "A1 to A3 45 deg/s (were 90, 80, 75 deg/s, the standard arm's, until 2026-11-25)",
+    "arm dimensions from BA KR 500 FORTEC V2 (standard KR 500 R2830 arm); the manual does not mention MT"
+   ],
+   "cable_options": [
+    "energy supply systems A1-A3 and A3-A6 exist (BA KR 500 FORTEC V2 section 6); no reduced ranges are stated; not known for the MT"
+   ],
+   "date_checked": "2026-11-24",
+   "joint_limits": [
+    {
+     "name": "joint_a1",
+     "lower": -3.228859,
+     "upper": 3.228859,
+     "velocity": 0.785398
+    },
+    {
+     "name": "joint_a2",
+     "lower": -2.268928,
+     "upper": 0.349066,
+     "velocity": 0.785398
+    },
+    {
+     "name": "joint_a3",
+     "lower": -1.745329,
+     "upper": 2.513274,
+     "velocity": 0.785398
+    },
+    {
+     "name": "joint_a4",
+     "lower": -6.108652,
+     "upper": 6.108652,
+     "velocity": 1.570796
+    },
+    {
+     "name": "joint_a5",
+     "lower": -2.094395,
+     "upper": 2.094395,
+     "velocity": 1.448623
+    },
+    {
+     "name": "joint_a6",
+     "lower": -6.108652,
+     "upper": 6.108652,
+     "velocity": 2.268928
+    }
+   ]
+  },
+  "kr480_r3330_mt": {
+   "status": "verified",
+   "variant": "KR 480 R3330 MT (KR 500 FORTEC MT)",
+   "documents": [
+    {
+     "title": "KR 500 MT FORTEC data sheet (KR 500 R2830 MT, KR 480 R3330 MT)",
+     "number": "none printed",
+     "revision": "none printed",
+     "date": "2014-05 (file date)",
+     "page": "page 1, 'Axis data'",
+     "url": "not recorded (copy from the KUKA download centre, supplied by the owner)"
+    },
+    {
+     "title": "KUKA Robotik Typenuebersicht / Produktpalette, axis data table (DE)",
+     "number": "RR/DE/10/0416",
+     "revision": "Edition April 2016",
+     "date": "2016-04",
+     "url": "https://wtp.hoechsmann.com/de/lexikon/pdf/kuk_katalog_2016.pdf",
+     "host": "KUKA distributor (Hoechsmann)",
+     "page": "PDF page 3, column 31 'KR 500 FORTEC MT', second row"
+    },
+    {
+     "title": "KR 500 FORTEC operating instructions (dimensions only)",
+     "number": "BA KR 500 FORTEC V2",
+     "revision": "V2",
+     "date": "2014-04-16",
+     "page": "section 4, working envelope figures 4-2 and 4-27",
+     "url": "http://supportwop.com/IntegrationRobot/content/2-Robots/Charges_lourdes(300-1300kg)/Fortec/BA_KR_500_FORTEC_en.pdf"
+    }
+   ],
+   "notes": [
+    "A1 to A3 45 deg/s (were 90, 80, 75 deg/s, the standard arm's, until 2026-11-25)",
+    "arm dimensions from BA KR 500 FORTEC V2 (KR 340 R3330 arm); the manual does not mention MT"
+   ],
+   "cable_options": [
+    "energy supply systems A1-A3 and A3-A6 exist (BA KR 500 FORTEC V2 section 6); no reduced ranges are stated; not known for the MT"
+   ],
+   "date_checked": "2026-11-24",
+   "joint_limits": [
+    {
+     "name": "joint_a1",
+     "lower": -3.228859,
+     "upper": 3.228859,
+     "velocity": 0.785398
+    },
+    {
+     "name": "joint_a2",
+     "lower": -2.268928,
+     "upper": 0.349066,
+     "velocity": 0.785398
+    },
+    {
+     "name": "joint_a3",
+     "lower": -1.745329,
+     "upper": 2.513274,
+     "velocity": 0.785398
+    },
+    {
+     "name": "joint_a4",
+     "lower": -6.108652,
+     "upper": 6.108652,
+     "velocity": 1.570796
+    },
+    {
+     "name": "joint_a5",
+     "lower": -2.094395,
+     "upper": 2.094395,
+     "velocity": 1.448623
+    },
+    {
+     "name": "joint_a6",
+     "lower": -6.108652,
+     "upper": 6.108652,
+     "velocity": 2.268928
+    }
+   ]
+  },
+  "irb6700": {
+   "status": "verified",
+   "variant": "IRB 6700-200/2.60 (other IRB 6700 variants are slower: 100, 90, 90, 170, 120, 190 deg/s)",
+   "documents": [
+    {
+     "title": "IRB 6700 industrial robot data sheet",
+     "number": "ROB0252EN",
+     "revision": "J",
+     "date": "not recorded",
+     "page": "axis working range and axis max. speed table, variant 200/2.60",
+     "url": "not recorded (distributor-hosted copy supplied by the owner, read in the owner's browser on 2026-11-24; no copy on disk)"
+    }
+   ],
+   "notes": [
+    "all six ranges and speeds match ROB0252EN Rev. J for the 200/2.60; no change",
+    "axis 1 +-220 deg and axis 6 up to +-93.7 revolutions are options, not used"
+   ],
+   "cable_options": [
+    "integrated dress pack option: axis 5 +-120 deg, axis 6 +-220 deg (bare +-130, +-360)"
+   ],
+   "date_checked": "2026-11-24",
+   "joint_limits": [
+    {
+     "name": "joint_1",
+     "lower": -2.96706,
+     "upper": 2.96706,
+     "velocity": 1.919862
+    },
+    {
+     "name": "joint_2",
+     "lower": -1.134464,
+     "upper": 1.48353,
+     "velocity": 1.919862
+    },
+    {
+     "name": "joint_3",
+     "lower": -3.141593,
+     "upper": 1.22173,
+     "velocity": 1.919862
+    },
+    {
+     "name": "joint_4",
+     "lower": -5.235988,
+     "upper": 5.235988,
+     "velocity": 3.316126
+    },
+    {
+     "name": "joint_5",
+     "lower": -2.268928,
+     "upper": 2.268928,
+     "velocity": 2.617994
+    },
+    {
+     "name": "joint_6",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 3.665191
+    }
+   ]
+  }
+ }
+}

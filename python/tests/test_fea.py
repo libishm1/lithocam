@@ -1,3 +1,4 @@
+# Copyright 2026 The lithocam authors. SPDX-License-Identifier: Apache-2.0
 """Validation of lithocam.fea against closed forms. Synthetic material values."""
 import numpy as np
 import pytest

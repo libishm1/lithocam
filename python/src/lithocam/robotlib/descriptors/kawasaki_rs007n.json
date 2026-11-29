@@ -1,0 +1,218 @@
+{
+ "schema": "lithocam.robot/1",
+ "id": "kawasaki_rs007n",
+ "name": "Kawasaki RS007N",
+ "maker": "Kawasaki",
+ "payload_kg": 7,
+ "payload_source": "Kawasaki designation RS007",
+ "reach_m": 0.73,
+ "reach_source": "computed from the URDF: largest distance of the wrist centre from axis 1 over the joint 2 and 3 ranges of joint_limits",
+ "dof": 6,
+ "source": {
+  "repo": "https://github.com/Kawasaki-Robotics/khi_robot",
+  "commit": "57200db576c6feb7cea442ff06f27334a520eb7a",
+  "urdf": "khi_rs_description/urdf/rs007n.urdf.xacro",
+  "urdf_origin": "expanded by lithocam",
+  "bytes": 1372617,
+  "files": [
+   {
+    "path": "khi_rs_description/urdf/rs007n.urdf.xacro",
+    "size": 447,
+    "git_sha1": "f6d8da9d7619903299f99621092928136cfdbf40"
+   },
+   {
+    "path": "khi_rs_description/urdf/rs007n_macro.xacro",
+    "size": 9730,
+    "git_sha1": "cd87cf03aeabcadfcf8ea5572cc8d735f149445f"
+   },
+   {
+    "path": "khi_rs_description/urdf/rs.transmission.xacro",
+    "size": 753,
+    "git_sha1": "fa672d42633ca12fb07be6520997dfbc7988e576"
+   },
+   {
+    "path": "khi_rs_description/urdf/common.gazebo.xacro",
+    "size": 799,
+    "git_sha1": "36fa48472a4d2f903224d118d03618f1d89d35c9"
+   },
+   {
+    "path": "khi_rs_description/meshes/RS007N_J0.stl",
+    "size": 202684,
+    "git_sha1": "00c1c53194b3380eca09de48d77df49221bc14e0",
+    "uri": "package://khi_rs_description/meshes/RS007N_J0.stl"
+   },
+   {
+    "path": "khi_rs_description/meshes/RS007N_J1.stl",
+    "size": 264284,
+    "git_sha1": "2f2023cef5fd74516cb5df1a36f96cd327aaa28e",
+    "uri": "package://khi_rs_description/meshes/RS007N_J1.stl"
+   },
+   {
+    "path": "khi_rs_description/meshes/RS007N_J2.stl",
+    "size": 240684,
+    "git_sha1": "36a8d4da45565243666aaaf6f6ea4a5deb6be553",
+    "uri": "package://khi_rs_description/meshes/RS007N_J2.stl"
+   },
+   {
+    "path": "khi_rs_description/meshes/RS007N_J3.stl",
+    "size": 318784,
+    "git_sha1": "b59228fb59c535a082d45ba1f99ea81dee940b1a",
+    "uri": "package://khi_rs_description/meshes/RS007N_J3.stl"
+   },
+   {
+    "path": "khi_rs_description/meshes/RS007N_J4.stl",
+    "size": 229984,
+    "git_sha1": "ee2603c3e8243162c96665ec01ae7cd597f5cc0b",
+    "uri": "package://khi_rs_description/meshes/RS007N_J4.stl"
+   },
+   {
+    "path": "khi_rs_description/meshes/RS007N_J5.stl",
+    "size": 79884,
+    "git_sha1": "7d6f07fa1d189a777e4f8e944fd2ea93869de08e",
+    "uri": "package://khi_rs_description/meshes/RS007N_J5.stl"
+   },
+   {
+    "path": "khi_rs_description/meshes/RS007N_J6.stl",
+    "size": 24584,
+    "git_sha1": "dba5234bd1cb8fb861b0d8fc8c02b2dd2b802053",
+    "uri": "package://khi_rs_description/meshes/RS007N_J6.stl"
+   }
+  ],
+  "xacro": {
+   "packages": {
+    "khi_rs_description": "khi_rs_description"
+   }
+  }
+ },
+ "licence": {
+  "spdx": "BSD-3-Clause (code); KHI CAD Data Disclaimer (meshes)",
+  "status": "check licence",
+  "package_xml": "BSD; 'KHI CAD license (mesh data, see readme)'",
+  "licence_file": "repository LICENSE: BSD-3-Clause",
+  "mesh_notice": "README: the STL files are based on KHI CAD data and the KHI CAD Data Disclaimer (robotics.kawasaki.com/en1/products/CAD-disclaimer) applies to them",
+  "note": "referencing the repository is allowed; the meshes are fetched only after the user accepts the KHI terms (allow_unclear)",
+  "redistribute": false
+ },
+ "kinematics": {
+  "family": "opw",
+  "base_link": "base_link",
+  "tip_link": "link6",
+  "tool0_added": true,
+  "joints": [
+   "joint1",
+   "joint2",
+   "joint3",
+   "joint4",
+   "joint5",
+   "joint6"
+  ],
+  "params": {
+   "a1": 0.0,
+   "a2": 0.0,
+   "b": 0.0,
+   "c1": 0.36,
+   "c2": 0.355,
+   "c3": 0.375,
+   "c4": 0.078
+  },
+  "params_note": "geometric magnitudes at the URDF zero pose (robotlib.kin_params)",
+  "ik": "closed form (lithocam.studio.analytic_ik, OPW class)"
+ },
+ "joint_limits": [
+  {
+   "name": "joint1",
+   "lower": -3.141592654,
+   "upper": 3.141592654,
+   "velocity": 8.203047
+  },
+  {
+   "name": "joint2",
+   "lower": -2.35619449,
+   "upper": 2.35619449,
+   "velocity": 6.632251
+  },
+  {
+   "name": "joint3",
+   "lower": -2.705260341,
+   "upper": 2.705260341,
+   "velocity": 9.075712
+  },
+  {
+   "name": "joint4",
+   "lower": -3.490658504,
+   "upper": 3.490658504,
+   "velocity": 9.599311
+  },
+  {
+   "name": "joint5",
+   "lower": -2.181661565,
+   "upper": 2.181661565,
+   "velocity": 9.599311
+  },
+  {
+   "name": "joint6",
+   "lower": -6.283185307,
+   "upper": 6.283185307,
+   "velocity": 17.453293
+  }
+ ],
+ "controller": {
+  "family": "Kawasaki E/F controller (AS)",
+  "posts": [
+   "kawasaki"
+  ],
+  "native": null,
+  "default_post": "kawasaki"
+ },
+ "base_frame": {
+  "convention": "URDF base_link at the mounting face (REP-199); the source has no 'base' link: controller base frame not given",
+  "controller_base_link": null,
+  "controller_base_in_urdf_base": null
+ },
+ "home": [
+  0.0,
+  0.0,
+  1.570796,
+  0.0,
+  0.523599,
+  0.0
+ ],
+ "home_source": "computed by lithocam.robotlib.home_pose from the URDF chain (no maker home position)",
+ "collision": {
+  "meshes": "visual-as-collision",
+  "links_with_collision": 7,
+  "links_with_visual": 7,
+  "formats": [
+   ".stl",
+   ".xacro"
+  ]
+ },
+ "lint": {
+  "error": 0,
+  "warning": 0,
+  "info": 2
+ },
+ "validation": "kinematics checked",
+ "maker_data": {
+  "status": "verified",
+  "variant": "RS007N-B (current version; the source does not carry a version letter)",
+  "date_checked": "2026-11-24",
+  "documents": [
+   {
+    "title": "Standard Specifications RS007N-B",
+    "number": "90151-0313DEC",
+    "revision": "3rd edition",
+    "date": "2024-09-11",
+    "page": "p. 2, item 7 'Axis specification'",
+    "url": "https://kawasakirobotics.com/uploads/sites/2/2022/01/RS007N-B-E.pdf",
+    "host": "Kawasaki Robotics"
+   }
+  ],
+  "cable_options": [
+   "option harnesses through the wrist and base; no reduced range stated"
+  ]
+ },
+ "notes": [
+  "the source has no tool0; lithocam adds tool0 on 'link6' with no offset"
+ ]
+}

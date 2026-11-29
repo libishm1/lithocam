@@ -12,7 +12,7 @@
   <link name="tool0"></link>
   <joint name="shoulder_pan_joint" type="revolute"><parent link="base_link"/><child link="shoulder_link"/><origin xyz="0 0 0.1807" rpy="0 0 3.141592653589793"/><axis xyz="0 0 1"/><limit effort="0" lower="-6.283185" upper="6.283185" velocity="2.094395"/></joint>
   <joint name="shoulder_lift_joint" type="revolute"><parent link="shoulder_link"/><child link="upper_arm_link"/><origin xyz="0 0 0" rpy="1.5707963267948966 0 0"/><axis xyz="0 0 1"/><limit effort="0" lower="-6.283185" upper="6.283185" velocity="2.094395"/></joint>
-  <joint name="elbow_joint" type="revolute"><parent link="upper_arm_link"/><child link="forearm_link"/><origin xyz="-0.6127 0 0" rpy="0 0 0"/><axis xyz="0 0 1"/><limit effort="0" lower="-3.141593" upper="3.141593" velocity="3.141593"/></joint>
+  <joint name="elbow_joint" type="revolute"><parent link="upper_arm_link"/><child link="forearm_link"/><origin xyz="-0.6127 0 0" rpy="0 0 0"/><axis xyz="0 0 1"/><limit effort="0" lower="-2.792527" upper="2.792527" velocity="3.141593"/></joint>
   <joint name="wrist_1_joint" type="revolute"><parent link="forearm_link"/><child link="wrist_1_link"/><origin xyz="-0.57155 0 0.17415" rpy="0 0 0"/><axis xyz="0 0 1"/><limit effort="0" lower="-6.283185" upper="6.283185" velocity="3.141593"/></joint>
   <joint name="wrist_2_joint" type="revolute"><parent link="wrist_1_link"/><child link="wrist_2_link"/><origin xyz="0 -0.11985 0" rpy="1.5707963267948966 0 0"/><axis xyz="0 0 1"/><limit effort="0" lower="-6.283185" upper="6.283185" velocity="3.141593"/></joint>
   <joint name="wrist_3_joint" type="revolute"><parent link="wrist_2_link"/><child link="wrist_3_link"/><origin xyz="0 0.11655 0" rpy="1.5707963267948966 3.141592653589793 3.141592653589793"/><axis xyz="0 0 1"/><limit effort="0" lower="-6.283185" upper="6.283185" velocity="3.141593"/></joint>
@@ -31,4 +31,6 @@
   <joint name="tool0-wiresaw_pulley_b" type="fixed"><parent link="tool0"/><child link="wiresaw_pulley_b"/><origin xyz="0 0 0" rpy="0 0 0"/></joint>
   <link name="wiresaw_motor"><visual><origin xyz="-0.11 0 0.095" rpy="0 0 0"/><geometry><box size="0.07 0.07 0.09"/></geometry></visual><collision><origin xyz="-0.11 0 0.095" rpy="0 0 0"/><geometry><box size="0.07 0.07 0.09"/></geometry></collision></link>
   <joint name="tool0-wiresaw_motor" type="fixed"><parent link="tool0"/><child link="wiresaw_motor"/><origin xyz="0 0 0" rpy="0 0 0"/></joint>
+  <link name="wiresaw_wire"><visual><origin xyz="0 0 0.25" rpy="0 1.5707963267948966 0"/><geometry><cylinder radius="5e-05" length="0.44"/></geometry></visual><collision><origin xyz="0 0 0.25" rpy="0 1.5707963267948966 0"/><geometry><cylinder radius="5e-05" length="0.44"/></geometry></collision></link>
+  <joint name="tool0-wiresaw_wire" type="fixed"><parent link="tool0"/><child link="wiresaw_wire"/><origin xyz="0 0 0" rpy="0 0 0"/></joint>
 </robot>

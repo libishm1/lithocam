@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from lithocam.studio import planner, spindles
+from needs_core import needs_core  # noqa: E402
 
 EX = Path(__file__).resolve().parents[2] / "examples" / "studio"
 
@@ -37,6 +38,7 @@ def test_coaxial_solids_match_the_old_parts():
         assert (n, d, ln) == (n2, d2, ln2) and F[2, 3] == pytest.approx(z0) and np.allclose(F[:3, :3], np.eye(3))
 
 
+@needs_core
 def test_ladder_node_cost_moves_the_path_off_a_penalised_node():
     class B:
         checks_collision = False
@@ -51,6 +53,7 @@ def test_ladder_node_cost_moves_the_path_off_a_penalised_node():
     assert all(np.allclose(q, 0.01) for q in pen.joints)
 
 
+@needs_core
 def test_ur10e_comb_with_the_angle_head_comes_in_at_45_deg_and_keeps_the_wrist_clear():
     api = pytest.importorskip("lithocam.studio.api")
     s = api.Session.open(EX / "disc_comb_ur10e.lcs.json")

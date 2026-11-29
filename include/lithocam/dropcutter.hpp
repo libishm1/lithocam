@@ -95,13 +95,23 @@ double profile(const Cutter& cutter, double d);
 // Tip height for one triangle (or -infinity when the triangle is outside the cutter's disc).
 double drop_triangle(const Cutter& cutter, const Tri& tri, double x, double y);
 
+// Per-thread scratch of TriMesh::query_scratch (the dedup stamps). TriMesh::query keeps its own stamps in the mesh,
+// so it must not run on two threads at once; query_scratch with one scratch per thread may.
+struct QueryScratch {
+    std::vector<unsigned> stamp;
+    unsigned tick = 0;
+};
+
 // Triangle mesh with a uniform xy grid index over triangle bounding boxes.
 class TriMesh {
 public:
     explicit TriMesh(std::vector<Tri> tris, double cell = 0.0);   // cell <= 0 picks a size from the mesh
+    // (std::invalid_argument for a NaN or infinite cell and for a non-finite vertex)
     const std::vector<Tri>& triangles() const { return tris_; }
     // Indices of triangles whose xy bounding box overlaps the square [x-r, x+r] x [y-r, y+r].
     void query(double x, double y, double r, std::vector<std::size_t>& out) const;
+    // The same indices, in the same order, deduplicated with the caller's scratch (thread safe per scratch).
+    void query_scratch(double x, double y, double r, std::vector<std::size_t>& out, QueryScratch& scratch) const;
 
 private:
     std::vector<Tri> tris_;
@@ -117,5 +127,31 @@ double drop_cutter(const Cutter& cutter, const TriMesh& mesh, double x, double y
 
 // Brute force over all triangles, for tests.
 double drop_cutter_brute(const Cutter& cutter, const std::vector<Tri>& tris, double x, double y);
+
+// drop_cutter with the caller's query scratch and candidate buffer (one of each per thread): the same value bit for
+// bit, safe to run on several threads at once over one mesh.
+double drop_cutter_scratch(const Cutter& cutter, const TriMesh& mesh, double x, double y, QueryScratch& scratch,
+                           std::vector<std::size_t>& cand);
+
+// drop_cutter at n points (xs[k], ys[k]) in one call: out[k] equals drop_cutter(cutter, mesh, xs[k], ys[k]) bit for
+// bit (the same triangles, the same arithmetic; a maximum does not depend on order). threads <= 0: one per logical
+// CPU; 1: serial. The points are split into fixed contiguous blocks, so the result does not depend on the thread
+// count. Throws std::invalid_argument (before any work) for a profile cutter without segments.
+void drop_cutter_batch(const Cutter& cutter, const TriMesh& mesh, const double* xs, const double* ys, std::size_t n,
+                       double* out, int threads = 1);
+std::vector<double> drop_cutter_batch(const Cutter& cutter, const TriMesh& mesh, const std::vector<double>& xs,
+                                      const std::vector<double>& ys, int threads = 1);
+// Over the grid xs x ys: out[j * xs.size() + i] = drop_cutter(cutter, mesh, xs[i], ys[j]) (rows along x).
+std::vector<double> drop_cutter_grid(const Cutter& cutter, const TriMesh& mesh, const std::vector<double>& xs,
+                                     const std::vector<double>& ys, int threads = 1);
+
+// Work counters (process wide, relaxed atomics; for benchmarks, not for control flow): drop-cutter queries and the
+// candidate triangles the grid index returned for them (each one is a drop_triangle call).
+struct DropCounters {
+    unsigned long long queries = 0;
+    unsigned long long candidates = 0;
+};
+DropCounters drop_counters();
+void reset_drop_counters();
 
 }  // namespace lithocam

@@ -117,16 +117,18 @@ def test_process_check_refuses_missing_constants(setup):
     assert "SKIPPED part check: missing E, nu, tensile_strength" in text
     assert "SKIPPED TCP deflection: missing joint_stiffness" in text
     assert rep.part is None and not any("Fmag" in r for r in rep.steps)
-    # granite has sourced rows, but no row gives the milling force ratios: still skipped, and named
+    # granite has sourced rows, but no milling energy row (its wire energy rows are not a milling energy, 2026-11-15)
+    # and no row gives the milling force ratios: still skipped, and named
     rep = process.process_check(st, run, ex, robot, lib, {})
-    assert "missing radial_ratio, axial_ratio" in rep.text() and rep.part is None
+    assert "SKIPPED milling force: missing specific_energy, radial_ratio, axial_ratio" in rep.text() and rep.part is None
     assert "tensile_strength" in rep.sources and "materials" not in rep.sources["tensile_strength"]
 
 
 def test_process_check_runs_with_given_constants(setup):
     st, robot, ex, lib, run = setup
     k = row("KUKA KR240-2 (PROXY for a KR120-class arm, not a KR120)", "joint_stiffness")
-    c = {"specific_energy": row("granite", "specific_cutting_energy")["low"],
+    # granite has no milling energy row since the wire energy split (2026-11-15): a caller value, not a material claim
+    c = {"specific_energy": 2.0,
          "E": row("granite", "youngs_modulus")["low"], "nu": row("granite", "poissons_ratio")["low"],
          "tensile_strength": row("granite", "tensile_strength")["low"], "joint_stiffness": k["low"],
          "radial_ratio": 0.0, "axial_ratio": 0.0}
@@ -166,3 +168,29 @@ def test_part_check_flags_the_root_of_a_thin_fin():
     assert res.peak_point[0] < 0                                            # on the tension side
     assert res.flagged_points[:, 2].max() < 6.0 + 0.5 * 40.0                # only the lower half of the fin
     assert res.safety_factor < 1.0
+
+
+def test_tool_wear_checks_the_cancel_token_at_every_cut():
+    """The tool-wear loop of the process check (materials.tool_life, about 0.5 ms per cut) was its one long stretch
+    without a cancel check (2.7 s on the demo dome): the cuts are now handed over as a sequence that checks the token
+    at every cut. Without a token the report is the same as before."""
+    import types
+
+    class Token:
+        def __init__(self, after):
+            self.n, self.after = 0, after
+
+        def is_set(self):
+            self.n += 1
+            return self.n > self.after
+
+    st = program.Station()
+    cuts = [types.SimpleNamespace(tool="t1", removed=100.0, length=50.0, kind="ball") for _ in range(50)]
+    run = types.SimpleNamespace(steps=cuts)
+    plain = process.tool_wear(st, run, {}, {})
+    same = process.tool_wear(st, run, {}, {}, cancel=Token(10 ** 9))
+    assert plain.per_step == same.per_step and plain.program_fraction == same.program_fraction
+    tok = Token(5)
+    with pytest.raises(process.Cancelled):
+        process.tool_wear(st, run, {}, {}, cancel=tok)
+    assert tok.n == 6

@@ -1,0 +1,31 @@
+lithocam
+Copyright 2026 The lithocam authors. Licensed under the Apache License 2.0 (LICENSE).
+
+Third-party parts in this repository
+
+1. RoboDK post processors (python/src/lithocam/posts_compat/vendor/)
+   65 post files and robodk.py from https://github.com/ros-industrial-attic/robodk_postprocessors, commit d7e6c1c.
+   Copyright 2017 RoboDK Software S.L. Apache License 2.0. Six files carry the mark "Modified by lithocam".
+   See that folder: LICENSE, NOTICE and README.md.
+
+2. Robot meshes (cells/meshes/)
+   ABB IRB 6700: ROS-Industrial abb, Apache-2.0 (cells/meshes/irb6700/LICENSE and NOTICE).
+   KUKA KR120: ROS-Industrial kuka_experimental, Apache-2.0 (cells/meshes/kr120/LICENSE).
+   Universal Robots UR10e: Universal_Robots_ROS2_Description, BSD-3-Clause (cells/meshes/ur10e/LICENSE).
+   Collision and visual files. See cells/meshes/NOTICE.
+
+3. Earlier work by the same author, relicensed Apache-2.0 by the author
+   Ports from Frahan StonePack (registration, discontinuity, stone planning, conformal map, mesh segmentation),
+   calib.py from RG6-URCAP-GH, and Lean proofs from earlier 3D-concrete-printing and earth-cob proof kits.
+
+4. Data fetched at run time, not stored in the repository
+   Stanford bunny (Stanford University Computer Graphics Laboratory; the Stanford terms do not allow commercial
+   use without permission). Smithsonian American Art Museum statue of George Washington, CC0.
+   The padma relief and motif corpus: the author own corpus, CC BY 4.0.
+
+5. Optional dependencies, not vendored
+   quiddity (Apache-2.0), Open CASCADE (LGPL-2.1), PySide6 (LGPL-3), meshoptimizer (MIT), Manifold,
+   OpenCAMLib (comparison only), ruckig, geogram.
+
+6. Q-LAB (Quarra Stone ROBOmove backups)
+   Read from a local clone, not redistributed (docs/ROBOMOVE_IMPORT.md).

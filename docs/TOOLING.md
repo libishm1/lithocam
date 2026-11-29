@@ -208,6 +208,8 @@ Derived from Tables A and B. This is a design suggestion, not a source claim.
   tool dimensions.
 - Several vendor pages (Stonegate, Amastone, Diamond Tool Store) returned HTTP 403 to a
   direct fetch. Figures attributed to them come from search-engine snippets of those pages.
+- StoneContact is a marketplace: its pages are supplier listings (for example Xiamen Taiying), not maker
+  datasheets. They serve catalogue sizes, not cutting data (read 2026-11-16).
 - W6 (chipbreaker) geometry is not confirmed beyond a catalogue listing.
 - No ISO or ANSI standard for stone tool dimensions turned up in this light survey.
 - Not covered: robotic sanding discs and flap wheels for wood, hollow-chisel mortisers,

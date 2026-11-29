@@ -33,4 +33,6 @@
   <joint name="tool0-wiresaw_pulley_b" type="fixed"><parent link="tool0"/><child link="wiresaw_pulley_b"/><origin xyz="0 0 0" rpy="0 0 0"/></joint>
   <link name="wiresaw_motor"><visual><origin xyz="-0.2 0 0.2" rpy="0 0 0"/><geometry><box size="0.16 0.16 0.2"/></geometry></visual><collision><origin xyz="-0.2 0 0.2" rpy="0 0 0"/><geometry><box size="0.16 0.16 0.2"/></geometry></collision></link>
   <joint name="tool0-wiresaw_motor" type="fixed"><parent link="tool0"/><child link="wiresaw_motor"/><origin xyz="0 0 0" rpy="0 0 0"/></joint>
+  <link name="wiresaw_wire"><visual><origin xyz="0 0 0.6" rpy="0 1.5707963267948966 0"/><geometry><cylinder radius="5e-05" length="0.8"/></geometry></visual><collision><origin xyz="0 0 0.6" rpy="0 1.5707963267948966 0"/><geometry><cylinder radius="5e-05" length="0.8"/></geometry></collision></link>
+  <joint name="tool0-wiresaw_wire" type="fixed"><parent link="tool0"/><child link="wiresaw_wire"/><origin xyz="0 0 0" rpy="0 0 0"/></joint>
 </robot>

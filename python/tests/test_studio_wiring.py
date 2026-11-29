@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from cable_example import EXAMPLE_CABLE, example_cable  # noqa: E402,F401
+
 np = pytest.importorskip("numpy")
 try:
     from lithocam.studio.core import lc  # noqa: F401
@@ -41,7 +43,7 @@ def tools():
 
 
 def _station(part_tris, robot="kr120", work=(1.6, 0.0, 0.3), **kw):
-    return program.Station(robot=robot, work_xyz=list(work), stock=cam.stock_box(part_tris, 3.0), **kw)
+    return example_cable(program.Station(robot=robot, work_xyz=list(work), stock=cam.stock_box(part_tris, 3.0), **kw))
 
 
 def _io_with_reverse():
@@ -238,7 +240,10 @@ def test_polish_runs_the_sourced_granite_sequence_with_a_pad_change_per_grit(too
     rpms = [r.data["rpm"] for r in ex.records if r.kind == "spindle" and r.data.get("on")]
     assert len(rpms) == 5 and rpms == sorted(rpms) or len(set(rpms)) >= 4                 # S per grit from the bands
     feeds = {round(r.data["v"], 6) for r in ex.records if r.kind == "movel" and r.data.get("cut")}
-    assert feeds == {1500.0 / 60.0, 1500.0 / 120.0}                  # the feed, and the half-feed plunge
+    assert {1500.0 / 60.0, 1500.0 / 120.0} <= feeds                  # the feed, and the half-feed plunge
+    slowed = feeds - {1500.0 / 60.0, 1500.0 / 120.0}                 # the rate check's local slow-downs (reported)
+    assert all(v < 1500.0 / 60.0 for v in slowed)
+    assert not slowed or any(m.startswith("rate check:") for m in ex.messages)
     assert any("5-axis" in m for m in ex.messages)                  # the pad axis follows the normal: the planner spins
     assert any("polish: 5 grit step" in m for m in ex.messages)
 
@@ -434,6 +439,9 @@ def test_ur10e_cannot_drive_the_table_as_e1_and_says_why():
     assert {"table_window_deg", "table_step_deg", "table_weight"} <= keys
 
 
+# disc_comb_ur10e: the part sits at x = 0.20 m (was 0.15). With the UR10e elbow at its maker range -160/+160 deg
+# (UR10e User Manual, PolyScope 5, 711-039-00, section 3.1, printed p. 18; was +-180) 2 of 6191 samples at x = 0.15
+# needed the elbow past 160 deg. At 0.20, 0.25 and (0.20, -0.45) every sample is in reach.
 @pytest.mark.parametrize("name", ["disc_saw_kr120", "disc_comb_ur10e"])
 def test_disc_example_stations_reach_every_sample(name):
     s = api.Session.open(Path(__file__).parents[2] / "examples" / "studio" / (name + ".lcs.json"))

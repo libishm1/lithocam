@@ -132,6 +132,30 @@ def test_leads_are_above_the_slab():
             assert (lp + c.radius * g)[2] > TOP + 1.0     # lowest point is clear of the top surface
 
 
+def blade_lowest_z(centre, normal, radius, kerf):
+    """Lowest z of the blade as a disc of thickness `kerf` about its mid-plane: both faces, the whole rim."""
+    n = np.asarray(normal, float)
+    return float(np.asarray(centre, float)[2] - 0.5 * kerf * abs(n[2]) - radius * math.sqrt(max(0.0, 1.0 - n[2] ** 2)))
+
+
+@pytest.mark.parametrize("bev", [-60.0, -45.0, -15.0, 0.0, 15.0, 45.0, 60.0])
+@pytest.mark.parametrize("kerf", [3.2, 4.0, 8.0])
+def test_leads_keep_the_whole_blade_above_the_slab_at_every_bevel(bev, kerf):
+    # O58: on an undercut mitre the far kerf face of the blade was under the slab top at the lead points
+    # (-45 deg, 4 mm kerf: 1.414 mm under). The whole blade, both faces, must be above the top there.
+    kw = dict(KW, kerf=kerf, blade_diameter=625.0, flange_diameter=120.0)
+    cuts = ds.profile_cuts(L_SHAPE, bevel_deg=[bev, 0, 0, 0, 0, 0], depth=None, **kw)
+    c0 = [c for c in cuts if c.edge == 0]
+    assert c0
+    want = 2.0 * math.cos(math.radians(bev))                 # the default lead clearance, along the blade plane
+    for c in c0:
+        for key in ("lead_in", "lead_out"):
+            low = blade_lowest_z(getattr(c, key), c.normal, c.radius, kerf)
+            assert low >= TOP + want - 1e-9, (bev, kerf, key, low)
+            if bev >= 0:                                      # unchanged where the blade does not undercut
+                assert low == pytest.approx(TOP + want, abs=1e-9)
+
+
 def test_refuses_when_blade_too_small():
     small = dict(KW, blade_diameter=100.0, flange_diameter=60.0)       # reach 50 - 30 - 1 = 19 mm < 31 mm
     with pytest.raises(ValueError, match="cannot be cut through"):

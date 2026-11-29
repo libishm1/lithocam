@@ -1,3 +1,4 @@
+# Copyright 2026 The lithocam authors. SPDX-License-Identifier: Apache-2.0
 """Tests for lithocam.interaction with synthetic values."""
 import numpy as np
 import pytest

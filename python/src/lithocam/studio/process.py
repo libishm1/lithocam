@@ -11,10 +11,15 @@ frame turned with the table (the part turns with the turntable). Tools by kind:
   disc saw             thin cylinder: blade normal = tool z, centre = TCP, thickness = kerf
   diamond wire         a wire of the tool radius along tool0 x, at the bow depth along tool z (studio.program
                        WIRE_BOW), between the pulleys of the cell's bow saw (cells/make_cells.py WIRE_TOOLS)
+  chisel               point cone, flat wedge or tooth wedge (lithocam.chisel), swept tip to tip, the blade along
+                       the tool x axis of the pose (SdfStock.cut_chisel); no forces (docs/CHISEL.md)
 
 process_check turns the removed volume per step into a specific-energy milling force (lithocam.interaction), the
 robot's TCP deflection under it (joint stiffness), diamond-wire forces and bow, and a voxel FEA strength check of the
-final stock clamped at its base.
+final stock clamped at its base. Wire forces and bow use the NET wire cutting energy (constant wire_specific_energy,
+quantity specific_energy_wire_net); the GROSS machine energy (wire_machine_energy, specific_energy_wire_gross) gives
+only the machine power draw of a wire step. Milling uses specific_energy (specific_cutting_energy); no wire row
+fills it.
 
 No material constant lives in this module. Each constant comes from the caller or from a sourced row of
 lithocam.materials_mechanics for the station's material (the row and the end of its range are recorded); a check whose
@@ -31,6 +36,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -104,6 +110,14 @@ def tool_model(tool, robot_name: str = "", robot=None) -> Dict[str, object]:
             raise ValueError("{}: diamond wire without a diameter".format(tool.id))
         half, depth, src = wire_bow_geometry(robot_name, robot)
         return {"kind": WIRE, "r": D / 2, "half": half, "depth": depth, "D": D, "bow_source": src}
+    if tool.kind in (K.TaperedBallMill, K.Engraver):     # a round cone (lithocam.statue.cone_model)
+        from ..statue import cone_model
+        return cone_model(tool, length)
+    if tool.kind == K.Chisel:     # point, tooth or flat chisel (lithocam.chisel); the blade along the tool x axis
+        from ..chisel import spec_from_tool
+        s = spec_from_tool(tool)
+        return {"kind": "chisel", "chisel": s.kind, "width": s.width, "half_angle_deg": s.half_angle_deg,
+                "length": s.length, "teeth": s.teeth, "D": s.width, "source": s.source}
     raise ValueError("{}: no stock-removal model for a {}".format(tool.id, _kind_name(tool)))
 
 
@@ -125,6 +139,12 @@ def cut_step(stock: SdfStock, model: Dict[str, object], P0: np.ndarray, P1: np.n
     if k == WIRE:
         (wa0, wb0), (wa1, wb1) = wire_ends(model, P0), wire_ends(model, P1)
         return stock.cut_wire(wa0, wb0, wa1, wb1, model["r"])
+    if k == "cone":
+        from ..statue import cut_cone
+        return cut_cone(stock, model, P0, P1)
+    if k == "chisel":
+        return stock.cut_chisel(P0[:3, 3], P1[:3, 3], a0, P0[:3, 0], model["chisel"], model["width"],
+                                model["half_angle_deg"], model["length"], model["teeth"], a1, P1[:3, 0])
     raise ValueError("unknown tool model " + str(k))
 
 
@@ -179,6 +199,7 @@ class StockRun:
     cell: float
     seconds: float
     messages: List[str] = field(default_factory=list)
+    device: str = "cpu"                                 # what cut it: "cpu" or the GPU device ("cuda:0"), see messages
 
     def frame_at(self, sample: int) -> int:
         """Position in `frames` of the latest snapshot at or before `sample`."""
@@ -201,6 +222,16 @@ def tool_pose_mm(robot, seg: program.Segment, q, W_inv: np.ndarray) -> np.ndarra
     return T
 
 
+ENV_STOCK_FK = "LITHOCAM_STOCK_FK"
+
+
+def batch_fk() -> bool:
+    """Tool poses of the stock runs by one batch forward kinematics per segment (tool_poses_mm; the default since
+    2026-11-17), or, with LITHOCAM_STOCK_FK=sample, one link_transforms per sample (tool_pose_mm, the old path). The
+    two differ by roundoff: at most 1.0e-12 mm on the relief (UR10e) and 1.1e-12 mm on the statue (IRB 6700)."""
+    return os.environ.get(ENV_STOCK_FK, "").strip().lower() not in ("sample", "per-sample", "0", "off")
+
+
 def stock_box(station: program.Station, cell_mm: float) -> SdfStock:
     s = station.stock
     if s is None:
@@ -208,11 +239,25 @@ def stock_box(station: program.Station, cell_mm: float) -> SdfStock:
     return SdfStock.from_box([s["xmin"], s["ymin"], s["zmin"]], [s["xmax"], s["ymax"], s["zmax"]], cell_mm)
 
 
+class Cancelled(program.Cancelled):
+    """The stock run or the process check was cancelled (cancel=...): nothing is returned."""
+
+
+def check_cancel(cancel, what: str = "Stock run") -> None:
+    """Raise Cancelled when the token is set. `cancel`: an object with is_set() (threading.Event) or None. The
+    checks sit between calls into the core: one cut, one snapshot mesh, one batch of the GPU kernel, one solver
+    iteration are never interrupted."""
+    if cancel is not None and cancel.is_set():
+        raise Cancelled(what + " cancelled")
+
+
 def simulate_stock(station: program.Station, robot, expansion: program.Expansion, tools: Dict[str, object],
                    cell_mm: float = 2.0, snapshots: int = 40,
-                   progress: Optional[Callable[[int, int, str], None]] = None) -> StockRun:
-    """Cut the station's stock box along every feed sample of the expansion. See the module text."""
+                   progress: Optional[Callable[[int, int, str], None]] = None, cancel=None) -> StockRun:
+    """Cut the station's stock box along every feed sample of the expansion. See the module text.
+    `cancel`: checked before every cut (CPU) or every batch (GPU); raises Cancelled, nothing is returned."""
     t0 = time.perf_counter()
+    check_cancel(cancel)
     stock = stock_box(station, cell_mm)
     v0 = stock.volume()
     msgs: List[str] = []
@@ -220,8 +265,15 @@ def simulate_stock(station: program.Station, robot, expansion: program.Expansion
     # the cut list: (global index, segment, k) of every feed sample with a previous sample in its segment
     plan = []
     base = 0
+    # print steps add material: their deposition is simulated by print_ops (lithocam.printing.deposit), not cut here
+    printing = {o["step"]: o for o in getattr(expansion, "ops", []) if isinstance(o, dict) and "print" in o}
+    msgs += ["step {}: deposition: {}".format(k + 1, o["print"].get("deposit", "not simulated"))
+             for k, o in sorted(printing.items())]
     for si, seg in enumerate(expansion.segments):
         n = len(seg.q)
+        if n and seg.feed.any() and seg.step in printing:
+            base += n
+            continue
         if n and seg.feed.any():
             if seg.tool not in models:
                 t = tools.get(seg.tool)
@@ -237,20 +289,36 @@ def simulate_stock(station: program.Station, robot, expansion: program.Expansion
             if models[seg.tool] is not None:
                 plan += [(base + k, si, k) for k in range(1, n) if seg.feed[k]]
         base += n
+        check_cancel(cancel)
     total = len(plan)
     snap_at = set(np.unique(np.round(np.linspace(0, total - 1, max(int(snapshots), 1))).astype(int)).tolist()) \
         if total else set()
+    from ..gpu import stock as gstock
+    n_gpu = sum(1 for _, si, _ in plan if models[expansion.segments[si].tool]["kind"] in gstock.GPU_KINDS)
+    use, why = gstock.choose(n_gpu)
+    if use:
+        return _simulate_stock_gpu(station, robot, expansion, models, plan, snap_at, stock, v0, msgs, t0,
+                                   cell_mm, progress, cancel)
+    batch = batch_fk()
+    msgs.append("stock: CPU, float64 ({}); tool poses by {}".format(
+        why, "batch forward kinematics per segment" if batch else "forward kinematics per sample"))
     V, F = stock.mesh()
     frames = [(-1, V, F)]
     vols = [v0]
     steps: List[StepCut] = []
     cache: Dict[Tuple[int, int], np.ndarray] = {}
     W_inv: Dict[float, np.ndarray] = {}      # table angle -> inverse of the turned work frame
+    seg_poses: Dict[int, np.ndarray] = {}
     bad = 0
 
     def pose(si, k):
         """Tool pose of sample k in the part frame at that sample's table angle: Segment.e1 holds it per sample (it
         changes within a segment when the table is driven as E1), else the segment's yaw."""
+        if batch:
+            if si not in seg_poses:
+                seg_poses.clear()                       # segments come in order: one at a time
+                seg_poses[si] = tool_poses_mm(station, robot, expansion.segments[si])
+            return seg_poses[si][k]
         key = (si, k)
         if key not in cache:
             seg = expansion.segments[si]
@@ -264,6 +332,7 @@ def simulate_stock(station: program.Station, robot, expansion: program.Expansion
         return cache[key]
 
     for n_done, (gi, si, k) in enumerate(plan):
+        check_cancel(cancel)
         seg = expansion.segments[si]
         m = models[seg.tool]
         P0, P1 = pose(si, k - 1), pose(si, k)
@@ -291,7 +360,135 @@ def simulate_stock(station: program.Station, robot, expansion: program.Expansion
     msgs.append("stock: {} cuts on a {:g} mm grid {}; removed {:.0f} mm3 of {:.0f} mm3 ({:.1f} s)".format(
         total, cell_mm, "x".join(str(v) for v in stock.shape), float(removed.sum()), v0, time.perf_counter() - t0))
     return StockRun(frames, vols, steps, removed, float(removed.sum()), stock, v0, cell_mm,
-                    time.perf_counter() - t0, msgs)
+                    time.perf_counter() - t0, msgs, "cpu")
+
+
+def tool_poses_mm(station: program.Station, robot, seg: program.Segment, W_inv=None) -> np.ndarray:
+    """(n, 4, 4) tool poses of every sample of seg in the turned work frame, mm: tool_pose_mm for all samples at
+    once (the closed-form batch forward kinematics of studio.analytic_ik when the arm has one; it reproduces the URDF
+    chain within 1e-9 m, checked when it is built). The turned work frame is undone as Rz(-e) W^-1 per sample (the
+    inverse of W Rz(e)), not one matrix inverse per table angle. W_inv is unused (kept for callers)."""
+    Q = np.asarray(seg.q, dtype=float)
+    n = len(Q)
+    T = None
+    if n and getattr(robot, "dof", 0) == 6:
+        from . import analytic_ik
+        ik = analytic_ik.for_robot(robot)
+        if ik is not None:
+            T = ik.fk(Q)
+    if T is None:
+        T = np.array([robot.link_transforms(q)[robot.tcp_link] for q in Q]).reshape(-1, 4, 4)
+    T = T @ seg.tcp_offset
+    e = np.asarray(seg.e1, float) if seg.e1 is not None and len(seg.e1) == n else np.full(n, float(seg.yaw))
+    A = np.einsum("ij,njk->nik", np.linalg.inv(station.work_frame()), T)      # W^-1 T
+    c, s = np.cos(e), np.sin(e)
+    out = A.copy()
+    out[:, 0, :] = c[:, None] * A[:, 0, :] + s[:, None] * A[:, 1, :]           # Rz(-e) rows
+    out[:, 1, :] = -s[:, None] * A[:, 0, :] + c[:, None] * A[:, 1, :]
+    out[:, :3, 3] *= 1000.0
+    return out
+
+
+def _simulate_stock_gpu(station, robot, expansion, models, plan, snap_at, stock, v0, msgs, t0, cell_mm,
+                        progress, cancel=None) -> StockRun:
+    """simulate_stock with the moves of GPU tool models cut on the GPU in batches (lithocam.gpu.stock); wires and
+    chisels on the CPU in program order between the batches. Same outputs; per-move removed volumes from the
+    kernel's per-step tracking."""
+    from ..gpu import stock as gstock
+    cutter = gstock.StockCutter(stock, gpu=True)
+    W_inv: Dict[float, np.ndarray] = {}
+    poses: Dict[int, np.ndarray] = {}
+    total = len(plan)
+
+    def pose(si):
+        if si not in poses:
+            poses.clear()                      # segments come in order: keep one at a time
+            poses[si] = tool_poses_mm(station, robot, expansion.segments[si], W_inv)
+        return poses[si]
+
+    V, F = stock.mesh()
+    frames = [(-1, V, F)]
+    vols = [v0]
+    removed = np.zeros(total)
+    contact = np.zeros(total)
+    P0s, P1s = np.zeros((total, 3)), np.zeros((total, 3))
+    axes = np.zeros((total, 3))
+    gpu_moves = 0
+    # runs of consecutive plan entries that end at a snapshot or at a CPU-only move
+    i = 0
+    while i < total:
+        check_cancel(cancel)                       # between batches: one batch on the GPU is not interrupted
+        j = i
+        while j < total:
+            si = plan[j][1]
+            if models[expansion.segments[si].tool]["kind"] not in gstock.GPU_KINDS:
+                break
+            j += 1
+            if (j - 1) in snap_at:
+                break
+        if j > i:                                  # plan[i:j] on the GPU, grouped by segment
+            k0 = i
+            while k0 < j:
+                si = plan[k0][1]
+                k1 = k0
+                while k1 < j and plan[k1][1] == si:
+                    k1 += 1
+                ks = np.array([plan[m][2] for m in range(k0, k1)])
+                P = pose(si)
+                m_ = models[expansion.segments[si].tool]
+                cutter.add(m_, P[ks - 1], P[ks])
+                P0s[k0:k1], P1s[k0:k1] = P[ks - 1, :3, 3], P[ks, :3, 3]
+                axes[k0:k1] = P[ks, :3, 2] if m_["kind"] == DISC else -P[ks, :3, 2]
+                k0 = k1
+            removed[i:j] = cutter.flush()
+            gpu_moves += j - i
+            last = j - 1
+            i = j
+        else:                                      # one CPU-only move (wire, chisel) on the host stock
+            gi, si, k = plan[i]
+            m_ = models[expansion.segments[si].tool]
+            P = pose(si)
+            st = cutter.host()
+            if m_["kind"] == WIRE:
+                contact[i] = wire_contact(st, *wire_ends(m_, P[k]))
+            removed[i] = cut_step(st, m_, P[k - 1], P[k])
+            cutter.changed()
+            P0s[i], P1s[i] = P[k - 1, :3, 3], P[k, :3, 3]
+            axes[i] = P[k, :3, 2] if m_["kind"] == DISC else -P[k, :3, 2]
+            last = i
+            i += 1
+        if last in snap_at:
+            st = cutter.host()
+            V, F = st.mesh()
+            frames.append((plan[last][0], V, F))
+            vols.append(st.volume())
+        if progress:
+            progress(i, total, "stock: {}/{} cuts".format(i, total))
+    stock = cutter.host()
+    steps: List[StepCut] = []
+    bad = 0
+    for n_done, (gi, si, k) in enumerate(plan):
+        seg = expansion.segments[si]
+        m_ = models[seg.tool]
+        ok = bool(seg.ok[k])
+        bad += 0 if ok else 1
+        steps.append(StepCut(gi, si, seg.tool, m_["kind"], float(removed[n_done]),
+                             float(np.linalg.norm(P1s[n_done] - P0s[n_done])), P0s[n_done].copy(), P1s[n_done].copy(),
+                             axes[n_done].copy(), np.asarray(seg.q[k], float).copy(), float(contact[n_done]),
+                             2 * m_["half"] if m_["kind"] == WIRE else 0.0, ok))
+    if bad:
+        msgs.append("stock: {} cut samples had no converged IK; cut where the forward kinematics puts the tool".format(
+            bad))
+    inf = cutter.info
+    msgs.append("stock: GPU float32 ({}): {} of {} cuts on the GPU ({} primitives, {} launches); the field is within "
+                "{:g} mm of the CPU reference (over-removal) and {:g} mm (under-removal), docs/GPU.md; tool poses by "
+                "batch forward kinematics per segment".format(
+                    inf.get("device"), gpu_moves, total, inf.get("prims"), inf.get("launches"), gstock.OVER_MM,
+                    gstock.UNDER_MM))
+    msgs.append("stock: {} cuts on a {:g} mm grid {}; removed {:.0f} mm3 of {:.0f} mm3 ({:.1f} s)".format(
+        total, cell_mm, "x".join(str(v) for v in stock.shape), float(removed.sum()), v0, time.perf_counter() - t0))
+    return StockRun(frames, vols, steps, removed, float(removed.sum()), stock, v0, cell_mm,
+                    time.perf_counter() - t0, msgs, str(inf.get("device", "cuda")))
 
 
 # ---------------------------------------------------------------- constants
@@ -307,7 +504,9 @@ class ConstantSpec:
 
 
 CONSTANTS: List[ConstantSpec] = [
-    ConstantSpec("specific_energy", "J/mm3", "specific_cutting_energy", "high", used_for="milling and wire forces"),
+    ConstantSpec("specific_energy", "J/mm3", "specific_cutting_energy", "high", used_for="milling force and power"),
+    ConstantSpec("wire_specific_energy", "J/mm3", "specific_energy_wire_net", "high",
+                 used_for="wire force and bow (net cutting energy, idle subtracted)"),
     ConstantSpec("radial_ratio", "Fr/Ft", None, used_for="milling force"),
     ConstantSpec("axial_ratio", "Fa/Ft", None, used_for="milling force"),
     ConstantSpec("joint_stiffness", "Nm/rad", "joint_stiffness", "low", by_robot=True, used_for="TCP deflection"),
@@ -319,7 +518,9 @@ CONSTANTS: List[ConstantSpec] = [
     ConstantSpec("wire_speed", "m/s", "wire_speed", "low", used_for="wire force"),
 ]
 # optional: cutter bending (stepped cantilever) needs the cutter's modulus and the flute diameter factor
-OPTIONAL = [ConstantSpec("tool_E", "GPa", None, used_for="cutter bending"),
+OPTIONAL = [ConstantSpec("wire_machine_energy", "J/mm3", "specific_energy_wire_gross", "high",
+                         used_for="wire machine power draw only (gross, motor sizing); never a force"),
+            ConstantSpec("tool_E", "GPa", None, used_for="cutter bending"),
             ConstantSpec("flute_factor", "-", None, used_for="cutter bending"),
             # wear (lithocam.materials.wear): a sourced row fills these when one exists; none does today
             ConstantSpec("g_ratio", "mm3/mm3", "g_ratio", "low", used_for="tool wear of milling and drilling"),
@@ -436,7 +637,7 @@ def coarsen(stock: SdfStock, max_voxels: int = 20000):
 
 def check_part(stock: SdfStock, force, point, E_mpa: float, nu: float, tensile_mpa: float,
                load_radius: Optional[float] = None, max_voxels: int = 20000, tol: float = 1e-6,
-               max_iter: int = 4000) -> PartResult:
+               max_iter: int = 4000, cancel=None) -> PartResult:
     """Voxel FEA of the stock (N, mm, MPa): clamped on its bottom face, `force` (N) spread over the surface nodes
     within load_radius of `point` (mm; grown until a surface node is found, last the nearest node)."""
     from ..fea import VoxelFEA
@@ -444,7 +645,9 @@ def check_part(stock: SdfStock, force, point, E_mpa: float, nu: float, tensile_m
     occ, corner, h = coarsen(stock, max_voxels)
     if not occ.any():
         raise ValueError("no material left for the part check")
+    check_cancel(cancel, "Process check")
     m = VoxelFEA(occ, corner, h, E_mpa, nu)
+    check_cancel(cancel, "Process check")
     zs = np.nonzero(occ.any(axis=(0, 1)))[0]
     z_fix = corner[2] + zs[0] * h + 0.25 * h
     fixed = m.empty_fixed()
@@ -459,7 +662,8 @@ def check_part(stock: SdfStock, force, point, E_mpa: float, nu: float, tensile_m
             r *= 2
     else:
         m.add_point_load(loads, point, force)
-    res = m.solve(loads, fixed, tol=tol, max_iter=max_iter)
+    res = m.solve(loads, fixed, tol=tol, max_iter=max_iter,
+                  each_iteration=None if cancel is None else (lambda: check_cancel(cancel, "Process check")))
     pr, vm = res.max_principal, res.von_mises
     mx = float(pr.max())
     centres = corner + (m.el_ijk + 0.5) * h
@@ -559,7 +763,7 @@ def _given_refusals(given: Optional[Dict[str, object]], keys) -> Dict[str, None]
 
 def step_feed_limits(station: program.Station, run: StockRun, expansion: program.Expansion, robot,
                      tools: Dict[str, object], prog: program.Program,
-                     constants: Optional[Dict[str, object]] = None) -> Dict[int, StepFeed]:
+                     constants: Optional[Dict[str, object]] = None, cancel=None) -> Dict[int, StepFeed]:
     """Feed limit per cutting step of `prog` (milling steps the stock simulation cut): the removed volume over the
     path length is the engagement (materials.engagement_from_stock; ap from the step-down or ae from the stepover when
     the step has one), the spindle's power and speed, the cutter's geometry and the robot's Jacobian at the first cut
@@ -586,6 +790,7 @@ def step_feed_limits(station: program.Station, run: StockRun, expansion: program
     saved = robot.tcp_offset
     try:
         for idx, cuts in sorted(by_step.items()):
+            check_cancel(cancel, "Process check")      # one step's limit is one unit of work
             if idx >= len(prog.steps):
                 continue
             st = prog.steps[idx]
@@ -625,14 +830,35 @@ def step_feed_limits(station: program.Station, run: StockRun, expansion: program
     return out
 
 
+class _CheckedSteps:
+    """The cuts of a run as a sequence whose iteration checks the cancel token at every cut, so a loop over the cuts
+    in another module (materials.tool_life: about 0.5 ms per cut) stays cancellable without changing that module."""
+
+    def __init__(self, steps, cancel, what: str):
+        self.steps, self.cancel, self.what = steps, cancel, what
+
+    def __len__(self):
+        return len(self.steps)
+
+    def __getitem__(self, k):
+        return self.steps[k]
+
+    def __iter__(self):
+        for s in self.steps:
+            check_cancel(self.cancel, self.what)
+            yield s
+
+
 def tool_wear(station: program.Station, run: StockRun, tools: Dict[str, object], vals: Dict[str, float],
-              given: Optional[Dict[str, object]] = None) -> materials.LifeReport:
+              given: Optional[Dict[str, object]] = None, cancel=None) -> materials.LifeReport:
     """Tool wear of the whole run (lithocam.materials.tool_life): per step and per tool, from the wear constants
-    (g_ratio, wear_per_area, usable_volume_mm3, usable_height_mm) the caller gave or a sourced row names."""
+    (g_ratio, wear_per_area, usable_volume_mm3, usable_height_mm) the caller gave or a sourced row names. With
+    `cancel`, the token is checked at every cut (Cancelled is raised)."""
     wc: Dict[str, object] = {k: vals[k] for k in WEAR_KEYS if k in vals}
     wc.update(_given_refusals(given, WEAR_KEYS))
     kinds = {tid: cutting_data.tool_kind_label(tl) for tid, tl in tools.items()}
-    return materials.tool_life(run.steps, station.material, kinds, wc)
+    steps = run.steps if cancel is None else _CheckedSteps(run.steps, cancel, "Process check")
+    return materials.tool_life(steps, station.material, kinds, wc)
 
 
 def _missing(vals, keys) -> List[str]:
@@ -642,13 +868,16 @@ def _missing(vals, keys) -> List[str]:
 def process_check(station: program.Station, run: StockRun, expansion: program.Expansion, robot,
                   tools: Dict[str, object], constants: Optional[Dict[str, object]] = None,
                   max_voxels: int = 20000, progress: Optional[Callable[[str], None]] = None,
-                  prog: Optional[program.Program] = None) -> ProcessReport:
+                  prog: Optional[program.Program] = None, cancel=None) -> ProcessReport:
     """Per-step forces, deflections and wire loads, and a part check of the final stock. See the module text.
 
     constants: {key: value} in the units of CONSTANTS (J/mm3, GPa, MPa, N, m/s, Nm/rad, ratios); absent keys come
     from sourced rows for the station material and robot; a check whose constant is still missing is skipped.
-    prog: the expanded program; with it the report carries the feed limit of each milling step."""
+    prog: the expanded program; with it the report carries the feed limit of each milling step.
+    cancel: checked at every cut step, between the stages and at every solver iteration of the part check; raises
+    Cancelled, nothing is returned."""
     t0 = time.perf_counter()
+    check_cancel(cancel, "Process check")
     vals, srcs = resolve_constants(station.material, station.robot, constants)
     msgs: List[str] = ["Process check: {} ({}), {} cut steps".format(station.material, station.robot,
                                                                      len(run.steps))]
@@ -657,7 +886,7 @@ def process_check(station: program.Station, run: StockRun, expansion: program.Ex
             msgs.append("  {} = {:g} {}: {}".format(k, vals[k], SPECS[k].unit, srcs[k]))
     feeds = _feeds_from_records(expansion)
     mill_need = _missing(vals, ["specific_energy", "radial_ratio", "axial_ratio"])
-    wire_need = _missing(vals, ["specific_energy", "wire_speed", "normal_ratio"])
+    wire_need = _missing(vals, ["wire_specific_energy", "wire_speed", "normal_ratio"])
     if mill_need:
         msgs.append("SKIPPED milling force: missing {}".format(", ".join(mill_need)))
     if "joint_stiffness" not in vals:
@@ -676,6 +905,7 @@ def process_check(station: program.Station, run: StockRun, expansion: program.Ex
     seg_base = np.r_[0, np.cumsum([len(g.q) for g in expansion.segments])].astype(int)   # first sample of a segment
     try:
         for s in run.steps:
+            check_cancel(cancel, "Process check")
             row: Dict[str, object] = {"index": s.index, "kind": s.kind, "tool": s.tool, "removed_mm3": s.removed}
             v, rpm = feeds.get(tuple(float(x) for x in s.q), (None, 0.0))
             row["feed_mm_s"], row["rpm"] = v, rpm
@@ -723,13 +953,18 @@ def process_check(station: program.Station, run: StockRun, expansion: program.Ex
                     if not v:
                         no_feed += 1
                     else:
-                        wf = interaction.wire_forces(vals["specific_energy"] * 1e9, float(tool.diameter) / 1000,
+                        # forces from the NET cutting energy only; the gross machine energy gives power draw only
+                        wf = interaction.wire_forces(vals["wire_specific_energy"] * 1e9, float(tool.diameter) / 1000,
                                                      s.contact / 1000, v / 1000, vals["wire_speed"],
                                                      vals["normal_ratio"])
                         d = s.p1 - s.p0
                         n = d / np.linalg.norm(d) if np.linalg.norm(d) > 0 else np.zeros(3)
                         row.update(Ft=wf.Ft, Fn=wf.Fn, power_W=wf.power, Fmag=float(math.hypot(wf.Ft, wf.Fn)),
                                    F=-wf.Fn * n, contact_mm=s.contact)
+                        if "wire_machine_energy" in vals:
+                            row["machine_power_W"] = interaction.wire_machine_power(
+                                vals["wire_machine_energy"] * 1e9, float(tool.diameter) / 1000, s.contact / 1000,
+                                v / 1000)
                         if "wire_tension" in vals:
                             b = interaction.wire_bow(wf.Fn, s.wire_span / 1000, min(s.contact, s.wire_span) / 1000,
                                                      vals["wire_tension"])
@@ -754,6 +989,10 @@ def process_check(station: program.Station, run: StockRun, expansion: program.Ex
                     "peak power {:.0f} W".format(peak["Fmag"], peak["index"], peak["kind"], peak["tool"],
                                                  peak["removed_mm3"], peak["feed_mm_s"] or 0, peak["rpm"] or 0,
                                                  max(r.get("power_W", 0.0) for r in forced)))
+    mp = [r["machine_power_W"] for r in rows if "machine_power_W" in r]
+    if mp:
+        msgs.append("  wire machine power draw (gross machine energy, motor sizing only; no force uses it): max {:.0f} W"
+                    .format(max(mp)))
     dfl = [r["deflection_mm"] for r in rows if "deflection_mm" in r]
     if dfl:
         msgs.append("  TCP deflection (joint stiffness only): max {:.4f} mm, median {:.4f} mm".format(
@@ -772,8 +1011,9 @@ def process_check(station: program.Station, run: StockRun, expansion: program.Ex
                         "interaction.wire_bow; the bow values there only say the wire cannot hold that load at this "
                         "feed".format(steep, len(bows)))
     rep = ProcessReport(vals, srcs, msgs, rows)
+    check_cancel(cancel, "Process check")
     try:
-        life = tool_wear(station, run, tools, vals, constants)
+        life = tool_wear(station, run, tools, vals, constants, cancel)
     except ValueError as e:
         msgs.append("SKIPPED tool wear: {}".format(e))
     else:
@@ -795,9 +1035,10 @@ def process_check(station: program.Station, run: StockRun, expansion: program.Ex
             msgs.append("    program step {}: {:.3%} of the usable segment".format(k + 1, f))
         for s in life.sources.items():
             msgs.append("    source {}: {}".format(*s))
+    check_cancel(cancel, "Process check")
     if prog is not None:
         try:
-            rep.feed_limits = step_feed_limits(station, run, expansion, robot, tools, prog, constants)
+            rep.feed_limits = step_feed_limits(station, run, expansion, robot, tools, prog, constants, cancel)
         except ValueError as e:
             msgs.append("SKIPPED feed limits: {}".format(e))
         else:
@@ -810,6 +1051,7 @@ def process_check(station: program.Station, run: StockRun, expansion: program.Ex
     elif peak is None:
         msgs.append("SKIPPED part check: no step force (the force checks were skipped or found no cut)")
     else:
+        check_cancel(cancel, "Process check")
         if progress:
             progress("part check (voxel FEA) ...")
         s = next(x for x in run.steps if x.index == peak["index"])
@@ -818,7 +1060,7 @@ def process_check(station: program.Station, run: StockRun, expansion: program.Ex
         rad = max(float(getattr(tool, "diameter", 0.0) or 0.0) / 2, 2 * run.cell)
         try:
             part = check_part(run.stock, F_part, s.p1, vals["E"] * 1e3, vals["nu"], vals["tensile_strength"],
-                              load_radius=rad, max_voxels=max_voxels)
+                              load_radius=rad, max_voxels=max_voxels, cancel=cancel)
         except ValueError as e:
             msgs.append("SKIPPED part check: {}".format(e))
         else:
@@ -870,7 +1112,7 @@ def zmap_stock(station: program.Station, robot, expansion: program.Expansion, to
     samples of those are counted and reported. Passes are densified to cell / 2 so a sparse straight line still
     cuts every cell it crosses. `window` = (xmin, xmax, ymin, ymax) mm for the statistics (default: the part's
     xy box). The turntable must not turn during the program (a Z-map has one up direction)."""
-    from .core import lc
+    from .core import cut_passes_arrays, lc
     t0 = time.perf_counter()
     s = station.stock
     if s is None:
@@ -895,7 +1137,7 @@ def zmap_stock(station: program.Station, robot, expansion: program.Expansion, to
     def flush():
         nonlocal passes
         if cutter is not None and passes:
-            lc.cut_passes(zm, cutter, passes)
+            cut_passes_arrays(zm, cutter, passes)
         passes = []
 
     def close_step(step):
@@ -954,12 +1196,7 @@ def zmap_stock(station: program.Station, robot, expansion: program.Expansion, to
             for a, b in zip(P[:-1], P[1:]):
                 n = max(1, int(math.ceil(np.linalg.norm(b - a) / (cell / 2.0))))
                 out += [a + (b - a) * t for t in np.linspace(0, 1, n + 1)[1:]]
-            row = []
-            for p in out:
-                c = lc.CLPoint()
-                c.x, c.y, c.z, c.contact = float(p[0]), float(p[1]), float(p[2]), True
-                row.append(c)
-            dense.append(row)
+            dense.append(np.array(out, dtype=float))     # the same doubles; cut without CLPoint objects
         passes = dense
         flush()
     if cur_step is not None:

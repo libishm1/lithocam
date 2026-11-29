@@ -10,7 +10,7 @@ sourced row (shown with its source) or from the caller. A missing value makes a 
 from lithocam import materials as mt
 mt.available()                    # names with at least one valued row: the studio's material selector
 m = mt.get("oak")                 # aliases: white oak, quartz engineered, chipboard, ...
-mt.value("granite", "specific_cutting_energy")                # (19.71, row), conservative end
+mt.value("granite", "specific_energy_wire_net")               # (2.8, row): net wire energy, conservative end
 mt.value("mdf", "chip_load", "low", tool="flat_end_mill", diameter_mm=10)
 mt.report()                       # per material: sourced, snippet only, missing
 ```
@@ -67,12 +67,25 @@ Model, per step (mm, N, W, s):
 The limit is the smallest candidate; `binding` names it. A check without its constants is listed in `skipped`
 with the missing item. With no candidate, `feed` is `None`.
 
-Caveat on `u` for stone: the granite rows are wire-saw energies (motor power over cut volume, Khoshouei 2020),
-which include wire friction and drive losses. Used for milling they are a conservative proxy, not a milling
-measurement. Ratios `radial_ratio` and `axial_ratio` have no sourced row; give them from a test.
+`u` for stone: no milling energy row exists for granite. The granite wire saw energies are not used for milling
+(decision of 2026-11-15). They sit in two other quantities: `specific_energy_wire_net` (net cutting energy, idle
+subtracted, Huang 2009: the wire force and bow quantity) and `specific_energy_wire_gross` (motor power over cut
+volume, Khoshouei 2020: motor sizing and power draw only, never a force). So for granite the power and force
+checks are skipped and say so, unless `constants['specific_energy']` is given. Ratios `radial_ratio` and
+`axial_ratio` have no sourced row; give them from a test.
 
 Limits: static, linear, quasi-steady. No chatter, thermal limit, tool wear, entry and exit transients, or
 pose-dependent stiffness along the step.
+
+Sources of the robot model. `C = J Kq^-1 J^T` is the inverse of the Cartesian stiffness `J^-T K J^-1` of
+Dumas, Caro, Garnier and Furet (2011, 10.1016/j.rcim.2011.02.003, equation 12). They show that the
+load-dependent term left out changes the computed displacement of a KUKA KR240-2 by at most 1.6 % in
+translation and 0.025 degrees in rotation at 2200 N and 400 Nm. The stiffness values of their Table 2 are
+assumed inputs; the paper reports no experiment. Caro, Dumas, Garnier and Furet (2013,
+10.1109/ICRA.2013.6630982) apply the model to the placement of a workpiece on a rotary table before a KUKA
+KR270-2: the computed mean tool displacement across the cut runs from 0.083 mm to 1.2 mm with the placement
+and the spin about the tool axis; nothing was machined. Joint stiffness is measured on the user's robot; a
+proxy row gives an order of magnitude and no more.
 
 ### Engagement from the stock
 

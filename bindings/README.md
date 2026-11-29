@@ -11,6 +11,22 @@ cmake --build build_py --config Release
 python bindings/test_bindings.py build_py/Release      # or build_py on single-config generators
 ```
 
+## One core folder with the optional modules
+
+The studio and the planner look for three modules: `_lithocam` (the core), `_lithocam_meshquery` (the cutter guard's
+closest-point query, `meshquery_nanobind.cpp`) and `_lithocam_meshopt` (mesh simplification and the exact
+point-to-mesh distance, `meshopt_nanobind.cpp`; it needs a meshoptimizer source tree, tested at tag v1.3). Built
+into one folder, all three are found through `LITHOCAM_CORE` alone:
+
+```sh
+cmake -S bindings -B build_py -DPython_EXECUTABLE=<python with nanobind> \
+      -DLITHOCAM_MESHQUERY=ON -DLITHOCAM_MESHOPT_DIR=<meshoptimizer source>
+cmake --build build_py --config Release --target _lithocam _lithocam_meshquery _lithocam_meshopt
+```
+
+Without the two optional modules everything runs on the numpy paths. The guard's verdicts are equal with and
+without its module (tested).
+
 ## What is bound (`manifest.json`)
 
 | Kind | Items |
@@ -19,6 +35,16 @@ python bindings/test_bindings.py build_py/Release      # or build_py on single-c
 | Kernels | `scallop_height`, `max_stepover`, `signed_distance_convex`, `kerf_path_convex`, `profile`, `validate_profile`, `profile_cutter`, `tapered_cutter`, `burr_cutter`, `disc_cutter`, `drop_triangle`, `drop_cutter`, `adaptive_line`, `zigzag` |
 | Stock | `make_stock`, `cut_move`, `cut_passes`, `target_heights`, `deviation`, `zmap_mesh`, `mesh_volume`, `write_stl` |
 | Tools | `tool_kind_name`, `tool_kind_from_name`, `all_tool_kinds`, `tool_kind_label`, `tool_kind_domain`, `tool_kind_envelope`, `tool_operation_names`, `wood_tool_library`, `validate_tool`, `has_cutter`, `cutter_of`, `disc_cutter_of`, `tool_operations`, `tools_for_operation`, `tools_of_kind`, `find_tool`, `holder_clearance`, `parse_tool_library`, `format_tool_library`, `read_tool_library`, `write_tool_library`, `stone_tool_library` |
+| Registration | `NNHit`, `NNResult`, `GridNN`, `SurfaceDistances`, `DeviationStats`, `HausdorffResult`, `IcpParams`, `IcpResult`, `CoarseResult`; `identity4`, `rigid_from_rotvec`, `compose`, `inverse_rigid`, `rotation_angle_deg`, `translation_norm`, `transform_points`, `transform_normals`, `nearest_all`, `brute_force_nearest`, `estimate_normals`, `mesh_vertex_normals`, `voxel_downsample`, `median_center`, `surface_distances`, `deviation_stats`, `hausdorff`, `icp`, `coarse_align`, `kabsch` (points as flat xyz lists or numpy arrays; transforms as 16 row-major values) |
+
+Hand-written numpy entry points (`extra_nanobind.cpp`, not in the manifest; it includes `generated/auto_nanobind.cpp` unchanged and adds these, each with the GIL released while it runs):
+
+| Group | Functions |
+|---|---|
+| Batch kernels | `drop_cutter_batch`, `drop_cutter_grid`, `zigzag_arrays`, `cut_passes_threaded`, `cut_passes_arrays` (passes as (n, 3) or (n, 4) arrays, no `CLPoint` objects), `cut_move_reference`, `zmap_tolerance`, counters |
+| Collision prefilter | `PartField`, `build_part_field`, `field_check_poses`, `field_check_swept`, `field_counters` |
+| Kinematics | `poe_fk`, `poe_ik` (closed-form IK of all branches, the C++ form of `studio/analytic_ik.py`), `tree_fk` (link frames of many joint rows in the `(n, links, 3, 4)` layout of `field_check_poses`) |
+| Planner | `ladder_edge_weights` (`planner._edge_w`), `rate_sweeps` (`ratecheck.slow_down` step 2) |
 
 C++ exceptions reach Python as `ValueError` (`std::invalid_argument`), `IndexError` (`std::out_of_range`) and `RuntimeError` (`std::runtime_error`).
 

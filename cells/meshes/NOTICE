@@ -1,0 +1,15 @@
+Robot meshes: sources and licences
+
+kr120/        collision and visual meshes of the KUKA KR120 R2500 PRO.
+              Source: https://github.com/ros-industrial/kuka_experimental, package kuka_kr120_support,
+              meshes/kr120r2500pro/collision and meshes/kr120r2500pro/visual.
+              Licence: Apache-2.0 (kr120/LICENSE). Files are unchanged.
+ur10e/        collision and visual meshes of the Universal Robots UR10e.
+              Source: https://github.com/UniversalRobots/Universal_Robots_ROS2_Description,
+              meshes/ur10e/collision and meshes/ur10e/visual.
+              Licence: BSD-3-Clause (ur10e/LICENSE). Files are unchanged.
+irb6700/      see irb6700/NOTICE (ROS-Industrial abb, Apache-2.0).
+
+Check of the visual folders: every .dae file in kr120/visual and ur10e/visual is byte-identical to the file of the
+same name in a local copy of the upstream package visual folder (2026-11-28). The visual files carry no licence
+header of their own. They fall under the licence of the package that contains them, as listed above.

@@ -4,7 +4,7 @@
   "targets": [
     {
       "target": "nanobind",
-      "bound": 50,
+      "bound": 76,
       "skipped": 0,
       "classes": [
         {
@@ -22,6 +22,18 @@
             {"member": "at", "signature": "double (int, int) const"},
             {"member": "cx", "signature": "double (int) const"},
             {"member": "cy", "signature": "double (int) const"}
+          ],
+          "skipped": []
+        },
+        {
+          "class": "lithocam::GridNN",
+          "bound": [
+            {"member": "size", "signature": "unsigned long () const"},
+            {"member": "cell", "signature": "double () const"},
+            {"member": "levels", "signature": "int () const"},
+            {"member": "points", "signature": "const vector<double, allocator<double>> & () const"},
+            {"member": "nearest", "signature": "NNHit (double, double, double) const"},
+            {"member": "knn", "signature": "vector<int, allocator<int>> (double, double, double, int) const"}
           ],
           "skipped": []
         }
@@ -71,7 +83,27 @@
           {"member": "format_tool_library", "signature": "std::string (ToolLibrary)"},
           {"member": "read_tool_library", "signature": "ToolLibrary (std::string)"},
           {"member": "write_tool_library", "signature": "bool (ToolLibrary, std::string)"},
-          {"member": "stone_tool_library", "signature": "ToolLibrary ()"}
+          {"member": "stone_tool_library", "signature": "ToolLibrary ()"},
+          {"member": "identity4", "signature": "array<double, 16> ()"},
+          {"member": "rigid_from_rotvec", "signature": "array<double, 16> (double, double, double, double, double, double)"},
+          {"member": "compose", "signature": "array<double, 16> (array<double, 16>, array<double, 16>)"},
+          {"member": "inverse_rigid", "signature": "array<double, 16> (array<double, 16>)"},
+          {"member": "rotation_angle_deg", "signature": "double (array<double, 16>)"},
+          {"member": "translation_norm", "signature": "double (array<double, 16>)"},
+          {"member": "transform_points", "signature": "vector<double, allocator<double>> (array<double, 16>, vector<double, allocator<double>>)"},
+          {"member": "transform_normals", "signature": "vector<double, allocator<double>> (array<double, 16>, vector<double, allocator<double>>)"},
+          {"member": "nearest_all", "signature": "NNResult (GridNN, vector<double, allocator<double>>)"},
+          {"member": "brute_force_nearest", "signature": "NNResult (vector<double, allocator<double>>, vector<double, allocator<double>>)"},
+          {"member": "estimate_normals", "signature": "vector<double, allocator<double>> (vector<double, allocator<double>>, int, vector<double, allocator<double>>)"},
+          {"member": "mesh_vertex_normals", "signature": "vector<double, allocator<double>> (vector<double, allocator<double>>, vector<int, allocator<int>>)"},
+          {"member": "voxel_downsample", "signature": "vector<double, allocator<double>> (vector<double, allocator<double>>, double)"},
+          {"member": "median_center", "signature": "vector<double, allocator<double>> (vector<double, allocator<double>>)"},
+          {"member": "surface_distances", "signature": "SurfaceDistances (vector<double, allocator<double>>, GridNN, vector<double, allocator<double>>, bool)"},
+          {"member": "deviation_stats", "signature": "DeviationStats (vector<double, allocator<double>>, vector<double, allocator<double>>)"},
+          {"member": "hausdorff", "signature": "HausdorffResult (vector<double, allocator<double>>, vector<double, allocator<double>>, vector<double, allocator<double>>, vector<double, allocator<double>>)"},
+          {"member": "icp", "signature": "IcpResult (vector<double, allocator<double>>, GridNN, vector<double, allocator<double>>, array<double, 16>, IcpParams)"},
+          {"member": "coarse_align", "signature": "CoarseResult (vector<double, allocator<double>>, GridNN, vector<double, allocator<double>>, int, int)"},
+          {"member": "kabsch", "signature": "array<double, 16> (vector<double, allocator<double>>, vector<double, allocator<double>>)"}
         ],
         "skipped": []
       }

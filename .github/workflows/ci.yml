@@ -1,56 +1,145 @@
 name: ci
-on: [push, pull_request]
+# Tier 1 (every pull request, every push to main and integrate-*): all jobs, the slow test files left out
+#   (pytest -m "not slow"; the slow files are listed in python/tests/conftest.py SLOW_FILES).
+# Tier 2 (nightly, 03:17 UTC, and by hand with tier=2): the same jobs with every test.
+# "[skip ci]" in the head commit message skips a push or pull request run (GitHub honours it itself; the `if`
+# lines below repeat it). No secrets are used.
+on:
+  pull_request:
+  push:
+    branches: [main, "integrate-*"]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "1 = without the slow test files, 2 = every test"
+        type: choice
+        options: ["1", "2"]
+        default: "1"
+      extra_jobs:
+        description: "also run lean and studio_pictures"
+        type: boolean
+        default: false
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+env:
+  QT_QPA_PLATFORM: offscreen
+  LITHOCAM_FORCE_CPU: "1"
+  LITHOCAM_WORKERS: "2"                 # the runners measured 2 logical CPUs, under 8 GB
+  LITHOCAM_WORKER_RESERVE_MB: "1024"    # the 4 GB desktop reserve leaves room for no worker on such a runner
+  # "slow or not slow" selects every test (tier 2); "not slow" is tier 1. An empty string would be falsy in && || chains.
+  MARKER: ${{ (github.event_name == 'schedule' || inputs.tier == '2') && 'slow or not slow' || 'not slow' }}
 jobs:
-  cpp:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-      - run: cmake --build build --config Release
-      - run: ctest --test-dir build -C Release --output-on-failure
-  python:
+  nocore:
+    # (a) the package alone: no numpy, no core, 0 failures; the tests that need them skip with the reason
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.pull_request.title, '[skip ci]') }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-22.04, python: "3.9", extras: "test"}              # Rhino 8's Python: mapping only (no 3.9 build on newer runners)
-          - {os: ubuntu-latest, python: "3.12", extras: "test,features,ruled,robot"}   # quiddity, OCP, Tesseract
-          - {os: windows-latest, python: "3.12", extras: "test,features,ruled,robot"}
+          - {os: ubuntu-latest, python: "3.12"}
+          - {os: windows-latest, python: "3.12"}
+          - {os: ubuntu-22.04, python: "3.9"}      # Rhino 8's Python
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -e "python[${{ matrix.extras }}]"
-      - run: pytest -rs python
-  bindings:
+          cache: pip
+          cache-dependency-path: python/pyproject.toml
+      - run: tools/ci_nocore.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit-nocore-${{ matrix.os }}-${{ matrix.python }}
+          path: junit
+  core:
+    # (b) the compiled core (CMake, nanobind) and the suite. Three shards by test file per system, in parallel.
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.pull_request.title, '[skip ci]') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        shard: ["0/3", "1/3", "2/3"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      LITHOCAM_TEST_SHARD: ${{ matrix.shard }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - id: py
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: python/pyproject.toml
+      - name: Qt libraries, Xvfb with software OpenGL for Qt3D, Liberation fonts
+        if: runner.os == 'Linux'
+        run: >
+          sudo apt-get update && sudo apt-get install -y libgl1 libegl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+          xvfb libgl1-mesa-dri fonts-liberation
+      # No `robot` extra on Linux: the tesseract-robotics Linux wheel crashes in its OMPL planner (docs/PLATFORMS.md).
+      - run: python -m pip install -e "python[test,features,ruled,mesh,studio${{ runner.os == 'Windows' && ',robot' || '' }}]"
+      - uses: ./.github/actions/core
+        with:
+          python-version: ${{ steps.py.outputs.python-version }}
+      - name: tests
+        run: tools/ci_core_tests.sh "$MARKER"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit-core-${{ matrix.os }}-${{ strategy.job-index }}
+          path: junit
+  cpp:
+    # (c) the C++ core and its property tests with CTest
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.pull_request.title, '[skip ci]') }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/cache@v4
         with:
-          python-version: "3.12"
-      - run: pip install nanobind
-      - run: cmake -S bindings -B build_py -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE=${{ env.pythonLocation }}/${{ runner.os == 'Windows' && 'python.exe' || 'bin/python' }}
-      - run: cmake --build build_py --config Release
-      - name: test (the module lands in build_py/Release on Windows, build_py elsewhere)
-        shell: bash
-        run: python bindings/test_bindings.py "$(dirname "$(find build_py -name '_lithocam*' \( -name '*.pyd' -o -name '*.so' \) | head -1)")"
-      - name: studio tests (kinematics, CAM generators, program expansion, posts) on the built core
-        shell: bash
-        run: |
-          pip install numpy pytest
-          LITHOCAM_CORE="$(dirname "$(find build_py -name '_lithocam*' \( -name '*.pyd' -o -name '*.so' \) | head -1)")" \
-            PYTHONPATH=python/src pytest -rs python/tests/test_studio_kinematics.py python/tests/test_studio_program.py
+          path: build
+          key: cpp-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'tests/**', 'tools/dropcutter_cli.cpp') }}
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --config Release --parallel 4
+      - run: ctest --test-dir build -C Release --output-on-failure
+  sanitize:
+    # (c) one Linux build with AddressSanitizer and UndefinedBehaviorSanitizer; any report fails the test
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.pull_request.title, '[skip ci]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: build_san
+          key: san-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'tests/**', 'tools/dropcutter_cli.cpp') }}
+      - run: >
+          cmake -S . -B build_san -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - run: cmake --build build_san --parallel 4
+      - run: ctest --test-dir build_san --output-on-failure --timeout 1500 --parallel 2
   lean:
+    if: github.event_name == 'workflow_dispatch' && inputs.extra_jobs
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -63,3 +152,36 @@ jobs:
         with:
           lake-package-directory: lean
           use-mathlib-cache: true
+  studio_pictures:
+    # by hand only: the studio window with its 3D view on Xvfb (xcb) with Mesa software OpenGL, light and dark
+    if: github.event_name == 'workflow_dispatch' && inputs.extra_jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: xcb
+    steps:
+      - uses: actions/checkout@v4
+      - id: py
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: python/pyproject.toml
+      - name: Qt xcb libraries, Xvfb, Mesa software OpenGL
+        run: >
+          sudo apt-get update && sudo apt-get install -y libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0
+          libfontconfig1 libdbus-1-3 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0
+          libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xfixes0 xvfb libgl1-mesa-dri mesa-utils
+          fonts-liberation
+      - run: python -m pip install -e "python[studio,mesh]"
+      - uses: ./.github/actions/core
+        with:
+          python-version: ${{ steps.py.outputs.python-version }}
+      - shell: bash
+        run: |
+          xvfb-run -a -s "-screen 0 1920x1080x24" bash -c 'glxinfo -B | grep -E "OpenGL (renderer|version)"; python python/tools/studio_shots.py studio_pictures --robot ur10e'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: studio-pictures
+          path: studio_pictures

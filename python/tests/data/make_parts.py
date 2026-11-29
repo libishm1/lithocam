@@ -1,3 +1,4 @@
+# Copyright 2026 The lithocam authors. SPDX-License-Identifier: Apache-2.0
 """Five typical dimension-stone parts as exact B-rep STEP files (OpenCascade via build123d), for a quiddity feature test.
 
     python -B make_parts.py      (in an environment with build123d)

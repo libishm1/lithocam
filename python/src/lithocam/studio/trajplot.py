@@ -13,9 +13,11 @@ from typing import List, Optional
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+
+from . import theme  # noqa: E402
 from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-COLOURS = ["#e8590c", "#2f9e44", "#1c7ed6", "#ae3ec9", "#f2b705", "#12b886", "#868e96"]
+COLOURS = ["plot_j{}".format(k) for k in range(1, 8)]      # tokens of studio.theme, one per joint
 
 
 class TrajectoryCanvas(QWidget):
@@ -59,12 +61,12 @@ class TrajectoryCanvas(QWidget):
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), QColor("#1f2329"))
+        p.fillRect(self.rect(), QColor(theme.c("plot_bg")))
         r = self._frame()
-        p.setPen(QPen(QColor("#555b66"), 1))
+        p.setPen(QPen(QColor(theme.c("plot_frame")), 1))
         p.drawRect(r)
         if self.q is None:
-            p.setPen(QColor("#9aa0a6"))
+            p.setPen(QColor(theme.c("plot_text")))
             p.drawText(r, Qt.AlignCenter, "Simulate a program to see its joint trajectory")
             p.end()
             return
@@ -84,7 +86,9 @@ class TrajectoryCanvas(QWidget):
         # cutting spans
         if self.feed is not None and len(self.feed) == n:
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(255, 140, 30, 28))
+            band = QColor(theme.c("plot_band"))
+            band.setAlpha(28)
+            p.setBrush(band)
             i = 0
             while i < n:
                 if self.feed[i]:
@@ -100,19 +104,19 @@ class TrajectoryCanvas(QWidget):
         for k in range(5):
             v = lo + (hi - lo) * k / 4
             y = Yp(v)
-            p.setPen(QPen(QColor("#2e333b"), 1))
+            p.setPen(QPen(QColor(theme.c("plot_minor")), 1))
             p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
-            p.setPen(QColor("#9aa0a6"))
+            p.setPen(QColor(theme.c("plot_text")))
             p.drawText(QRectF(0, y - 8, 48, 16), Qt.AlignRight | Qt.AlignVCenter, "{:.0f}".format(v))
         # step boundaries
-        p.setPen(QPen(QColor("#4a505a"), 1, Qt.DashLine))
+        p.setPen(QPen(QColor(theme.c("plot_limit")), 1, Qt.DashLine))
         for b in self.bounds:
             if 0 < b < n:
                 p.drawLine(QPointF(X(b), r.top()), QPointF(X(b), r.bottom()))
         # joint limits (position mode)
         if self.mode == "position" and self.lower is not None:
             for j in show:
-                c = QColor(COLOURS[j % len(COLOURS)])
+                c = QColor(theme.c(COLOURS[j % len(COLOURS)]))
                 c.setAlpha(90)
                 p.setPen(QPen(c, 1, Qt.DotLine))
                 for v in (self.lower[j], self.upper[j]):
@@ -126,18 +130,18 @@ class TrajectoryCanvas(QWidget):
             path.moveTo(X(idx[0]), Yp(Y[idx[0], j]))
             for i in idx[1:]:
                 path.lineTo(X(i), Yp(Y[i, j]))
-            p.setPen(QPen(QColor(COLOURS[j % len(COLOURS)]), 1.4))
+            p.setPen(QPen(QColor(theme.c(COLOURS[j % len(COLOURS)])), 1.4))
             p.setBrush(Qt.NoBrush)
             p.drawPath(path)
         # cursor and readout
         c = min(max(self.cursor, 0), n - 1)
-        p.setPen(QPen(QColor("#ffffff"), 1))
+        p.setPen(QPen(QColor(theme.c("plot_cursor")), 1))
         p.drawLine(QPointF(X(c), r.top()), QPointF(X(c), r.bottom()))
         txt = "  ".join("J{} {:.1f}".format(j + 1, Y[c, j]) for j in show)
-        p.setPen(QColor("#e9ecef"))
+        p.setPen(QColor(theme.c("plot_title")))
         p.drawText(QRectF(r.left() + 4, r.top() + 2, r.width() - 8, 16), Qt.AlignLeft,
                    "sample {}/{}   {}{}".format(c + 1, n, txt, " deg" if self.mode == "position" else " deg/sample"))
-        p.setPen(QColor("#9aa0a6"))
+        p.setPen(QColor(theme.c("plot_text")))
         p.drawText(QRectF(r.left(), r.bottom() + 4, r.width(), 16), Qt.AlignCenter,
                    "sample (dashed: program steps, shaded: cutting)")
         p.end()
@@ -173,7 +177,7 @@ class TrajectoryPlot(QWidget):
         for j in range(6):
             cb = QCheckBox("J{}".format(j + 1))
             cb.setChecked(True)
-            cb.setStyleSheet("color: {}".format(COLOURS[j]))
+            theme.css(cb, "color: {%s}" % COLOURS[j])
             cb.toggled.connect(lambda on, k=j: self._toggle(k, on))
             h.addWidget(cb)
             self.toggles.append(cb)

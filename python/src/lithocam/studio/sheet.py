@@ -9,7 +9,9 @@ the sourced cutting data); for a step the expander does not run through its mill
 step's or the tool's own values, and "-" when neither sets one. Path lengths are of the CL path for milling steps and
 of the robot's tool point for the others. The time adds every move at its own feed, rapids at the station's rapid
 speed (Station.rapid_speed), and the dwells: an estimate with no acceleration, no tool changes and no table turns.
-Nothing here is a cutting value of its own.
+On a UR cell the joint moves (movej) between steps get a time from the controller's trapezoidal time law at the
+posted a and v (joint_move_seconds, lithocam.timelaw), listed under the table. Nothing here is a cutting value of
+its own.
 """
 from __future__ import annotations
 
@@ -29,6 +31,30 @@ def _fmt_time(s: Optional[float]) -> str:
 
 def _num(v, digits=0) -> str:
     return "-" if not v else ("{:.%df}" % digits).format(float(v))
+
+
+def joint_move_seconds(records, joint_speed_max: float = 1.0, joint_accel: float = 1.0, law: str = "movej"):
+    """(count, seconds) of the joint moves (movej) of post records, each from the previous motion's joints, at the
+    speeds the URScript writer posts (lithocam.post: v = joint_speed_max x 0.5 or x the step's / speed record's
+    fraction, a = joint_accel). law 'movej': the controller's trapezoid on the leading joint (lithocam.timelaw);
+    'quintic': a quintic with those limits on every joint. Blends and the first move (from an unknown start) are
+    not counted."""
+    from .. import timelaw
+    vj = joint_speed_max * 0.5
+    prev, n, secs = None, 0, 0.0
+    for r in records:
+        d = r.data
+        if r.kind == "speed" and d.get("joint"):
+            vj = joint_speed_max * float(d["joint"])
+        elif r.kind in ("movej", "movel") and d.get("q") is not None:
+            q = np.asarray(d["q"], dtype=float)
+            if r.kind == "movej" and prev is not None and len(prev) == len(q):
+                v = joint_speed_max * float(d["vj"]) if d.get("vj") else vj
+                secs += timelaw.movej_time(prev, q, v, joint_accel) if law == "movej" else \
+                    timelaw.quintic_time(prev, q, v, joint_accel)
+                n += 1
+            prev = q
+    return n, secs
 
 
 def step_rows(station, expansion, program=None, tools: Optional[Dict[str, object]] = None, run=None) -> List[dict]:
@@ -124,6 +150,13 @@ def setup_sheet(station, expansion, program=None, tools: Optional[Dict[str, obje
     if with_vol:
         total.append("{:.0f}".format(tv))
     out.append("| " + " | ".join(total) + " |")
+    recs = getattr(expansion, "records", None) or []
+    if str(station.robot).startswith("ur"):          # URScript movej semantics (a and v of the leading joint)
+        n_j, t_j = joint_move_seconds(recs)
+        if n_j:
+            out += ["", "Joint moves (movej): {} moves, {} with the controller's trapezoid on the leading joint "
+                    "(lithocam.timelaw; posted a and v, no blends). Program with them: {}.".format(
+                        n_j, _fmt_time(t_j), _fmt_time(ts + t_j))]
     if getattr(expansion, "errors", None):
         out += ["", "Errors in the program (it is not posted until they are fixed):"] + ["- " + e for e in expansion.errors]
     out += ["", "Times are estimates: every move at its own feed, rapids at the station's rapid speed, plus dwells. "

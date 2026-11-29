@@ -1,13 +1,19 @@
 # Copyright 2026 The lithocam authors. SPDX-License-Identifier: Apache-2.0
 """Write the URDF, SRDF and kinematics-plugin files for the lithocam robot cells.
 
-    python cells/make_cells.py
+    python cells/make_cells.py            (needs the tesseract-robotics wheel: the collision exclusions are sampled)
+
+Writes the URDF and kinematics files, then samples the self-collision exclusions of each cell and writes its SRDF
+(see SELF_COLLISION below). The sampling is seeded, so the files are the same on every run.
 
 Robots
 - UR10e: kinematics from Universal Robots' published DH parameters (d1 0.1807, a2 -0.6127, a3 -0.57155,
-  d4 0.17415, d5 0.11985, d6 0.11655), in the joint-frame layout of the ROS ur_description.
-- KUKA KR120 R2500 PRO: joint origins, axes and limits from ROS-Industrial kuka_experimental
-  (kuka_kr120_support/urdf/kr120r2500pro_macro.xacro, BSD).
+  d4 0.17415, d5 0.11985, d6 0.11655), in the joint-frame layout of the ROS ur_description. Ranges and speeds: see
+  ur10e_body.
+- KUKA KR120 R2500 PRO: joint origins and axes from ROS-Industrial kuka_experimental
+  (kuka_kr120_support/urdf/kr120r2500pro_macro.xacro, BSD). Its axis ranges and speeds are NOT taken from there:
+  that file carries another model's values (the KR 16-2 row of the KUKA table, every range and speed). Ours are
+  the KUKA axis data of the KR 120 R2500 pro (KR_LIMITS below).
 - ABB IRB 6700-200/2.60: joint origins, axes, limits and meshes from ROS-Industrial abb
   (abb_irb6700_support/urdf/irb6700_200_260_macro.xacro, Apache-2.0).
 
@@ -17,13 +23,21 @@ and gross collision checks, not for clearance work near the robot; swap in the v
 Cells (each arm on a fixed base, with its diamond-wire bow on tool0)
 - ur10e, kr120, kr480_r3330_mt, kr500_r2830_mt, irb6700
 
+cells/maker_data.json (MAKER_DATA below) names the maker document behind each cell's ranges and speeds. A cell file
+is for one robot variant only.
+
 The turntable is not in these files: its place is the station's work frame, so it is added at run time. With the
 table driven as a coordinated external axis E1 (KUKA, ABB) lithocam.robot.Cell.add_rotary_table puts it into the
 Tesseract scene graph as a revolute joint `turntable_e1` about world z, carrying the table top and the part
 (lithocam.studio.planner.CellBackend); otherwise the part is a fixed obstacle turned per setup. A UR10e has no
 external axis.
 """
+import argparse
 import math
+import re
+import shutil
+import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -104,6 +118,11 @@ def ur10e_body(prefix=""):
         s += link(p + n, mesh(*UR_MESH[n]))
     s += link(p + "tool0")
     lim = math.radians(360)
+    # Ranges and speeds: UR10e User Manual, PolyScope 5, 711-039-00 (Software 5.26, Document 10.17.215), section 3.1,
+    # printed p. 18: '+-360 deg for all joints except Elbow +-160 deg'; base and shoulder 120 deg/s, all other
+    # joints 180 deg/s. The owner chose the elbow +-160 deg on 2026-11-25. The UR10e data sheet (Nov 2026) and the
+    # PolyScope X manual 718-688-00 (p. 16) give the elbow +-360 deg; a controller on PolyScope X may allow more.
+    elbow = math.radians(160)
     # base_link is turned 180 degrees about z from the DH base, as base_link -> base_link_inertia in the ROS 2
     # ur_description; with it Tesseract's analytic UR solver matches KDL on most poses (see robot.py: every IK
     # solution is checked against forward kinematics anyway)
@@ -112,7 +131,7 @@ def ur10e_body(prefix=""):
     s += joint(p + "shoulder_lift_joint", "revolute", p + "shoulder_link", p + "upper_arm_link",
                rpy="{} 0 0".format(PI / 2), axis="0 0 1", lo=-lim, hi=lim, vel=math.radians(120))
     s += joint(p + "elbow_joint", "revolute", p + "upper_arm_link", p + "forearm_link", "{} 0 0".format(a2),
-               axis="0 0 1", lo=-PI, hi=PI, vel=math.radians(180))
+               axis="0 0 1", lo=-elbow, hi=elbow, vel=math.radians(180))
     s += joint(p + "wrist_1_joint", "revolute", p + "forearm_link", p + "wrist_1_link", "{} 0 {}".format(a3, d4),
                axis="0 0 1", lo=-lim, hi=lim, vel=math.radians(180))
     s += joint(p + "wrist_2_joint", "revolute", p + "wrist_1_link", p + "wrist_2_link", "0 {} 0".format(-d5),
@@ -127,8 +146,16 @@ UR_LINKS = ["base_link", "shoulder_link", "upper_arm_link", "forearm_link", "wri
             "wrist_3_link"]
 
 # ---------------------------------------------------------------- KR120 R2500 PRO
-KR_LIMITS = [(-185, 185, 156), (-155, 35, 156), (-130, 154, 156), (-350, 350, 330), (-130, 130, 330),
-             (-350, 350, 615)]
+# Axis ranges (deg) and speeds with rated payload (deg/s) of the KR 120 R2500 pro, standard floor version: KUKA
+# Robotik Typenuebersicht, axis data table, RR/DE/10/0416, edition April 2016, PDF page 3, column 21 'KR QUANTEC
+# pro', first row (120 kg, 2496 mm): A1 +-185, A2 -5/-140, A3 +155/-120, A4 +-350, A5 +-125, A6 +-350 deg;
+# 136, 130, 120, 292, 258, 284 deg/s. (Until 2026-11-25 this table held the KR 16-2 values that the upstream
+# kr120r2500pro_macro.xacro carries: A2 -155/+35, A3 -130/+154, A5 +-130; 156, 156, 156, 330, 330, 615 deg/s.)
+# Convention: this URDF uses KUKA's zero and signs. At zero the upper arm (A2 to A3) lies along +x, horizontal, and
+# the forearm continues it; A2 and A3 turn about +y, so a positive angle lowers the arm, and A2 = -90 with A3 = +90
+# is KUKA's upper-arm-vertical, forearm-horizontal pose. The maker's numbers apply directly.
+KR_LIMITS = [(-185, 185, 136), (-140, -5, 130), (-120, 155, 120), (-350, 350, 292), (-125, 125, 258),
+             (-350, 350, 284)]
 
 
 def kr120_body(prefix=""):
@@ -158,16 +185,20 @@ KR_LINKS = ["base_link", "link_1", "link_2", "link_3", "link_4", "link_5", "link
 #   Fig. 4-2, KR 500 R2830:  A1-A2 offset 500, base to A2 1045, A2 to A3 1300, A3 to A4/A5 point 1025,
 #                            A4/A5 point to flange 290, A3-to-wrist offset 55, maximum reach 2826
 #   Fig. 4-27, KR 340 R3330: same except A3 to A4/A5 point 1525, maximum reach 3326
-# Axis ranges (same tables): A1 +-185, A2 +20/-130, A3 +144/-100, A4 +-350, A5 +-120, A6 +-350 degrees; speeds with
-# rated payload A1 90, A2 80, A3 75, A4 90, A5 83, A6 130 deg/s. Maximum reach is measured to the A4/A5
-# intersection (the working-envelope reference point), not to the flange.
-# The MT (machine tool) variants are not in that manual; the same manual and the KUKA product page state the
-# KR 500 R2830 MT has 500 kg and 2826 mm reach and the KR 480 R3330 MT has 480 kg and 3326 mm, the figures of the
-# R2830 and R3330 arms, so the arm dimensions above are used for them. The figure gives the 55 mm offset
+# Maximum reach is measured to the A4/A5 intersection (the working-envelope reference point), not to the flange.
+# The MT (machine tool) variants are not in that manual: it does not mention them. The KUKA product page and the
+# KUKA table RR/DE/10/0416 (April 2016) give the KR 500 R2830 MT 500 kg and 2826 mm and the KR 480 R3330 MT 480 kg
+# and 3326 mm, the reaches of the R2830 and R3330 arms, so the arm dimensions above are used for them.
+# Axis data of the MT arms: KUKA data sheet 'KR 500 MT FORTEC' (KR 500 R2830 MT and KR 480 R3330 MT, page 1, 'Axis
+# data'; no document number printed; file of May 2014, from the KUKA download centre), the same values in KUKA
+# RR/DE/10/0416, PDF page 3, column 31 'KR 500 FORTEC MT': A1 +-185, A2 +20/-130, A3 +144/-100, A4 +-350,
+# A5 +-120, A6 +-350 deg; speeds with rated payload 45, 45, 45, 90, 83, 130 deg/s. The MT arm does NOT have the
+# standard arm's A1 to A3 speeds (90, 80, 75 deg/s in BA KR 500 FORTEC V2); those were used here until 2026-11-25.
+# Convention: KUKA's zero and signs, as the KR120 above. The figure gives the 55 mm offset
 # without a visible sign; its sign (A4/A5 point 55 mm ABOVE the A3 axis in the L pose, opposite to the KR120) is
 # taken from the Q-LAB KR500 link meshes read at run time (tests/test_robomove.py checks it when the clone is
 # present). Link shapes are primitive boxes and cylinders (no public meshes).
-KR_FORTEC_LIMITS = [(-185, 185, 90), (-130, 20, 80), (-100, 144, 75), (-350, 350, 90), (-120, 120, 83),
+KR_FORTEC_LIMITS = [(-185, 185, 45), (-130, 20, 45), (-100, 144, 45), (-350, 350, 90), (-120, 120, 83),
                     (-350, 350, 130)]
 KR_FORTEC = {
     "kr500_r2830_mt": dict(label="KUKA KR 500 R2830 MT", a1=0.500, a2=0.055, c1=1.045, c2=1.300, c3=1.025,
@@ -276,8 +307,12 @@ IRB_OPW = """          class: OPWInvKinFactory
 # ---------------------------------------------------------------- wire-saw tools
 # A U-shaped diamond-wire bow saw on tool0 (tool x = wire direction, tool z = out of the flange). The wire runs
 # along x at z = depth between the bottoms of two pulleys at x = -half and +half; its return run goes back over
-# the beam. Frame, pulleys and drive motor are collision geometry; the cutting wire is not (it is meant to pass
-# through the stone).
+# the beam. Frame, pulleys, drive motor and the cutting run of the wire are collision geometry (2026-11-17). The wire
+# link `wiresaw_wire` is a cylinder on the wire's centre line between the pulley bottoms, WIRE_LINE_RADIUS thick: a
+# line, not a wire size. lithocam.robot.Cell.set_wire_diameter gives it the mounted wire tool's diameter at run time,
+# and Cell.set_wire_tool allows its contact with the part (the cut); against the table, the turntable, the robot and
+# everything else it is checked.
+WIRE_LINE_RADIUS = 0.00005     # m: the centre line (0.1 mm across), replaced by the wire tool's diameter at run time
 WIRE_TOOLS = {
     # UR10e (payload 12.5 kg): light aluminium bow, 440 mm wire span, 80 mm pulleys
     "ur10e": dict(half=0.22, depth=0.25, rp=0.04, beam=0.035, plate=(0.10, 0.10, 0.015), motor=(0.07, 0.07, 0.09)),
@@ -304,6 +339,7 @@ def wire_tool_parts(t):
         ("pulley_a", "cylinder", (rp, w * 0.8), (-h, 0, d - rp), (PI / 2, 0, 0)),
         ("pulley_b", "cylinder", (rp, w * 0.8), (h, 0, d - rp), (PI / 2, 0, 0)),
         ("motor", "box", t["motor"], (-h * 0.5, 0, zb + w / 2 + t["motor"][2] / 2), (0, 0, 0)),
+        ("wire", "cylinder", (WIRE_LINE_RADIUS, 2 * h), (0, 0, d), (0, PI / 2, 0)),   # cylinder z along tool x
     ]
     return parts
 
@@ -324,28 +360,182 @@ def wire_tool_xml(robot_name, parent="tool0"):
 WIRE_TOOL_LINKS = ["wiresaw_" + p[0] for p in wire_tool_parts(WIRE_TOOLS["ur10e"])]
 
 
+# ---------------------------------------------------------------- maker data (cells/maker_data.json)
+# Which maker document stands behind each cell's axis ranges and speeds, checked 2026-11-24 (docs/ROBOT_DATA.md).
+# A cell file is for one variant only: a robot of another variant needs its own ranges and speeds.
+CHECKED = "2026-11-24"
+D_K2016 = dict(title="KUKA Robotik Typenuebersicht / Produktpalette, axis data table (DE)", number="RR/DE/10/0416",
+               revision="Edition April 2016", date="2016-04", url="https://wtp.hoechsmann.com/de/lexikon/pdf/kuk_katalog_2016.pdf",
+               host="KUKA distributor (Hoechsmann)")
+D_KMT = dict(title="KR 500 MT FORTEC data sheet (KR 500 R2830 MT, KR 480 R3330 MT)", number="none printed",
+             revision="none printed", date="2014-05 (file date)", page="page 1, 'Axis data'",
+             url="not recorded (copy from the KUKA download centre, supplied by the owner)")
+D_BA500 = dict(title="KR 500 FORTEC operating instructions (dimensions only)", number="BA KR 500 FORTEC V2",
+               revision="V2", date="2014-04-16", page="section 4, working envelope figures 4-2 and 4-27",
+               url="http://supportwop.com/IntegrationRobot/content/2-Robots/Charges_lourdes(300-1300kg)/Fortec/"
+                   "BA_KR_500_FORTEC_en.pdf")
+D_UR5 = dict(title="UR10e User Manual, PolyScope 5, section 3.1 Technical Specifications UR10e", number="711-039-00",
+             revision="Software Version 5.26, Document Version 10.17.215", date="2026", page="printed p. 18",
+             url="https://www.universal-robots.com/manuals/EN/PDF/SW5_26/user-manual-UR10e-PDF_online/"
+                 "711-039-00_UR10e_User_Manual_en_Global.pdf", host="Universal Robots")
+D_URX = dict(title="UR10e User Manual, PolyScope X, section 3.1 Technical Specifications", number="718-688-00",
+             revision="Software Version 10.15, Document Version 10.20.620", date="2026", page="p. 16",
+             url="https://www.universal-robots.com/manuals/EN/PDF/SW10_15/user-manual-UR10e-PolyX-PDF_online/"
+                 "718-688-00_UR10e_User_Manual_PolyScopeX_en_Global.pdf", host="Universal Robots")
+D_IRB = dict(title="IRB 6700 industrial robot data sheet", number="ROB0252EN", revision="J", date="not recorded",
+             page="axis working range and axis max. speed table, variant 200/2.60",
+             url="not recorded (distributor-hosted copy supplied by the owner, read in the owner's browser on "
+                 "2026-11-24; no copy on disk)")
+MAKER_DATA = {
+    "ur10e": dict(
+        status="verified", variant="UR10e (e-Series)", documents=[D_UR5, D_URX],
+        notes=["elbow_joint +-160 deg: the PolyScope 5 manual 711-039-00 p. 18, chosen by the owner on 2026-11-25 "
+               "(was +-180 until then); the data sheet and the PolyScope X manual give +-360 deg",
+               "other joints +-360 deg; base and shoulder 120 deg/s, other joints 180 deg/s"],
+        cable_options=["the arm is cabled inside; PolyScope 'Joint Limits' (safety settings) sets a position range "
+                       "and a speed per joint, position accuracy 5 deg (711-039-00 p. 118, p. 132); a tool cable "
+                       "outside the arm needs its own allowance"]),
+    "kr120": dict(
+        status="verified", variant="KR 120 R2500 pro (KR QUANTEC pro), standard floor version",
+        documents=[dict(D_K2016, page="PDF page 3, column 21 'KR QUANTEC pro', first row (120 kg)")],
+        notes=["until 2026-11-25 the cell held the KR 16-2 values of the upstream kr120r2500pro_macro.xacro",
+               "ceiling variants have other axis data (table footnote 3); speeds are with rated payload",
+               "the KUKA download centre lists no current KR 120 R2500 pro document (owner, 2026-11-25)"],
+        cable_options=["the table states no energy supply system limits; not known for this cell"]),
+    "kr500_r2830_mt": dict(
+        status="verified", variant="KR 500 R2830 MT (KR 500 FORTEC MT)",
+        documents=[D_KMT, dict(D_K2016, page="PDF page 3, column 31 'KR 500 FORTEC MT', first row"), D_BA500],
+        notes=["A1 to A3 45 deg/s (were 90, 80, 75 deg/s, the standard arm's, until 2026-11-25)",
+               "arm dimensions from BA KR 500 FORTEC V2 (standard KR 500 R2830 arm); the manual does not mention MT"],
+        cable_options=["energy supply systems A1-A3 and A3-A6 exist (BA KR 500 FORTEC V2 section 6); no reduced "
+                       "ranges are stated; not known for the MT"]),
+    "kr480_r3330_mt": dict(
+        status="verified", variant="KR 480 R3330 MT (KR 500 FORTEC MT)",
+        documents=[D_KMT, dict(D_K2016, page="PDF page 3, column 31 'KR 500 FORTEC MT', second row"), D_BA500],
+        notes=["A1 to A3 45 deg/s (were 90, 80, 75 deg/s, the standard arm's, until 2026-11-25)",
+               "arm dimensions from BA KR 500 FORTEC V2 (KR 340 R3330 arm); the manual does not mention MT"],
+        cable_options=["energy supply systems A1-A3 and A3-A6 exist (BA KR 500 FORTEC V2 section 6); no reduced "
+                       "ranges are stated; not known for the MT"]),
+    "irb6700": dict(
+        status="verified", variant="IRB 6700-200/2.60 (other IRB 6700 variants are slower: 100, 90, 90, 170, 120, "
+                                   "190 deg/s)",
+        documents=[D_IRB],
+        notes=["all six ranges and speeds match ROB0252EN Rev. J for the 200/2.60; no change",
+               "axis 1 +-220 deg and axis 6 up to +-93.7 revolutions are options, not used"],
+        cable_options=["integrated dress pack option: axis 5 +-120 deg, axis 6 +-220 deg (bare +-130, +-360)"]),
+}
+
+
+def maker_data_json(cells_xml):
+    """cells/maker_data.json: per cell, the maker record plus the joint limits as written to its URDF."""
+    import json
+    out = {"schema": "lithocam.cell_maker_data/1", "date_checked": CHECKED, "cells": {}}
+    for name, text in cells_xml.items():
+        joints = []
+        for m in re.finditer(r'<joint name="([^"]+)" type="revolute">.*?<limit effort="0" lower="([^"]+)" '
+                             r'upper="([^"]+)" velocity="([^"]+)"/>', text):
+            joints.append(dict(name=m.group(1), lower=float(m.group(2)), upper=float(m.group(3)),
+                               velocity=float(m.group(4))))
+        rec = dict(MAKER_DATA[name], date_checked=CHECKED, joint_limits=joints)
+        out["cells"][name] = rec
+    return json.dumps(out, indent=1, ensure_ascii=False) + "\n"
+
+
 def urdf(name, body):
     return ('<?xml version="1.0"?>\n<robot name="{}" xmlns:tesseract="https://github.com/tesseract-robotics/tesseract"'
             ' tesseract:make_convex="true">\n  <link name="world"/>\n{}</robot>\n').format(name, body)
 
 
-def disable(links, extra=()):
-    s = ""
-    pairs = set()
-    for i in range(len(links)):
-        for j in range(i + 1, min(i + 3, len(links))):
-            pairs.add((links[i], links[j]))
-    pairs |= set(extra)
-    for a, b in sorted(pairs):
-        s += '  <disable_collisions link1="{}" link2="{}" reason="Adjacent"/>\n'.format(a, b)
-    return s
+# ---------------------------------------------------------------- self-collision exclusions (SELF_COLLISION)
+# 2026-11-17, approved by the owner: exclusions by sampling instead of the fixed rule "every pair up to two links
+# apart". The convention follows the MoveIt Setup Assistant's collision matrix (random robot positions, 10,000 by
+# default; pairs always in collision, never in collision, or adjacent are disabled), with deliberate differences
+# under lithocam's rule "no contact, ever":
+#   - Adjacent: links joined by a joint, and the bow's parts with each other and with the link the flange is on (one
+#     bolted body), stay excluded.
+#   - Sampled: only the pairs the old rule excluded are candidates (links two apart in the arm, the bow's parts with
+#     the link before the last). A candidate that meets in no sample of SAMPLES is excluded with reason "Never"; one
+#     that meets in any sample is checked. Pairs three or more apart are always checked: excluding a pair never seen
+#     in contact saves time, but a pose the samples missed could still meet.
+#   - A candidate that meets in every sample is NOT excluded: that is a hull too fat for its link, to be fixed in
+#     the hull, not hidden. main() lists such pairs.
+# Samples: uniform within the URDF joint limits, numpy default_rng(SEED), in an oracle copy of the cell without
+# exclusions (Tesseract's convex hulls, as the planner checks them).
+SAMPLES = 10000
+SEED = 20261117
 
 
-def srdf(name, group_xml, plugins_file, links, extra_disable=()):
+def candidate_pairs(links, extra=()):
+    """(adjacent pairs, candidate pairs) of the arm chain `links` (in order) plus the extra tool candidates."""
+    adj = {tuple(sorted((links[i], links[i + 1]))) for i in range(len(links) - 1)}
+    cand = {tuple(sorted((links[i], links[i + 2]))) for i in range(len(links) - 2)}
+    return adj, cand | {tuple(sorted(p)) for p in extra}
+
+
+def sample_contacts(name, out_dir, pairs, samples=SAMPLES, seed=SEED):
+    """{pair: samples in contact} for `pairs`, from an oracle copy of the cell (the URDF as written, an SRDF with no
+    exclusions) in a temporary folder. Needs tesseract-robotics and lithocam (python/src of this repository)."""
+    src = str(HERE.parent / "python" / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    import numpy as np
+    from lithocam.robot import Cell
+    from tesseract_robotics.tesseract_collision import (ContactRequest, ContactResultMap, ContactResultVector,
+                                                        ContactTestType_ALL)
+    tmp = Path(tempfile.mkdtemp(prefix="lithocam_cells_"))
+    try:
+        shutil.copy(out_dir / (name + ".urdf"), tmp / (name + ".urdf"))
+        text = (out_dir / (name + ".srdf")).read_text(encoding="utf-8")
+        (tmp / (name + ".srdf")).write_text(re.sub(r"\s*<disable_collisions[^>]*/>", "", text), encoding="utf-8")
+        c = Cell(name, cells_dir=tmp)
+        c.in_collision(np.zeros(len(c.joint_names)))
+        mgr = c.env.getDiscreteContactManager()
+        mgr.setActiveCollisionObjects(c.env.getActiveLinkNames())
+        rng = np.random.default_rng(seed)
+        lim = c.limits
+        Q = lim[:, 0] + rng.random((samples, len(lim))) * (lim[:, 1] - lim[:, 0])
+        hits = {p: 0 for p in pairs}
+        for q in Q:
+            c._solver.setState(c.joint_names, q)
+            st = c._solver.getState()                      # kept alive while its transforms are used
+            mgr.setCollisionObjectsTransform(st.link_transforms)
+            res = ContactResultMap()
+            mgr.contactTest(res, ContactRequest(ContactTestType_ALL))
+            vec = ContactResultVector()
+            res.flattenMoveResults(vec)
+            seen = {tuple(sorted((str(vec[i].link_names[0]), str(vec[i].link_names[1])))) for i in range(len(vec))}
+            for p in seen & set(hits):
+                hits[p] += 1
+        return hits
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def srdf(name, group_xml, plugins_file, rows=""):
     return ('<?xml version="1.0"?>\n<robot name="{}">\n{}'
             '  <kinematics_plugin_config filename="package://cells/{}"/>\n'
             '  <contact_managers_plugin_config filename="package://cells/contact_manager_plugins.yaml"/>\n'
-            '{}</robot>\n').format(name, group_xml, plugins_file, disable(links, extra_disable))
+            '{}</robot>\n').format(name, group_xml, plugins_file, rows)
+
+
+def write_srdf(name, out_dir, group_xml, plugins_file, links, tool, samples=SAMPLES, seed=SEED):
+    """Sample the candidates and write the cell's SRDF. `tool` = (rigid pairs, candidate pairs) of tool_pairs.
+    Returns {candidate pair: samples in contact}."""
+    tool_rigid, tool_cand = tool
+    adj, cand = candidate_pairs(links, tool_cand)
+    fixed = adj | {tuple(sorted(p)) for p in tool_rigid}
+    (out_dir / (name + ".srdf")).write_text(srdf(name, group_xml, plugins_file), encoding="utf-8")
+    hits = sample_contacts(name, out_dir, sorted(cand - fixed), samples, seed)
+    rows = ("  <!-- self-collision exclusions (cells/make_cells.py SELF_COLLISION): adjacent links and the bolted bow "
+            "are Adjacent; candidates sampled {} times (numpy default_rng({})) are excluded only when they never met "
+            "-->\n").format(samples, seed)
+    for a, b in sorted(fixed):
+        rows += '  <disable_collisions link1="{}" link2="{}" reason="Adjacent"/>\n'.format(a, b)
+    for (a, b), n in sorted(hits.items()):
+        if n == 0:
+            rows += '  <disable_collisions link1="{}" link2="{}" reason="Never"/>\n'.format(a, b)
+    (out_dir / (name + ".srdf")).write_text(srdf(name, group_xml, plugins_file, rows), encoding="utf-8")
+    return hits
 
 
 UR_PLUGINS = """kinematic_plugins:
@@ -430,51 +620,61 @@ CONTACT = """contact_manager_plugins:
 """
 
 
-def tool_disable(last_link, wrist_links):
-    """The bow is bolted to the last link: no checks between its parts, nor between it and the wrist links it is
-    mounted on. Every other robot link, and every obstacle, is checked against it."""
-    pairs = set()
+def tool_pairs(last_link, wrist_link):
+    """(rigid, candidates) of the bow: its parts with each other and with the last link are one bolted body
+    (excluded); its parts with the link before the last are sampled candidates."""
+    rigid, cand = set(), set()
     for a in WIRE_TOOL_LINKS:
-        for w in wrist_links + [last_link]:
-            pairs.add((w, a))
+        rigid.add((last_link, a))
+        cand.add((wrist_link, a))
         for b in WIRE_TOOL_LINKS:
             if a < b:
-                pairs.add((a, b))
-    return pairs
+                rigid.add((a, b))
+    return rigid, cand
 
 
-def main():
-    (HERE / "contact_manager_plugins.yaml").write_text(CONTACT, encoding="utf-8")
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--out", default=str(HERE), help="folder to write the cell files to (default: cells/)")
+    ap.add_argument("--samples", type=int, default=SAMPLES, help="self-collision samples per cell")
+    a = ap.parse_args(argv)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "contact_manager_plugins.yaml").write_text(CONTACT, encoding="utf-8")
+    group = '  <group name="manipulator"><chain base_link="base_link" tip_link="tool0"/></group>\n'
+    cells = []
     # UR10e with its wire-saw bow
-    (HERE / "ur10e.urdf").write_text(urdf("ur10e", joint("world-base", "fixed", "world", "base_link") +
-                                          ur10e_body() + wire_tool_xml("ur10e")), encoding="utf-8")
-    (HERE / "ur10e_plugins.yaml").write_text(UR_PLUGINS, encoding="utf-8")
-    (HERE / "ur10e.srdf").write_text(srdf("ur10e", '  <group name="manipulator"><chain base_link="base_link" '
-                                          'tip_link="tool0"/></group>\n', "ur10e_plugins.yaml", UR_LINKS,
-                                          tool_disable("wrist_3_link", ["wrist_2_link"])), encoding="utf-8")
+    (out / "ur10e.urdf").write_text(urdf("ur10e", joint("world-base", "fixed", "world", "base_link") +
+                                         ur10e_body() + wire_tool_xml("ur10e")), encoding="utf-8")
+    (out / "ur10e_plugins.yaml").write_text(UR_PLUGINS, encoding="utf-8")
+    cells.append(("ur10e", "ur10e_plugins.yaml", UR_LINKS, tool_pairs("wrist_3_link", "wrist_2_link")))
     # KR120 with its wire-saw bow
-    (HERE / "kr120.urdf").write_text(urdf("kr120", joint("world-base", "fixed", "world", "base_link") +
-                                          kr120_body() + wire_tool_xml("kr120")), encoding="utf-8")
-    (HERE / "kr120_plugins.yaml").write_text(KR_PLUGINS, encoding="utf-8")
-    (HERE / "kr120.srdf").write_text(srdf("kr120", '  <group name="manipulator"><chain base_link="base_link" '
-                                          'tip_link="tool0"/></group>\n', "kr120_plugins.yaml", KR_LINKS,
-                                          tool_disable("link_6", ["link_5"])), encoding="utf-8")
+    (out / "kr120.urdf").write_text(urdf("kr120", joint("world-base", "fixed", "world", "base_link") +
+                                         kr120_body() + wire_tool_xml("kr120")), encoding="utf-8")
+    (out / "kr120_plugins.yaml").write_text(KR_PLUGINS, encoding="utf-8")
+    cells.append(("kr120", "kr120_plugins.yaml", KR_LINKS, tool_pairs("link_6", "link_5")))
     # KR 480 R3330 MT and KR 500 R2830 MT with the same bow
     for name, p_ in KR_FORTEC.items():
-        (HERE / (name + ".urdf")).write_text(urdf(name, joint("world-base", "fixed", "world", "base_link") +
-                                                  fortec_body(p_) + wire_tool_xml(name)), encoding="utf-8")
-        (HERE / (name + "_plugins.yaml")).write_text(fortec_plugins(p_), encoding="utf-8")
-        (HERE / (name + ".srdf")).write_text(srdf(name, '  <group name="manipulator"><chain base_link="base_link" '
-                                                  'tip_link="tool0"/></group>\n', name + "_plugins.yaml", KR_LINKS,
-                                                  tool_disable("link_6", ["link_5"])), encoding="utf-8")
+        (out / (name + ".urdf")).write_text(urdf(name, joint("world-base", "fixed", "world", "base_link") +
+                                                 fortec_body(p_) + wire_tool_xml(name)), encoding="utf-8")
+        (out / (name + "_plugins.yaml")).write_text(fortec_plugins(p_), encoding="utf-8")
+        cells.append((name, name + "_plugins.yaml", KR_LINKS, tool_pairs("link_6", "link_5")))
     # ABB IRB 6700-200/2.60 with the same bow
-    (HERE / "irb6700.urdf").write_text(urdf("irb6700", joint("world-base", "fixed", "world", "base_link") +
-                                            irb6700_body() + wire_tool_xml("irb6700")), encoding="utf-8")
-    (HERE / "irb6700_plugins.yaml").write_text(IRB_PLUGINS, encoding="utf-8")
-    (HERE / "irb6700.srdf").write_text(srdf("irb6700", '  <group name="manipulator"><chain base_link="base_link" '
-                                            'tip_link="tool0"/></group>\n', "irb6700_plugins.yaml", KR_LINKS,
-                                            tool_disable("link_6", ["link_5"])), encoding="utf-8")
-    print("wrote", sorted(p.name for p in HERE.iterdir() if p.suffix in (".urdf", ".srdf", ".yaml")))
+    (out / "irb6700.urdf").write_text(urdf("irb6700", joint("world-base", "fixed", "world", "base_link") +
+                                           irb6700_body() + wire_tool_xml("irb6700")), encoding="utf-8")
+    (out / "irb6700_plugins.yaml").write_text(IRB_PLUGINS, encoding="utf-8")
+    cells.append(("irb6700", "irb6700_plugins.yaml", KR_LINKS, tool_pairs("link_6", "link_5")))
+    (out / "maker_data.json").write_text(maker_data_json(
+        {n: (out / (n + ".urdf")).read_text(encoding="utf-8") for n, *_ in cells}), encoding="utf-8")
+    for name, plugins, links, tool in cells:
+        hits = write_srdf(name, out, group, plugins, links, tool, a.samples)
+        met = {p: n for p, n in hits.items() if n}
+        print("{}: {} candidates, {} met (checked), {} never met (excluded)".format(
+            name, len(hits), len(met), len(hits) - len(met)))
+        for (x, y), n in sorted(met.items()):
+            flag = "  ALWAYS: a hull too fat for its link, checked, fix the hull" if n == a.samples else ""
+            print("   {}-{}: {} of {}{}".format(x, y, n, a.samples, flag))
+    print("wrote", sorted(p.name for p in out.iterdir() if p.suffix in (".urdf", ".srdf", ".yaml")))
 
 
 if __name__ == "__main__":

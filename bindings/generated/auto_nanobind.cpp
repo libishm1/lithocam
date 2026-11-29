@@ -25,6 +25,7 @@
 #include "lithocam/pathdrop.hpp"
 #include "lithocam/zmap.hpp"
 #include "lithocam/tools.hpp"
+#include "lithocam/registration.hpp"
 #include "lithocam/scallop.hpp"
 using namespace lithocam;
 
@@ -197,6 +198,72 @@ NB_MODULE(_lithocam, m) {
     nb::class_<lithocam::ToolLibrary>(m, "ToolLibrary")
         .def(nb::init<>())
         .def_rw("tools", &lithocam::ToolLibrary::tools);
+    nb::class_<lithocam::NNHit>(m, "NNHit")
+        .def(nb::init<>())
+        .def_rw("index", &lithocam::NNHit::index)
+        .def_rw("d2", &lithocam::NNHit::d2);
+    nb::class_<lithocam::NNResult>(m, "NNResult")
+        .def(nb::init<>())
+        .def_rw("index", &lithocam::NNResult::index)
+        .def_rw("distance", &lithocam::NNResult::distance);
+    nb::class_<lithocam::GridNN>(m, "GridNN")
+        .def(nb::init<std::vector<double, std::allocator<double>>, double>())
+        .def("size", &lithocam::GridNN::size)
+        .def("cell", &lithocam::GridNN::cell)
+        .def("levels", &lithocam::GridNN::levels)
+        .def("points", &lithocam::GridNN::points)
+        .def("nearest", &lithocam::GridNN::nearest, nb::arg("x"), nb::arg("y"), nb::arg("z"))
+        .def("knn", &lithocam::GridNN::knn, nb::arg("x"), nb::arg("y"), nb::arg("z"), nb::arg("k"));
+    nb::class_<lithocam::SurfaceDistances>(m, "SurfaceDistances")
+        .def(nb::init<>())
+        .def_rw("signed_distance", &lithocam::SurfaceDistances::signed_distance)
+        .def_rw("unsigned_distance", &lithocam::SurfaceDistances::unsigned_distance)
+        .def_rw("index", &lithocam::SurfaceDistances::index);
+    nb::class_<lithocam::DeviationStats>(m, "DeviationStats")
+        .def(nb::init<>())
+        .def_rw("max", &lithocam::DeviationStats::max)
+        .def_rw("mean", &lithocam::DeviationStats::mean)
+        .def_rw("rms", &lithocam::DeviationStats::rms)
+        .def_rw("p95", &lithocam::DeviationStats::p95)
+        .def_rw("p99", &lithocam::DeviationStats::p99)
+        .def_rw("max_above", &lithocam::DeviationStats::max_above)
+        .def_rw("max_below", &lithocam::DeviationStats::max_below)
+        .def_rw("n", &lithocam::DeviationStats::n);
+    nb::class_<lithocam::HausdorffResult>(m, "HausdorffResult")
+        .def(nb::init<>())
+        .def_rw("a_to_b", &lithocam::HausdorffResult::a_to_b)
+        .def_rw("b_to_a", &lithocam::HausdorffResult::b_to_a)
+        .def_rw("hausdorff", &lithocam::HausdorffResult::hausdorff)
+        .def_rw("signed_a_to_b", &lithocam::HausdorffResult::signed_a_to_b)
+        .def_rw("signed_b_to_a", &lithocam::HausdorffResult::signed_b_to_a);
+    nb::class_<lithocam::IcpParams>(m, "IcpParams")
+        .def(nb::init<>())
+        .def_rw("max_iterations", &lithocam::IcpParams::max_iterations)
+        .def_rw("trim_fraction", &lithocam::IcpParams::trim_fraction)
+        .def_rw("max_points", &lithocam::IcpParams::max_points)
+        .def_rw("point_to_plane", &lithocam::IcpParams::point_to_plane)
+        .def_rw("translation_tol", &lithocam::IcpParams::translation_tol)
+        .def_rw("rotation_tol_deg", &lithocam::IcpParams::rotation_tol_deg)
+        .def_rw("multiscale", &lithocam::IcpParams::multiscale)
+        .def_rw("prealign", &lithocam::IcpParams::prealign);
+    nb::class_<lithocam::IcpResult>(m, "IcpResult")
+        .def(nb::init<>())
+        .def_rw("transform", &lithocam::IcpResult::transform)
+        .def_rw("rms_before", &lithocam::IcpResult::rms_before)
+        .def_rw("rms_after", &lithocam::IcpResult::rms_after)
+        .def_rw("iterations", &lithocam::IcpResult::iterations)
+        .def_rw("converged", &lithocam::IcpResult::converged)
+        .def_rw("pairs", &lithocam::IcpResult::pairs)
+        .def_rw("translation", &lithocam::IcpResult::translation)
+        .def_rw("rotation_deg", &lithocam::IcpResult::rotation_deg)
+        .def_rw("diagnostics", &lithocam::IcpResult::diagnostics)
+        .def_rw("history", &lithocam::IcpResult::history);
+    nb::class_<lithocam::CoarseResult>(m, "CoarseResult")
+        .def(nb::init<>())
+        .def_rw("transform", &lithocam::CoarseResult::transform)
+        .def_rw("score", &lithocam::CoarseResult::score)
+        .def_rw("candidate", &lithocam::CoarseResult::candidate)
+        .def_rw("candidates", &lithocam::CoarseResult::candidates);
     m.def("scallop_height", &lithocam::scallop_height, "Scallop height of a ball (radius R) at stepover s", nb::arg("tool_radius"), nb::arg("stepover"));
     m.def("max_stepover", &lithocam::max_stepover, "Largest stepover keeping the scallop at or below h", nb::arg("tool_radius"), nb::arg("scallop_limit"));
     m.def("signed_distance_convex", &lithocam::signed_distance_convex, "Signed distance to a convex CCW polygon (positive outside)", nb::arg("poly_ccw"), nb::arg("p"));
@@ -241,4 +308,24 @@ NB_MODULE(_lithocam, m) {
     m.def("read_tool_library", &lithocam::read_tool_library, "Read a CSV tool library file", nb::arg("path"));
     m.def("write_tool_library", &lithocam::write_tool_library, "Write a CSV tool library file", nb::arg("lib"), nb::arg("path"));
     m.def("stone_tool_library", &lithocam::stone_tool_library, "Stone tools from the tooling survey");
+    m.def("identity4", &lithocam::identity4, "4x4 identity (row-major)");
+    m.def("rigid_from_rotvec", &lithocam::rigid_from_rotvec, "Rigid transform from a rotation vector (rad) and a translation", nb::arg("rx"), nb::arg("ry"), nb::arg("rz"), nb::arg("tx"), nb::arg("ty"), nb::arg("tz"));
+    m.def("compose", &lithocam::compose, "Product a * b of two 4x4 transforms (b first)", nb::arg("a"), nb::arg("b"));
+    m.def("inverse_rigid", &lithocam::inverse_rigid, "Inverse of a rigid transform", nb::arg("t"));
+    m.def("rotation_angle_deg", &lithocam::rotation_angle_deg, "Rotation angle of a transform, degrees", nb::arg("t"));
+    m.def("translation_norm", &lithocam::translation_norm, "Length of a transform's translation", nb::arg("t"));
+    m.def("transform_points", &lithocam::transform_points, "Apply a transform to flat xyz points", nb::arg("t"), nb::arg("points"));
+    m.def("transform_normals", &lithocam::transform_normals, "Rotate flat xyz normals", nb::arg("t"), nb::arg("normals"));
+    m.def("nearest_all", &lithocam::nearest_all, "Exact nearest grid point and distance per query", nb::arg("grid"), nb::arg("queries"));
+    m.def("brute_force_nearest", &lithocam::brute_force_nearest, "Nearest point by brute force (test oracle)", nb::arg("points"), nb::arg("queries"));
+    m.def("estimate_normals", &lithocam::estimate_normals, "PCA normals of k neighbours, oriented to a viewpoint or by propagation", nb::arg("points"), nb::arg("k"), nb::arg("viewpoint"));
+    m.def("mesh_vertex_normals", &lithocam::mesh_vertex_normals, "Area-weighted unit vertex normals of a triangle mesh", nb::arg("vertices"), nb::arg("triangles"));
+    m.def("voxel_downsample", &lithocam::voxel_downsample, "Voxel-centroid downsample of flat xyz points", nb::arg("points"), nb::arg("voxel"));
+    m.def("median_center", &lithocam::median_center, "Per-axis median centre", nb::arg("points"));
+    m.def("surface_distances", &lithocam::surface_distances, "Signed and unsigned point-to-plane distances to a sampled surface", nb::arg("points"), nb::arg("target"), nb::arg("target_normals"), nb::arg("plane"));
+    m.def("deviation_stats", &lithocam::deviation_stats, "Max, mean, RMS, p95, p99, max above and below", nb::arg("unsigned_distance"), nb::arg("signed_distance"));
+    m.def("hausdorff", &lithocam::hausdorff, "Directed distances both ways and the Hausdorff distance (A result, B design)", nb::arg("a"), nb::arg("a_normals"), nb::arg("b"), nb::arg("b_normals"));
+    m.def("icp", &lithocam::icp, "Trimmed point-to-plane (or point-to-point) ICP of source onto target", nb::arg("source"), nb::arg("target"), nb::arg("target_normals"), nb::arg("initial"), nb::arg("params"));
+    m.def("coarse_align", &lithocam::coarse_align, "PCA frames x 24 axis permutations, best after a short ICP", nb::arg("source"), nb::arg("target"), nb::arg("target_normals"), nb::arg("iterations"), nb::arg("samples"));
+    m.def("kabsch", &lithocam::kabsch, "Least-squares rigid motion of 3+ point pairs", nb::arg("from"), nb::arg("to"));
 }

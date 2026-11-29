@@ -1,0 +1,1911 @@
+{
+ "title": "Statue on a turntable, UR10e, indexed table (sandstone)",
+ "robot": "ur10e",
+ "work_xyz": [
+  0.75,
+  0.0,
+  0.0
+ ],
+ "work_rpy": [
+  0.0,
+  0.0,
+  0.0
+ ],
+ "part_path": "${LITHOCAM_DATA}/si_washington/statue_ur10e.stl",
+ "stock": {
+  "xmin": -169.77947998046875,
+  "xmax": 169.77947998046875,
+  "ymin": -205.47409057617188,
+  "ymax": 205.4193115234375,
+  "zmin": 0.0,
+  "zmax": 558.0
+ },
+ "tool_library": "../data/statue_tools.csv",
+ "tool_length": 0.0,
+ "spindle": "cm_pds",
+ "material": "sandstone",
+ "robot_factor": 1.0,
+ "turntable": {
+  "diameter": 0.5251,
+  "height": 0.04,
+  "driven": "io",
+  "io": {
+   "angle": {
+    "register": 0,
+    "type": "float"
+   },
+   "request": [
+    {
+     "do": 4,
+     "value": true
+    }
+   ],
+   "done": {
+    "di": 4,
+    "value": true
+   },
+   "release": [
+    {
+     "do": 4,
+     "value": false
+    }
+   ],
+   "note": "PLACEHOLDER: request output, done input and angle register; set for your cell"
+  }
+ },
+ "cell_io": "default",
+ "ruled_path": "${LITHOCAM_DATA}/si_washington/statue_cuts_ur10e.json",
+ "programs": [
+  {
+   "name": "WireBlank",
+   "steps": [
+    {
+     "kind": "comment",
+     "params": {
+      "text": "Diamond wire: side and front silhouettes of the statue, + 4 mm"
+     },
+     "label": ""
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "WIRE7"
+     },
+     "label": ""
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0,
+      "tilt": 0.0
+     },
+     "label": "Turntable setup"
+    },
+    {
+     "kind": "wire_ruled",
+     "params": {
+      "faces": "all",
+      "max_step_deg": 30.0,
+      "feed": 60.0,
+      "rolls": "-60,-30,0,30,60",
+      "table_window_deg": 20.0,
+      "table_step_deg": 10.0
+     },
+     "label": "Wire: side and front profiles (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    }
+   ]
+  },
+  {
+   "name": "Rough",
+   "steps": [
+    {
+     "kind": "comment",
+     "params": {
+      "text": "Feeds and spindle speeds are EXAMPLE values"
+     },
+     "label": ""
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "R10"
+     },
+     "label": ""
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 210.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 1: table 210 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "tool": "R10",
+      "setups": "210,30; 0,50; 270,50; 90,70; 180,70; 330,70; 30,90; 240,90; 300,90",
+      "index": 0,
+      "stepdown": 10.0,
+      "stepover": 8.0,
+      "allowance": 1.5,
+      "feed": 1200.0,
+      "rpm": 9000.0,
+      "stock_cell": 3.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_ur10e_wire_blank.stl"
+     },
+     "label": "Rough R10 setup 1 (table 210, tilt 30) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 2: table 0 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "tool": "R10",
+      "setups": "210,30; 0,50; 270,50; 90,70; 180,70; 330,70; 30,90; 240,90; 300,90",
+      "index": 1,
+      "stepdown": 10.0,
+      "stepover": 8.0,
+      "allowance": 1.5,
+      "feed": 1200.0,
+      "rpm": 9000.0,
+      "stock_cell": 3.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_ur10e_wire_blank.stl"
+     },
+     "label": "Rough R10 setup 2 (table 0, tilt 50) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 270.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 3: table 270 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "tool": "R10",
+      "setups": "210,30; 0,50; 270,50; 90,70; 180,70; 330,70; 30,90; 240,90; 300,90",
+      "index": 2,
+      "stepdown": 10.0,
+      "stepover": 8.0,
+      "allowance": 1.5,
+      "feed": 1200.0,
+      "rpm": 9000.0,
+      "stock_cell": 3.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_ur10e_wire_blank.stl"
+     },
+     "label": "Rough R10 setup 3 (table 270, tilt 50) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 90.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 4: table 90 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "tool": "R10",
+      "setups": "210,30; 0,50; 270,50; 90,70; 180,70; 330,70; 30,90; 240,90; 300,90",
+      "index": 3,
+      "stepdown": 10.0,
+      "stepover": 8.0,
+      "allowance": 1.5,
+      "feed": 1200.0,
+      "rpm": 9000.0,
+      "stock_cell": 3.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_ur10e_wire_blank.stl"
+     },
+     "label": "Rough R10 setup 4 (table 90, tilt 70) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 180.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 5: table 180 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "tool": "R10",
+      "setups": "210,30; 0,50; 270,50; 90,70; 180,70; 330,70; 30,90; 240,90; 300,90",
+      "index": 4,
+      "stepdown": 10.0,
+      "stepover": 8.0,
+      "allowance": 1.5,
+      "feed": 1200.0,
+      "rpm": 9000.0,
+      "stock_cell": 3.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_ur10e_wire_blank.stl"
+     },
+     "label": "Rough R10 setup 5 (table 180, tilt 70) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 330.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 6: table 330 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "tool": "R10",
+      "setups": "210,30; 0,50; 270,50; 90,70; 180,70; 330,70; 30,90; 240,90; 300,90",
+      "index": 5,
+      "stepdown": 10.0,
+      "stepover": 8.0,
+      "allowance": 1.5,
+      "feed": 1200.0,
+      "rpm": 9000.0,
+      "stock_cell": 3.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_ur10e_wire_blank.stl"
+     },
+     "label": "Rough R10 setup 6 (table 330, tilt 70) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 30.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 7: table 30 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "tool": "R10",
+      "setups": "210,30; 0,50; 270,50; 90,70; 180,70; 330,70; 30,90; 240,90; 300,90",
+      "index": 6,
+      "stepdown": 10.0,
+      "stepover": 8.0,
+      "allowance": 1.5,
+      "feed": 1200.0,
+      "rpm": 9000.0,
+      "stock_cell": 3.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_ur10e_wire_blank.stl"
+     },
+     "label": "Rough R10 setup 7 (table 30, tilt 90) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 240.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 8: table 240 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "tool": "R10",
+      "setups": "210,30; 0,50; 270,50; 90,70; 180,70; 330,70; 30,90; 240,90; 300,90",
+      "index": 7,
+      "stepdown": 10.0,
+      "stepover": 8.0,
+      "allowance": 1.5,
+      "feed": 1200.0,
+      "rpm": 9000.0,
+      "stock_cell": 3.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_ur10e_wire_blank.stl"
+     },
+     "label": "Rough R10 setup 8 (table 240, tilt 90) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 300.0,
+      "tilt": 0.0
+     },
+     "label": "Setup 9: table 300 deg"
+    },
+    {
+     "kind": "statue_rough",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "tool": "R10",
+      "setups": "210,30; 0,50; 270,50; 90,70; 180,70; 330,70; 30,90; 240,90; 300,90",
+      "index": 8,
+      "stepdown": 10.0,
+      "stepover": 8.0,
+      "allowance": 1.5,
+      "feed": 1200.0,
+      "rpm": 9000.0,
+      "stock_cell": 3.0,
+      "clearance": 20.0,
+      "spins": 4,
+      "tolerance": 0.05,
+      "blank": "${LITHOCAM_DATA}/si_washington/statue_ur10e_wire_blank.stl"
+     },
+     "label": "Rough R10 setup 9 (table 300, tilt 90) (example feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    }
+   ]
+  },
+  {
+   "name": "Finish",
+   "steps": [
+    {
+     "kind": "comment",
+     "params": {
+      "text": "Feeds and spindle speeds are EXAMPLE values"
+     },
+     "label": ""
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "B6"
+     },
+     "label": ""
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 0 deg"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "B6",
+      "stepover": 6.0,
+      "step": 3.0,
+      "allowance": 0.0,
+      "feed": 1200.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 0.0,
+      "sector_deg": 45.0
+     },
+     "label": "Finish B6 on the mesh (example feed) (index 0 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 45.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 45 deg"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "B6",
+      "stepover": 6.0,
+      "step": 3.0,
+      "allowance": 0.0,
+      "feed": 1200.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 45.0,
+      "sector_deg": 45.0
+     },
+     "label": "Finish B6 on the mesh (example feed) (index 45 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 90.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 90 deg"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "B6",
+      "stepover": 6.0,
+      "step": 3.0,
+      "allowance": 0.0,
+      "feed": 1200.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 90.0,
+      "sector_deg": 45.0
+     },
+     "label": "Finish B6 on the mesh (example feed) (index 90 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 135.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 135 deg"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "B6",
+      "stepover": 6.0,
+      "step": 3.0,
+      "allowance": 0.0,
+      "feed": 1200.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 135.0,
+      "sector_deg": 45.0
+     },
+     "label": "Finish B6 on the mesh (example feed) (index 135 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 180.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 180 deg"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "B6",
+      "stepover": 6.0,
+      "step": 3.0,
+      "allowance": 0.0,
+      "feed": 1200.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 180.0,
+      "sector_deg": 45.0
+     },
+     "label": "Finish B6 on the mesh (example feed) (index 180 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 225.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 225 deg"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "B6",
+      "stepover": 6.0,
+      "step": 3.0,
+      "allowance": 0.0,
+      "feed": 1200.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 225.0,
+      "sector_deg": 45.0
+     },
+     "label": "Finish B6 on the mesh (example feed) (index 225 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 270.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 270 deg"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "B6",
+      "stepover": 6.0,
+      "step": 3.0,
+      "allowance": 0.0,
+      "feed": 1200.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 270.0,
+      "sector_deg": 45.0
+     },
+     "label": "Finish B6 on the mesh (example feed) (index 270 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 315.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 315 deg"
+    },
+    {
+     "kind": "statue_finish5",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "B6",
+      "stepover": 6.0,
+      "step": 3.0,
+      "allowance": 0.0,
+      "feed": 1200.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "axis_rate": 2.0,
+      "smooth": 7,
+      "clearance": 15.0,
+      "spins": 4,
+      "tolerance": 0.1,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 315.0,
+      "sector_deg": 45.0
+     },
+     "label": "Finish B6 on the mesh (example feed) (index 315 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    }
+   ]
+  },
+  {
+   "name": "Detail",
+   "steps": [
+    {
+     "kind": "comment",
+     "params": {
+      "text": "Feeds and spindle speeds are EXAMPLE values"
+     },
+     "label": ""
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "TB1"
+     },
+     "label": ""
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 0 deg"
+    },
+    {
+     "kind": "statue_rest",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "TB1",
+      "previous_radius": 3.0,
+      "stepover": 1.2,
+      "step": 1.2,
+      "feed": 600.0,
+      "rpm": 12000.0,
+      "region": "473.000,551.000",
+      "mode": "both",
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "min_length": 6.0,
+      "table": "index",
+      "table_deg": 0.0,
+      "sector_deg": 45.0
+     },
+     "label": "Rest and pencil TB1 (example feed) (index 0 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 45.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 45 deg"
+    },
+    {
+     "kind": "statue_rest",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "TB1",
+      "previous_radius": 3.0,
+      "stepover": 1.2,
+      "step": 1.2,
+      "feed": 600.0,
+      "rpm": 12000.0,
+      "region": "473.000,551.000",
+      "mode": "both",
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "min_length": 6.0,
+      "table": "index",
+      "table_deg": 45.0,
+      "sector_deg": 45.0
+     },
+     "label": "Rest and pencil TB1 (example feed) (index 45 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 90.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 90 deg"
+    },
+    {
+     "kind": "statue_rest",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "TB1",
+      "previous_radius": 3.0,
+      "stepover": 1.2,
+      "step": 1.2,
+      "feed": 600.0,
+      "rpm": 12000.0,
+      "region": "473.000,551.000",
+      "mode": "both",
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "min_length": 6.0,
+      "table": "index",
+      "table_deg": 90.0,
+      "sector_deg": 45.0
+     },
+     "label": "Rest and pencil TB1 (example feed) (index 90 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 135.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 135 deg"
+    },
+    {
+     "kind": "statue_rest",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "TB1",
+      "previous_radius": 3.0,
+      "stepover": 1.2,
+      "step": 1.2,
+      "feed": 600.0,
+      "rpm": 12000.0,
+      "region": "473.000,551.000",
+      "mode": "both",
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "min_length": 6.0,
+      "table": "index",
+      "table_deg": 135.0,
+      "sector_deg": 45.0
+     },
+     "label": "Rest and pencil TB1 (example feed) (index 135 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 180.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 180 deg"
+    },
+    {
+     "kind": "statue_rest",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "TB1",
+      "previous_radius": 3.0,
+      "stepover": 1.2,
+      "step": 1.2,
+      "feed": 600.0,
+      "rpm": 12000.0,
+      "region": "473.000,551.000",
+      "mode": "both",
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "min_length": 6.0,
+      "table": "index",
+      "table_deg": 180.0,
+      "sector_deg": 45.0
+     },
+     "label": "Rest and pencil TB1 (example feed) (index 180 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 225.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 225 deg"
+    },
+    {
+     "kind": "statue_rest",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "TB1",
+      "previous_radius": 3.0,
+      "stepover": 1.2,
+      "step": 1.2,
+      "feed": 600.0,
+      "rpm": 12000.0,
+      "region": "473.000,551.000",
+      "mode": "both",
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "min_length": 6.0,
+      "table": "index",
+      "table_deg": 225.0,
+      "sector_deg": 45.0
+     },
+     "label": "Rest and pencil TB1 (example feed) (index 225 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 270.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 270 deg"
+    },
+    {
+     "kind": "statue_rest",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "TB1",
+      "previous_radius": 3.0,
+      "stepover": 1.2,
+      "step": 1.2,
+      "feed": 600.0,
+      "rpm": 12000.0,
+      "region": "473.000,551.000",
+      "mode": "both",
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "min_length": 6.0,
+      "table": "index",
+      "table_deg": 270.0,
+      "sector_deg": 45.0
+     },
+     "label": "Rest and pencil TB1 (example feed) (index 270 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 315.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 315 deg"
+    },
+    {
+     "kind": "statue_rest",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "TB1",
+      "previous_radius": 3.0,
+      "stepover": 1.2,
+      "step": 1.2,
+      "feed": 600.0,
+      "rpm": 12000.0,
+      "region": "473.000,551.000",
+      "mode": "both",
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "min_length": 6.0,
+      "table": "index",
+      "table_deg": 315.0,
+      "sector_deg": 45.0
+     },
+     "label": "Rest and pencil TB1 (example feed) (index 315 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "V30"
+     },
+     "label": ""
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 0 deg"
+    },
+    {
+     "kind": "statue_trace",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "V30",
+      "step": 0.8,
+      "min_curvature": 0.18,
+      "min_length": 2.5,
+      "previous_radius": 3.0,
+      "region": "467.500,551.000",
+      "feed": 400.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 0.0,
+      "sector_deg": 45.0
+     },
+     "label": "Trace valleys V30 (example feed) (index 0 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 45.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 45 deg"
+    },
+    {
+     "kind": "statue_trace",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "V30",
+      "step": 0.8,
+      "min_curvature": 0.18,
+      "min_length": 2.5,
+      "previous_radius": 3.0,
+      "region": "467.500,551.000",
+      "feed": 400.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 45.0,
+      "sector_deg": 45.0
+     },
+     "label": "Trace valleys V30 (example feed) (index 45 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 135.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 135 deg"
+    },
+    {
+     "kind": "statue_trace",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "V30",
+      "step": 0.8,
+      "min_curvature": 0.18,
+      "min_length": 2.5,
+      "previous_radius": 3.0,
+      "region": "467.500,551.000",
+      "feed": 400.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 135.0,
+      "sector_deg": 45.0
+     },
+     "label": "Trace valleys V30 (example feed) (index 135 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 180.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 180 deg"
+    },
+    {
+     "kind": "statue_trace",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "V30",
+      "step": 0.8,
+      "min_curvature": 0.18,
+      "min_length": 2.5,
+      "previous_radius": 3.0,
+      "region": "467.500,551.000",
+      "feed": 400.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 180.0,
+      "sector_deg": 45.0
+     },
+     "label": "Trace valleys V30 (example feed) (index 180 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 225.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 225 deg"
+    },
+    {
+     "kind": "statue_trace",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "V30",
+      "step": 0.8,
+      "min_curvature": 0.18,
+      "min_length": 2.5,
+      "previous_radius": 3.0,
+      "region": "467.500,551.000",
+      "feed": 400.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 225.0,
+      "sector_deg": 45.0
+     },
+     "label": "Trace valleys V30 (example feed) (index 225 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 270.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 270 deg"
+    },
+    {
+     "kind": "statue_trace",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "V30",
+      "step": 0.8,
+      "min_curvature": 0.18,
+      "min_length": 2.5,
+      "previous_radius": 3.0,
+      "region": "467.500,551.000",
+      "feed": 400.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 270.0,
+      "sector_deg": 45.0
+     },
+     "label": "Trace valleys V30 (example feed) (index 270 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 315.0,
+      "tilt": 0.0
+     },
+     "label": "Table index 315 deg"
+    },
+    {
+     "kind": "statue_trace",
+     "params": {
+      "facing_deg": -180.0,
+      "spindle": "cm_pds",
+      "table_radius": 262.543,
+      "table_height": 40.0,
+      "field_cell": 2.0,
+      "field_max": 90.0,
+      "tool": "V30",
+      "step": 0.8,
+      "min_curvature": 0.18,
+      "min_length": 2.5,
+      "previous_radius": 3.0,
+      "region": "467.500,551.000",
+      "feed": 400.0,
+      "rpm": 12000.0,
+      "tilt_max_deg": 110.0,
+      "clearance": 10.0,
+      "spins": 8,
+      "tolerance": 0.02,
+      "e1_rate": 1.0,
+      "table": "index",
+      "table_deg": 315.0,
+      "sector_deg": 45.0
+     },
+     "label": "Trace valleys V30 (example feed) (index 315 deg)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "joints": [
+       90.0,
+       -90.0,
+       90.0,
+       -90.0,
+       -90.0,
+       0.0
+      ],
+      "speed": 50.0
+     },
+     "label": "Home"
+    }
+   ]
+  }
+ ]
+}

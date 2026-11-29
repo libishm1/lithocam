@@ -1,3 +1,4 @@
+# Copyright 2026 The lithocam authors. SPDX-License-Identifier: Apache-2.0
 """Simplified linear-elastic voxel finite elements.
 
 Eight-node hexahedral elements on the occupied voxels of a uniform grid.
@@ -264,12 +265,14 @@ class VoxelFEA:
         return out.reshape(self.nshape + (3,))
 
     # ----- solve -------------------------------------------------------
-    def solve(self, loads, fixed, fixed_values=None, tol=1e-8, max_iter=5000):
+    def solve(self, loads, fixed, fixed_values=None, tol=1e-8, max_iter=5000, each_iteration=None):
         """Solve K u = f with Dirichlet dofs. Returns FEAResult.
 
         loads, fixed: grids of shape (nx+1, ny+1, nz+1, 3).
         fixed_values: optional prescribed displacement grid, same shape.
         tol: relative residual target. max_iter: iteration cap.
+        each_iteration: optional callable run at the start of every iteration (a caller's cancel check; what it
+        raises ends the solve). It reads nothing and changes nothing of the solution.
         """
         f = self._pack(np.asarray(loads, float))
         fix = self._pack(np.asarray(fixed, bool)).astype(bool)
@@ -292,6 +295,8 @@ class VoxelFEA:
             rz = r @ z
             ok = False
             for it in range(1, max_iter + 1):
+                if each_iteration is not None:
+                    each_iteration()
                 Ap = np.where(free, self.apply_K(np.where(free, p, 0.0)), 0.0)
                 alpha = rz / (p @ Ap)
                 x += alpha * p

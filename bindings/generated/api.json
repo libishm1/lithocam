@@ -186,6 +186,117 @@
      "fields": [
        {"name": "tools", "type": "vector<Tool, allocator<Tool>>", "readonly": false}
      ],
+     "methods": []},
+    {"name": "lithocam::NNHit", "expose": "NNHit", "bases": [], "abstract": false, "final": false, "default_constructible": true,
+     "constructors": [
+       {"params": []}
+     ],
+     "fields": [
+       {"name": "index", "type": "int", "readonly": false},
+       {"name": "d2", "type": "double", "readonly": false}
+     ],
+     "methods": []},
+    {"name": "lithocam::NNResult", "expose": "NNResult", "bases": [], "abstract": false, "final": false, "default_constructible": true,
+     "constructors": [
+       {"params": []}
+     ],
+     "fields": [
+       {"name": "index", "type": "vector<int, allocator<int>>", "readonly": false},
+       {"name": "distance", "type": "vector<double, allocator<double>>", "readonly": false}
+     ],
+     "methods": []},
+    {"name": "lithocam::GridNN", "expose": "GridNN", "bases": [], "abstract": false, "final": false, "default_constructible": false,
+     "constructors": [
+       {"params": [{"name": "points", "type": "vector<double, allocator<double>>", "out": false}, {"name": "cell", "type": "double", "out": false}]}
+     ],
+     "fields": [],
+     "methods": [
+       {"name": "size", "returns": "unsigned long", "params": [], "static": false, "const": true, "virtual": false, "pure": false, "extension": false},
+       {"name": "cell", "returns": "double", "params": [], "static": false, "const": true, "virtual": false, "pure": false, "extension": false},
+       {"name": "levels", "returns": "int", "params": [], "static": false, "const": true, "virtual": false, "pure": false, "extension": false},
+       {"name": "points", "returns": "const vector<double, allocator<double>> &", "params": [], "static": false, "const": true, "virtual": false, "pure": false, "extension": false},
+       {"name": "nearest", "returns": "NNHit", "params": [{"name": "x", "type": "double", "out": false}, {"name": "y", "type": "double", "out": false}, {"name": "z", "type": "double", "out": false}], "static": false, "const": true, "virtual": false, "pure": false, "extension": false},
+       {"name": "knn", "returns": "vector<int, allocator<int>>", "params": [{"name": "x", "type": "double", "out": false}, {"name": "y", "type": "double", "out": false}, {"name": "z", "type": "double", "out": false}, {"name": "k", "type": "int", "out": false}], "static": false, "const": true, "virtual": false, "pure": false, "extension": false}
+     ]},
+    {"name": "lithocam::SurfaceDistances", "expose": "SurfaceDistances", "bases": [], "abstract": false, "final": false, "default_constructible": true,
+     "constructors": [
+       {"params": []}
+     ],
+     "fields": [
+       {"name": "signed_distance", "type": "vector<double, allocator<double>>", "readonly": false},
+       {"name": "unsigned_distance", "type": "vector<double, allocator<double>>", "readonly": false},
+       {"name": "index", "type": "vector<int, allocator<int>>", "readonly": false}
+     ],
+     "methods": []},
+    {"name": "lithocam::DeviationStats", "expose": "DeviationStats", "bases": [], "abstract": false, "final": false, "default_constructible": true,
+     "constructors": [
+       {"params": []}
+     ],
+     "fields": [
+       {"name": "max", "type": "double", "readonly": false},
+       {"name": "mean", "type": "double", "readonly": false},
+       {"name": "rms", "type": "double", "readonly": false},
+       {"name": "p95", "type": "double", "readonly": false},
+       {"name": "p99", "type": "double", "readonly": false},
+       {"name": "max_above", "type": "double", "readonly": false},
+       {"name": "max_below", "type": "double", "readonly": false},
+       {"name": "n", "type": "long", "readonly": false}
+     ],
+     "methods": []},
+    {"name": "lithocam::HausdorffResult", "expose": "HausdorffResult", "bases": [], "abstract": false, "final": false, "default_constructible": true,
+     "constructors": [
+       {"params": []}
+     ],
+     "fields": [
+       {"name": "a_to_b", "type": "DeviationStats", "readonly": false},
+       {"name": "b_to_a", "type": "DeviationStats", "readonly": false},
+       {"name": "hausdorff", "type": "double", "readonly": false},
+       {"name": "signed_a_to_b", "type": "vector<double, allocator<double>>", "readonly": false},
+       {"name": "signed_b_to_a", "type": "vector<double, allocator<double>>", "readonly": false}
+     ],
+     "methods": []},
+    {"name": "lithocam::IcpParams", "expose": "IcpParams", "bases": [], "abstract": false, "final": false, "default_constructible": true,
+     "constructors": [
+       {"params": []}
+     ],
+     "fields": [
+       {"name": "max_iterations", "type": "int", "readonly": false},
+       {"name": "trim_fraction", "type": "double", "readonly": false},
+       {"name": "max_points", "type": "int", "readonly": false},
+       {"name": "point_to_plane", "type": "bool", "readonly": false},
+       {"name": "translation_tol", "type": "double", "readonly": false},
+       {"name": "rotation_tol_deg", "type": "double", "readonly": false},
+       {"name": "multiscale", "type": "bool", "readonly": false},
+       {"name": "prealign", "type": "bool", "readonly": false}
+     ],
+     "methods": []},
+    {"name": "lithocam::IcpResult", "expose": "IcpResult", "bases": [], "abstract": false, "final": false, "default_constructible": true,
+     "constructors": [
+       {"params": []}
+     ],
+     "fields": [
+       {"name": "transform", "type": "array<double, 16>", "readonly": false},
+       {"name": "rms_before", "type": "double", "readonly": false},
+       {"name": "rms_after", "type": "double", "readonly": false},
+       {"name": "iterations", "type": "int", "readonly": false},
+       {"name": "converged", "type": "bool", "readonly": false},
+       {"name": "pairs", "type": "long", "readonly": false},
+       {"name": "translation", "type": "double", "readonly": false},
+       {"name": "rotation_deg", "type": "double", "readonly": false},
+       {"name": "diagnostics", "type": "std::string", "readonly": false},
+       {"name": "history", "type": "vector<double, allocator<double>>", "readonly": false}
+     ],
+     "methods": []},
+    {"name": "lithocam::CoarseResult", "expose": "CoarseResult", "bases": [], "abstract": false, "final": false, "default_constructible": true,
+     "constructors": [
+       {"params": []}
+     ],
+     "fields": [
+       {"name": "transform", "type": "array<double, 16>", "readonly": false},
+       {"name": "score", "type": "double", "readonly": false},
+       {"name": "candidate", "type": "int", "readonly": false},
+       {"name": "candidates", "type": "int", "readonly": false}
+     ],
      "methods": []}
   ],
   "enums": [
@@ -236,6 +347,26 @@
     {"name": "format_tool_library", "qualified": "lithocam::format_tool_library", "returns": "std::string", "params": [{"name": "lib", "type": "ToolLibrary", "out": false}]},
     {"name": "read_tool_library", "qualified": "lithocam::read_tool_library", "returns": "ToolLibrary", "params": [{"name": "path", "type": "std::string", "out": false}]},
     {"name": "write_tool_library", "qualified": "lithocam::write_tool_library", "returns": "bool", "params": [{"name": "lib", "type": "ToolLibrary", "out": false}, {"name": "path", "type": "std::string", "out": false}]},
-    {"name": "stone_tool_library", "qualified": "lithocam::stone_tool_library", "returns": "ToolLibrary", "params": []}
+    {"name": "stone_tool_library", "qualified": "lithocam::stone_tool_library", "returns": "ToolLibrary", "params": []},
+    {"name": "identity4", "qualified": "lithocam::identity4", "returns": "array<double, 16>", "params": []},
+    {"name": "rigid_from_rotvec", "qualified": "lithocam::rigid_from_rotvec", "returns": "array<double, 16>", "params": [{"name": "rx", "type": "double", "out": false}, {"name": "ry", "type": "double", "out": false}, {"name": "rz", "type": "double", "out": false}, {"name": "tx", "type": "double", "out": false}, {"name": "ty", "type": "double", "out": false}, {"name": "tz", "type": "double", "out": false}]},
+    {"name": "compose", "qualified": "lithocam::compose", "returns": "array<double, 16>", "params": [{"name": "a", "type": "array<double, 16>", "out": false}, {"name": "b", "type": "array<double, 16>", "out": false}]},
+    {"name": "inverse_rigid", "qualified": "lithocam::inverse_rigid", "returns": "array<double, 16>", "params": [{"name": "t", "type": "array<double, 16>", "out": false}]},
+    {"name": "rotation_angle_deg", "qualified": "lithocam::rotation_angle_deg", "returns": "double", "params": [{"name": "t", "type": "array<double, 16>", "out": false}]},
+    {"name": "translation_norm", "qualified": "lithocam::translation_norm", "returns": "double", "params": [{"name": "t", "type": "array<double, 16>", "out": false}]},
+    {"name": "transform_points", "qualified": "lithocam::transform_points", "returns": "vector<double, allocator<double>>", "params": [{"name": "t", "type": "array<double, 16>", "out": false}, {"name": "points", "type": "vector<double, allocator<double>>", "out": false}]},
+    {"name": "transform_normals", "qualified": "lithocam::transform_normals", "returns": "vector<double, allocator<double>>", "params": [{"name": "t", "type": "array<double, 16>", "out": false}, {"name": "normals", "type": "vector<double, allocator<double>>", "out": false}]},
+    {"name": "nearest_all", "qualified": "lithocam::nearest_all", "returns": "NNResult", "params": [{"name": "grid", "type": "GridNN", "out": false}, {"name": "queries", "type": "vector<double, allocator<double>>", "out": false}]},
+    {"name": "brute_force_nearest", "qualified": "lithocam::brute_force_nearest", "returns": "NNResult", "params": [{"name": "points", "type": "vector<double, allocator<double>>", "out": false}, {"name": "queries", "type": "vector<double, allocator<double>>", "out": false}]},
+    {"name": "estimate_normals", "qualified": "lithocam::estimate_normals", "returns": "vector<double, allocator<double>>", "params": [{"name": "points", "type": "vector<double, allocator<double>>", "out": false}, {"name": "k", "type": "int", "out": false}, {"name": "viewpoint", "type": "vector<double, allocator<double>>", "out": false}]},
+    {"name": "mesh_vertex_normals", "qualified": "lithocam::mesh_vertex_normals", "returns": "vector<double, allocator<double>>", "params": [{"name": "vertices", "type": "vector<double, allocator<double>>", "out": false}, {"name": "triangles", "type": "vector<int, allocator<int>>", "out": false}]},
+    {"name": "voxel_downsample", "qualified": "lithocam::voxel_downsample", "returns": "vector<double, allocator<double>>", "params": [{"name": "points", "type": "vector<double, allocator<double>>", "out": false}, {"name": "voxel", "type": "double", "out": false}]},
+    {"name": "median_center", "qualified": "lithocam::median_center", "returns": "vector<double, allocator<double>>", "params": [{"name": "points", "type": "vector<double, allocator<double>>", "out": false}]},
+    {"name": "surface_distances", "qualified": "lithocam::surface_distances", "returns": "SurfaceDistances", "params": [{"name": "points", "type": "vector<double, allocator<double>>", "out": false}, {"name": "target", "type": "GridNN", "out": false}, {"name": "target_normals", "type": "vector<double, allocator<double>>", "out": false}, {"name": "plane", "type": "bool", "out": false}]},
+    {"name": "deviation_stats", "qualified": "lithocam::deviation_stats", "returns": "DeviationStats", "params": [{"name": "unsigned_distance", "type": "vector<double, allocator<double>>", "out": false}, {"name": "signed_distance", "type": "vector<double, allocator<double>>", "out": false}]},
+    {"name": "hausdorff", "qualified": "lithocam::hausdorff", "returns": "HausdorffResult", "params": [{"name": "a", "type": "vector<double, allocator<double>>", "out": false}, {"name": "a_normals", "type": "vector<double, allocator<double>>", "out": false}, {"name": "b", "type": "vector<double, allocator<double>>", "out": false}, {"name": "b_normals", "type": "vector<double, allocator<double>>", "out": false}]},
+    {"name": "icp", "qualified": "lithocam::icp", "returns": "IcpResult", "params": [{"name": "source", "type": "vector<double, allocator<double>>", "out": false}, {"name": "target", "type": "GridNN", "out": false}, {"name": "target_normals", "type": "vector<double, allocator<double>>", "out": false}, {"name": "initial", "type": "array<double, 16>", "out": false}, {"name": "params", "type": "IcpParams", "out": false}]},
+    {"name": "coarse_align", "qualified": "lithocam::coarse_align", "returns": "CoarseResult", "params": [{"name": "source", "type": "vector<double, allocator<double>>", "out": false}, {"name": "target", "type": "GridNN", "out": false}, {"name": "target_normals", "type": "vector<double, allocator<double>>", "out": false}, {"name": "iterations", "type": "int", "out": false}, {"name": "samples", "type": "int", "out": false}]},
+    {"name": "kabsch", "qualified": "lithocam::kabsch", "returns": "array<double, 16>", "params": [{"name": "from", "type": "vector<double, allocator<double>>", "out": false}, {"name": "to", "type": "vector<double, allocator<double>>", "out": false}]}
   ]
 }
