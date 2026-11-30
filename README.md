@@ -210,7 +210,7 @@ Cite the software with the data in `CITATION.cff` (on GitHub: "Cite this reposit
 
 > Murugesan, L. (2026). lithocam: an open CAM layer for stone (0.1.0a1). Zenodo. https://doi.org/10.5281/zenodo.24643213
 
-DOI: [10.5281/zenodo.24643213](https://doi.org/10.5281/zenodo.24643213). Results in this version come from simulation, tests and review (see Known
+DOI of this version: [10.5281/zenodo.24643213](https://doi.org/10.5281/zenodo.24643213). DOI of all versions (resolves to the latest): [10.5281/zenodo.24643212](https://doi.org/10.5281/zenodo.24643212). Results in this version come from simulation, tests and review (see Known
 limits).
 
 ## Licence
