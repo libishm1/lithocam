@@ -7,15 +7,28 @@ the C++ core on each system, and how to start the studio.
 
 | | Windows 10/11 x64 | Linux x64 | macOS (arm64, x64) |
 |---|---|---|---|
-| Status | supported, the development system | supported, tested on Ubuntu 22.04 (WSL2) | untested (no Mac available); CPU only |
+| Status | supported, the development system | supported, tested on Ubuntu 22.04 (WSL2); the planner on Ubuntu 24.04 (WSL2) | untested (no Mac available); CPU only |
 | C++ core + property tests | MSVC 2022 | GCC 11.4 (C++20) | Apple Clang (Xcode command line tools), not built |
 | Python module `_lithocam` | `_lithocam.cp3XX-win_amd64.pyd` in `build_py/Release` | `_lithocam.cpython-3XX-x86_64-linux-gnu.so` in `build_py` | `_lithocam.cpython-3XX-darwin.so` in `build_py` (a `.so`, not a `.dylib`) |
 | Studio (PySide6, Qt3D) | yes | yes; headless with `--offscreen` | expected to work (PySide6 ships macOS wheels); not run |
-| Planner on Tesseract (`robot` extra) | yes, `tesseract-robotics` wheel | no: the wheel crashed in CI (see Tesseract below) | not tested |
+| Planner on Tesseract (`robot` extra) | yes, `tesseract-robotics` wheel | yes on glibc 2.39+ (Ubuntu 24.04 or newer; see Tesseract below) | not tested |
 | GPU kernels (NVIDIA Warp, optional) | CUDA | CUDA on a native Linux or WSL2 driver | no: the Apple Silicon Warp wheel is CPU-only; the CPU reference runs |
 | Thermal guard `tools/gpu_guard.py` | GPU (nvidia-smi), NVMe SSD temperature, System-log disk errors | GPU (nvidia-smi), NVMe temperature from /sys hwmon when present; no disk-error check | no GPU reading; SSD "not available"; no disk-error check |
 
 The CPU code is the reference everywhere. `LITHOCAM_FORCE_CPU=1` keeps every kernel on the CPU.
+
+## Wheels
+
+`pip install lithocam-<version>-<tag>.whl` (from the release page) installs the package with the core built in:
+`lithocam._lithocam` and `lithocam._lithocam_meshquery` sit inside the package, so no build step and no
+`LITHOCAM_CORE` are needed. Tags: `win_amd64` and `manylinux_2_28_x86_64`, for CPython 3.11, 3.12 and 3.13
+(`.github/workflows/wheels.yml`, built with scikit-build-core and cibuildwheel; the Linux wheel carries its own
+libgomp). The core search order is `LITHOCAM_CORE` (an override), the bundled module, then `build_py`. The wheel
+also bundles `cells/` (robot descriptions). The `manylinux_2_28` Linux wheel is unverified until the first CI run
+of `wheels.yml`; a wheel built locally on Ubuntu 22.04 has the tag `manylinux_2_35` and passed the clean-install
+check there.
+The Windows wheel needs the Microsoft Visual C++ runtime (OpenMP, `vcomp140.dll`), which Python installers provide.
+macOS has no wheel.
 
 ## Start the studio
 
@@ -94,13 +107,12 @@ to 3.14; Linux `manylinux_2_39` x86_64 and aarch64, which needs glibc 2.39 or ne
 22.04 has glibc 2.35, so pip will not install it there); macOS 15 `arm64` and `x86_64` for CPython 3.12 and newer.
 None of these was installed or run on macOS for this page.
 
-Known limit, Linux planner: on 2026-11-23 the 0.35.0 Linux wheel installed on a hosted CI runner (ubuntu-latest, Ubuntu 26.04 in that run,
-CPython 3.12) and crashed the test process with a segmentation fault in `tesseract_command_language`
-`isStateWaypoint`, called from `lithocam.linkplan` `_ompl` (the OMPL tier) in
-`test_linkplan.py::test_ompl_engine_result_is_verified_like_the_others`. The Linux CI jobs therefore run without the
-`robot` extra, and the planner is not supported on Linux.
-
-Plan for a Linux planner: a source build on Ubuntu 24.04. Not started.
+Linux planner: the segmentation fault seen on 2026-11-23 in `isStateWaypoint` was a use-after-free in lithocam, not
+a fault of the wheel. `lithocam.linkplan` read a waypoint through a temporary (`InstructionPoly_as_MoveInstructionPoly(ins)
+.getWaypoint()`): the cast returns an owning copy, `getWaypoint()` a reference into it, and the copy was freed at the
+end of the statement. It is fixed (the cast result is held while the waypoint is used) and covered by
+`test_linkplan_uaf.py`. The Linux wheel needs glibc 2.39 (Ubuntu 24.04 or newer), so Ubuntu 22.04 still cannot
+install it. The Linux planner was tested in Ubuntu 24.04 (WSL2): `test_linkplan.py` 15 passed.
 
 ## Continuous integration
 

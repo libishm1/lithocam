@@ -7,7 +7,7 @@ An open CAM layer for stone with a property-tested core and Lean proofs on ideal
 
 Its output is 5-axis cutter-location data with a tool-spin tolerance and per-point process attributes. Robot motion planners consume that output, for example Tesseract, including arms on a linear track or turntable.
 
-Status: **0.1.0a1, pre-release, early.** Results come from simulation, tests and review. The CAM layer is under test with partner factories in India and the Middle East; no measured cut or controller run is published yet (see Known limits below). Main pieces so far:
+Status: **0.1.0a2, alpha.** Results come from simulation, tests and review. The CAM layer is under test with partner factories in India and the Middle East; no measured cut or controller run is published yet (see Known limits below). Main pieces so far:
 - stepover and kerf with Lean proofs on idealised geometry, and a Lean-proved wire against a planar face;
 - a milling kernel (drop-cutter for flat, ball, bull, cone, profile and disc cutters, adaptive zig-zag, Z-map stock simulation), checked by property tests and against OpenCAMLib over the tested ranges;
 - ruled-surface extraction for wire saw and flank milling, and a diamond-wire cutting simulation;
@@ -48,6 +48,42 @@ One window for stone CAM and robot programming. The layout has the work tree and
 - **Robot panel.** Joint sliders, TCP pose entry, Cartesian jog in the base, tool or work frame with a collision check of each jogged pose, the manipulability measure, and buttons to teach MoveJ and MoveL.
 - **Properties.** Parameters of the selected step. Its tool drop-down lists only the tools that fit the operation. The Station item holds the material, the table mode (operator, E1 or PLC I/O) and the E1 fields.
 - **Simulate and post.** The program expands to joint solutions checked against forward kinematics in the background, plays on a simulation bar, and posts to URScript, KRL, RAPID or CL through a post gate: a failed step blocks posting, a plan without collision checks or with unreachable samples posts only after an acknowledgement written into the program header, an unknown tool load blocks KRL and RAPID unless you accept a PLACEHOLDER, and a wet-only tool on stone needs a water output. Each post is read back: the joint targets and every Cartesian target against the plan and forward kinematics (`docs/POSTPROCESSORS.md`, "Post gate").
+
+### Download the app
+
+No Python needed. Each release page has a Windows zip and a Linux AppImage of the studio, built from the release
+wheels and gated after unpacking in a fresh folder (`packaging/`); the CI gate is untested until the first
+release run (the apps were gated locally on Windows and in WSL). The builds are unsigned.
+
+- **Windows 10/11 x64:** download `lithocam-studio-<version>-win64.zip`, unpack it to a folder you can write to
+  (not into Program Files), and run `lithocam-studio.exe`. Windows SmartScreen shows "Windows protected your PC" the
+  first time, because the file is not signed: choose "More info", then "Run anyway". It has the OpenCascade parts
+  (`ruled`, `brep`) and Tesseract robot planning.
+- **Linux x64 (Ubuntu 22.04 or newer):** download `lithocam-studio-<version>-x86_64.AppImage`, then
+  `chmod +x lithocam-studio-*.AppImage` and run it. If your system lacks FUSE, run it with
+  `--appimage-extract-and-run`. A tarball of the same program is on the release page too. It has the OpenCascade parts
+  but **no robot planning**: Tesseract is left out of the Linux build because its Linux wheel needs glibc 2.39
+  (`docs/PLATFORMS.md`), so the studio shows collision-checked planning as unavailable there.
+- Both folders hold a `THIRD_PARTY` folder with the licences of Qt (LGPL-3.0, the Qt libraries stay separate files
+  that you may replace), OpenCascade, Tesseract and its libraries (Windows), and the robot meshes.
+- `lithocam-studio --selfcheck` imports the optional parts inside the app and prints one line each.
+
+### Install from a wheel
+
+Wheels with the compiled core (Windows x64 and Linux x64, Python 3.11, 3.12 and 3.13) are attached to each release
+on the GitHub releases page. Download the file for your system and Python version and install it:
+
+```sh
+pip install lithocam-0.1.0a2-cp312-cp312-win_amd64.whl            # the file you downloaded
+pip install "lithocam-0.1.0a2-cp312-cp312-win_amd64.whl[studio]"  # with PySide6 and numpy for the studio
+lithocam-studio                                                  # starts the studio; `lithocam-studio --check` says what is missing
+```
+
+The wheel holds the `_lithocam` core, the cutter-guard query module and the robot cells. Optional extras
+(`features`, `ruled`, `brep`, `robot`, `mesh`, `gpu`) work as in the source install. Set `LITHOCAM_CORE` to use a core
+you built yourself instead (docs/PLATFORMS.md).
+
+### From source
 
 ```sh
 pip install PySide6 numpy manifold3d

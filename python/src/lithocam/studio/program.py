@@ -35,7 +35,8 @@ def _cells_dir() -> Path:
         return Path(os.environ["LITHOCAM_CELLS"])
     if getattr(sys, "frozen", False):
         return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "cells"
-    return Path(__file__).resolve().parents[4] / "cells"
+    repo = Path(__file__).resolve().parents[4] / "cells"
+    return repo if repo.is_dir() else Path(__file__).resolve().parents[1] / "cells"     # a wheel bundles cells/
 
 
 CELLS = _cells_dir()
@@ -123,6 +124,16 @@ class Station:
     # True: a finishing step posts against the roughing as generated when no record of the roughing as planned is
     # available (studio.stock_guard.rough_refusal; recorded in the header). None = refused then
     rough_unchecked_ok: Optional[bool] = None
+    # the engagement limit of a finishing tool against the stone present, per tool id: {id: mm} or {id: {"mm": mm,
+    # "source": text}}, mm = the most stone above the finished part its cutting part may meet (finishing allowance
+    # plus tolerance; studio.stock_guard, O69). Job data: no default; a finishing step whose tool has none posts no
+    # cut (an error)
+    stone_engagement_mm: Optional[Dict[str, object]] = None
+    # the most the tool's true path may lie from a posted move, mm (the controller's path accuracy for this cell, job
+    # data). The stone model's joined credit of the roughing erodes the tool by it, or by the roughing step's own
+    # stated `tolerance` (studio.stock_guard._path_tol). None = not stated: no default; a roughing step that states
+    # no tolerance then earns no joined credit
+    path_accuracy_mm: Optional[float] = None
     # how far the cable and hose dressing lets axis 4, axis 6, their sum and the turntable turn (studio.cell_limits):
     # per entry a measured value with its date, or the data to derive one. None = the suggested value, flagged
     cable_allowance: Optional[Dict[str, object]] = None
@@ -133,6 +144,10 @@ class Station:
     # C_DIS, ABB zone data, UR blend radius on linear moves along cuts and links; plunges, tool changes, I/O and
     # dwells stop exactly. 0 = exact stop at every point
     path_tolerance_mm: float = 0.5
+    # True: path_tolerance_mm is the cell's stated value, not the code default above. Only then does the stone
+    # model's joined credit of the roughing take it (studio.stock_guard._corner_tol, owner decision 2026-11-30);
+    # None = only the default exists: no joined credit. Nothing else reads this field
+    path_tolerance_stated: Optional[bool] = None
     # joint acceleration limit (rad/s2, one value or one per joint) for the rate check (lithocam.ratecheck); None =
     # ratecheck.EXAMPLE_JOINT_ACCEL, an example value reported as such, not the controller's
     joint_accel: Optional[object] = None
@@ -256,6 +271,17 @@ def table_settings(turntable: Optional[Dict[str, object]]) -> Dict[str, object]:
     out["e1_max_step_deg"] = float(out["e1_max_step_deg"])
     out["io"] = tt.get("io")
     return out
+
+
+def table_angle_in_range(deg: float, lo: float, hi: float) -> Optional[float]:
+    """The table angle equal to `deg` up to whole turns that lies inside [lo, hi] (deg): `deg` itself when it does,
+    else the one nearest to it; None when no whole turn brings it inside. The part stands the same at both."""
+    deg, lo, hi = float(deg), float(lo), float(hi)
+    if lo - 1e-9 <= deg <= hi + 1e-9:
+        return deg
+    k0 = int(math.floor((deg - hi) / 360.0))
+    cands = [deg - 360.0 * k for k in range(k0 - 1, k0 + 3) if lo - 1e-9 <= deg - 360.0 * k <= hi + 1e-9]
+    return min(cands, key=lambda v: abs(v - deg)) if cands else None
 
 
 def check_table(station: "Station") -> Tuple[str, List[str], List[str]]:
@@ -689,6 +715,8 @@ class Expansion:
     # the cable report of the program (studio.cell_limits.cable_report) and the cell warnings (flags)
     cable: Optional[Dict[str, object]] = None
     cell_warnings: List[str] = field(default_factory=list)
+    # the left-out cut samples of the statue steps, one first cause each (studio.causes.ledger); None = no such step
+    left_out_causes: Optional[Dict[str, object]] = None
 
     def joints(self) -> np.ndarray:
         qs = [s.q for s in self.segments if len(s.q)]
@@ -1922,6 +1950,14 @@ class ClPlan:
     guarded: bool = False
     left_out: int = 0                       # cut points dropped and moves trimmed by the planner (statue steps)
     left_out_unknown: bool = False          # the step's split report was missing: what it left out is not known
+    # one first cause per left-out cut sample (studio.causes.ledger: {"total", "causes"}); None = no statue step
+    causes: Optional[dict] = None
+    # where the step's left-out cut samples are: [x, y, z (tool tip, part frame, mm), cause] each (studio.causes)
+    left_at: list = field(default_factory=list)
+    # the link spans (s, g) of rmoves between two cuts that were refused (_Links.refused_spans)
+    bad_spans: list = field(default_factory=list)
+    # the non-cutting moves trimmed at the step's ends (_trim_rows), part of left_out: what they are and where
+    trimmed: list = field(default_factory=list)
     t3: list = field(default_factory=list)      # a worker's tier 3 counts (_Links.t3; measurements, not the plan)
 
 
@@ -1947,6 +1983,10 @@ def _plan_cl(i, p, label, moves, F, wk, q, robot, backend, links, work, yaw: flo
         if tw is not None:
             p = dict(p, e1_min=max(float(p.get("e1_min", -360.0)), tw[0]),
                      e1_max=min(float(p.get("e1_max", 360.0)), tw[1]))
+    if table_mode == "e1" and getattr(links.station, "turntable", None):
+        # the table's own stated range narrows the step's too (never an angle outside it)
+        lo_t, hi_t = table_settings(links.station.turntable)["e1_limits_deg"]
+        p = dict(p, e1_min=max(float(p.get("e1_min", -360.0)), lo_t), e1_max=min(float(p.get("e1_max", 360.0)), hi_t))
     n_err, n_ref, n_msg = len(links.errors), links.refused, len(msgs)
     with _posture.wrist_scope(robot, backend, wcfg, links) as (rw, bw):
         plan = _plan_steps(i, p, label, moves, F, wk, q, rw, bw, links, work, yaw, table_mode,
@@ -2093,6 +2133,9 @@ def _plan_steps(i, p, label, moves, F, wk, q, robot, backend, links, work, yaw: 
     q_start = q                   # a step that posts no cut ends where it started
     left_out_ = 0                 # cut points dropped and moves trimmed here (ClPlan.left_out)
     unknown_ = False              # the split report of this step was missing (ClPlan.left_out_unknown)
+    causes_ = None                # the cause ledger of the step's left-out cut samples (ClPlan.causes)
+    left_at_: list = []           # their positions and causes (ClPlan.left_at)
+    trim_: list = []              # the non-cutting moves trimmed at the step's ends, as report rows (ClPlan.trimmed)
     from . import cam
     if not moves:
         msgs.append("step {}: {}: nothing to cut (empty path)".format(i + 1, label))
@@ -2136,8 +2179,10 @@ def _plan_steps(i, p, label, moves, F, wk, q, robot, backend, links, work, yaw: 
     from . import stock_guard as _sg
     _sg.apply_clearance(backend, links.station, 0.0)     # body clearances (cell data) on the cell
     stock_wrapped = False
+    engage_done = False           # a finishing step's engagement rule was applied (statue_ops.solve_e1_cl)
     links.report("solve")         # PROGRESS
     e1m = None                    # table angle per move (deg) when the moves carry one and the table is E1
+    statue_e1 = False             # a statue step solved with the table as E1 (statue_ops.solve_e1_cl with a posture)
     guard = None                  # statue steps: the cutter checked against the part on their links
     found: list = []              # typed findings (ClPlan.issues)
     if five:
@@ -2148,6 +2193,14 @@ def _plan_steps(i, p, label, moves, F, wk, q, robot, backend, links, work, yaw: 
         if e1m is not None:       # moves with a table angle each (studio/statue_ops.py): the table turns with
             if table_mode != "e1":                    # them as E1; otherwise it stays at the setup's angle
                 e1m = None
+            elif len(e1m) and float(np.ptp(e1m)) < 1e-9:
+                # a setup step (one table angle): outside the table's range the equal angle inside it is taken
+                in_ = table_angle_in_range(float(e1m[0]), float(p.get("e1_min", -360.0)),
+                                           float(p.get("e1_max", 360.0)))
+                if in_ is not None and in_ != float(e1m[0]):
+                    msgs.append("step {}: table angle {:g} deg is outside the table's range: the equal angle {:g} "
+                                "deg is used".format(i + 1, float(e1m[0]), in_))
+                    e1m = np.full(len(e1m), in_)
             # cuts the arm cannot follow are left out and the pass split around them (statue_ops.solve_e1_cl)
             # the repair ladder (station link_planning "repair_ladder", off by default; statue_repair)
             from . import statue_repair
@@ -2170,7 +2223,8 @@ def _plan_steps(i, p, label, moves, F, wk, q, robot, backend, links, work, yaw: 
             pcfg = _posture.settings(p.get("arm_configuration", links.cfg.get("arm_configuration"))) \
                 if e1m is not None else None
             # the stone present before the step: the rigid tool bodies checked against it (studio.stock_guard)
-            backend, s_notes, s_model = _sg.wrap(backend, robot, work, F, yaw, p, links.station, links.part, tool)
+            backend, s_notes, s_model, engage_refuse = _sg.wrap(backend, robot, work, F, yaw, p, links.station,
+                                                                links.part, tool)
             for nt in s_notes:
                 if isinstance(nt, tuple):
                     msgs.append("WARNING: " + _cell_limits.warning_text(nt[0], step=i + 1, **nt[1]))
@@ -2189,17 +2243,39 @@ def _plan_steps(i, p, label, moves, F, wk, q, robot, backend, links, work, yaw: 
             if pcfg is not None:
                 pcfg.update(e1_min=float(p.get("e1_min", -360.0)), e1_max=float(p.get("e1_max", 360.0)),
                             margin=float(p.get("margin", 1.0) or 1.0))
+                if getattr(robot, "wrist_cfg", None) and len(e1m) and float(np.ptp(e1m)) < 1e-9:
+                    # a setup step (one table angle for the whole step: a roughing setup) under a wrist turn limit
+                    # is planned inside it: one arm configuration, one wrist branch, the table turned by a constant
+                    # where the IK says so, the least wrist turn (studio.posture, module text)
+                    pcfg.update(mode="single", wrist="fixed", setup_table=True)
             srep_: dict = {}
             rmoves, qs, oks, chosen, poses, e_new = statue_ops.solve_e1_cl(
                 robot, backend, work, F, rmoves, q, spins,
                 e1m if e1m is not None else np.full(len(rmoves), math.degrees(yaw)), yaw,
-                clearance=float(p.get("clearance", 15.0) or 15.0), repair=repair, posture=pcfg, report_out=srep_)
+                clearance=float(p.get("clearance", 15.0) or 15.0), repair=repair, posture=pcfg, report_out=srep_,
+                engage_refuse=engage_refuse)
+            engage_done = True
             # this step's own report (not the shared REPORTS key: stale across steps, absent in a worker); missing =
             # not known, which refuses the finishing steps that read this roughing (studio.stock_guard)
             if "reach_dropped_points" in srep_:
                 left_out_ += int(srep_["reach_dropped_points"] or 0)
             else:
                 unknown_ = True
+            # the stone guard's engagement rule (studio.stock_guard, O69): no limit for the tool refuses every cut
+            if srep_.get("engage_unset"):
+                links.errors.append("step {}: {}: every cut sample refused (engagement rule)".format(
+                    i + 1, srep_["engage_unset"]))
+            elif srep_.get("engage_refused"):
+                msgs.append("step {}: engagement rule: {} of {} cut samples meet stone more than the tool's limit "
+                            "above the part: left out".format(i + 1, srep_["engage_refused"],
+                                                              srep_.get("engage_checked", 0)))
+            statue_e1 = e1m is not None
+            causes_ = srep_.get("left_out_causes")
+            left_at_ = list(srep_.get("left_out_at") or [])
+            if causes_ is not None and rr_ is not None and rr_[0] in ("rough_left_out", "rough_not_checked"):
+                # the step is refused by the roughing record before any sample is looked at: that is the first cause
+                from . import causes as _causes
+                causes_ = _causes.as_rough_record(causes_)
             if e1m is not None:
                 e1m = np.asarray(e_new, float)
             guard = statue_ops.link_guard(backend, robot, work, F, yaw)
@@ -2246,6 +2322,14 @@ def _plan_steps(i, p, label, moves, F, wk, q, robot, backend, links, work, yaw: 
             msgs.append("step {}: collision check ({}): {} of {} samples in contact{}".format(
                 i + 1, backend.name, len(hits), len(qs),
                 ", {} link segments in contact between samples (continuous check)".format(nsw) if nsw else ""))
+    if p.get(_sg.REF_KEY) is not None and not engage_done:
+        # a finishing statue step solved off the statue path (no table angle per move, or no tilted move): the
+        # engagement rule (studio.stock_guard, O69) is not measured there, so every cut sample is refused
+        ck = [k for k, m in enumerate(rmoves[:len(oks)]) if m[0] in FEED_KINDS and oks[k]]
+        for k in ck:
+            oks[k] = False
+        links.errors.append("step {}: the engagement rule is not measured on this path (no table angle per move or "
+                            "no tilted move: no stone guard): every cut sample refused (engagement rule)".format(i + 1))
     # links between cuts that fail (a contact, out of reach, under the stock bottom): lithocam.linkplan
     links.report("collide")       # PROGRESS
     e_rad = np.radians(np.asarray(e1m, float)) if e1m is not None else np.full(len(qs), float(yaw))
@@ -2340,6 +2424,7 @@ def _plan_steps(i, p, label, moves, F, wk, q, robot, backend, links, work, yaw: 
             if lo_ > 0 or hi_ < len(rmoves):
                 nlead, ntail = lo_, len(rmoves) - hi_
                 left_out_ += nlead + ntail
+                trim_ += _trim_rows(rmoves, oks, lo_, hi_, FEED_KINDS)
                 rmoves, qs, oks, poses = rmoves[lo_:hi_], list(qs[lo_:hi_]), list(oks[lo_:hi_]), poses[lo_:hi_]
                 chosen = list(chosen[lo_:hi_]) if chosen is not None and len(chosen) else chosen
                 if e1m is not None:
@@ -2360,12 +2445,101 @@ def _plan_steps(i, p, label, moves, F, wk, q, robot, backend, links, work, yaw: 
                             i + 1, len(rmoves)))
             pl_ = _no_cut_plan(q_start, guard, left_out_ + len(rmoves))
             pl_.left_out_unknown = unknown_
+            pl_.causes = causes_
+            pl_.left_at = left_at_
+            pl_.trimmed = trim_ + [{"where": "the step posts no cut", "samples": len(rmoves)}]
             return pl_
         links.backend = guard
     else:
         refuse = None
         if stock_wrapped:
             links.backend = backend          # the links keep the stone present checked too
+        if statue_e1 and len(qs) == len(rmoves) and len(rmoves) and backend is not None and \
+                getattr(backend, "checks_collision", False):
+            # a statue step without a cutter guard (a roughing setup): the joint motion into its non-cutting samples
+            # is checked here, before the links are planned (until 2026-11-28 the expansion found a contact on it
+            # only afterwards and posted the sample as not ok). Inside a link the link is planned again; an exit
+            # from a cut in contact leaves its run of cuts out, with the cause "link" in the ledger
+            from . import statue_ops as _so2
+            kinds = [m[0] for m in rmoves]
+            nmark, exits = _so2.check_plain_moves(backend, kinds, qs, oks, e_rad, FEED_KINDS)
+            n_exits, n_short = len(exits), 0
+            if exits and chosen is not None and len(chosen) == len(rmoves):
+                # the first rung for an exit that is not valid: the retract along the tool axis again, shorter
+                # (statue_ops.shorten_exits); the link planner plans the way on from the new retract. The other
+                # rungs (the other IK branch, a table nudge) are not built: an exit that is still not valid leaves
+                # its run of cuts out, as before
+                e_deg_ = np.degrees(np.asarray(e_rad, float))
+                qs, chosen, rmoves = list(qs), list(chosen), list(rmoves)
+                before_ = list(rmoves)
+                exits = _so2.shorten_exits(robot, backend, work, F, yaw, rmoves, qs, oks, chosen, e_deg_, exits,
+                                           math.radians(10.0), FEED_KINDS)
+                n_short = n_exits - len(exits)
+                if n_short:
+                    Fr_, wk_ = _so2._frames(work, F, yaw)
+                    poses = list(poses)
+                    e_rad = np.asarray(e_rad, float).copy()
+                    e1m = None if e1m is None else np.asarray(e1m, float).copy()
+                    for k_ in range(len(rmoves)):
+                        if rmoves[k_] is not before_[k_]:          # a retract made again: its pose as solved
+                            poses[k_] = _so2._pose_of(rmoves[k_], e_deg_[k_], yaw, Fr_, wk_, chosen[k_])
+                            e_rad[k_] = math.radians(float(e_deg_[k_]))
+                            if e1m is not None:
+                                e1m[k_] = float(e_deg_[k_])
+            if exits:
+                was_ok = list(oks)
+                keep, ndrop = _so2.drop_exit_runs(kinds, oks, exits, FEED_KINDS)
+                left_at_ += [[round(float(v), 6) for v in np.asarray(rmoves[k][1], float)] + ["link"]
+                             for k in np.nonzero(~keep)[0] if was_ok[k]]
+                idx_ = np.nonzero(keep)[0]
+                new_of = {int(k): j for j, k in enumerate(idx_)}
+                rmoves = [rmoves[k] for k in idx_]
+                qs, oks, poses = [qs[k] for k in idx_], [oks[k] for k in idx_], [poses[k] for k in idx_]
+                if chosen is not None and len(chosen) == len(keep):
+                    chosen = [chosen[k] for k in idx_]
+                if e1m is not None:
+                    e1m = np.asarray(e1m, float)[idx_]
+                e_rad = np.asarray(e_rad, float)[idx_]
+                dwell_after = {new_of[k]: v for k, v in dwell_after.items() if k in new_of}
+                left_out_ += ndrop
+                from . import causes as _causes
+                causes_ = _causes.add(causes_, {"total": ndrop, "causes": {"link": ndrop} if ndrop else {}})
+            if nmark or n_exits:
+                msgs.append("step {}: joint motion into non-cutting samples checked before planning: {} inside links "
+                            "in contact (their links are planned again), {} exits from a cut not valid (in contact or "
+                            "not reached): {} made again as a shorter retract along the tool axis, {} still not valid "
+                            "(their runs of cuts are left out)".format(i + 1, nmark, n_exits, n_short, len(exits)))
+        if statue_e1 and len(qs) == len(rmoves) and len(rmoves) and not all(oks):
+            # a statue step without a cutter guard (a roughing setup): its non-cutting moves before the first posted
+            # cut and after the last that are not reached lead to no posted cut, and no link span holds them (the
+            # passes around them are left out, e.g. outside the wrist turn limit). They are left out and counted,
+            # as in a guarded step (_dead_ends); the moves into and out of the step are planned from the moves kept
+            kinds = [m[0] for m in rmoves]
+            if not any(k_ in FEED_KINDS for k_ in kinds):
+                msgs.append("step {}: no cut of the step is posted (every cut is left out: see the reach and cable "
+                            "messages); its {} non-cutting moves are left out and the step posts nothing".format(
+                                i + 1, len(rmoves)))
+                pl_ = _no_cut_plan(q_start, None, left_out_ + len(rmoves))
+                pl_.left_out_unknown = unknown_
+                pl_.causes = causes_
+                pl_.left_at = left_at_
+                pl_.trimmed = trim_ + [{"where": "the step posts no cut", "samples": len(rmoves)}]
+                return pl_
+            lo_, hi_ = _dead_ends(kinds, oks, FEED_KINDS)
+            if lo_ > 0 or hi_ < len(rmoves):
+                nlead, ntail = lo_, len(rmoves) - hi_
+                left_out_ += nlead + ntail
+                trim_ += _trim_rows(rmoves, oks, lo_, hi_, FEED_KINDS)
+                rmoves, qs, oks, poses = rmoves[lo_:hi_], list(qs[lo_:hi_]), list(oks[lo_:hi_]), poses[lo_:hi_]
+                if e1m is not None:
+                    e1m = np.asarray(e1m, float)[lo_:hi_]
+                e_rad = np.asarray(e_rad, float)[lo_:hi_]
+                dwell_after = {k - lo_: v for k, v in dwell_after.items() if lo_ <= k < hi_}
+                q = np.asarray(qs[-1], float)
+                msgs.append("step {}: {} non-cutting moves before the first cut and {} after the last lead to no "
+                            "posted cut (their passes' cuts are left out): left out; the moves into and out of the "
+                            "step are planned from the moves kept".format(i + 1, nlead, ntail))
+    links.refused_spans = []
     try:
         spans = links.spans("step {}: {}".format(i + 1, label), [m[0] for m in rmoves], qs, oks, e_rad,
                             cut=FEED_KINDS, linear=True, refuse=refuse) if len(qs) == len(rmoves) else []
@@ -2373,8 +2547,8 @@ def _plan_steps(i, p, label, moves, F, wk, q, robot, backend, links, work, yaw: 
         links.backend = inner_backend
     cidx = None if corners is None else {k for k, m in enumerate(rmoves) if id(m) in corners}
     return ClPlan(q, False, rmoves, dwell_after, cidx, qs, oks, poses, e1m, spans, issues=list(found), left_out=left_out_,
-                  left_out_unknown=unknown_,
-                  guarded=guard is not None)
+                  left_out_unknown=unknown_, causes=causes_, left_at=left_at_, bad_spans=list(links.refused_spans),
+                  trimmed=trim_, guarded=guard is not None)
 
 
 def _arr_json(a) -> dict:
@@ -2617,6 +2791,10 @@ def _expand(station: Station, robot: Robot, program: Program, tools: Dict[str, o
     stock_g = [None]                # the step's studio.stock_guard.StockGuard (the stone present), with cut_guard
     left_out_steps = [0]            # cut points and moves the planner left out, over the program (the roughing record)
     left_out_unknown = [False]      # a step whose split report was missing
+    ledger_steps = [None]           # the cause ledger of the left-out cut samples, over the program (studio.causes)
+    rough_plans: Dict[int, tuple] = {}   # step index -> (setup index, plan) of the roughing steps (the roughing record)
+    bad_trans: List[tuple] = []     # (step before, step) of the moves between two segments that are not posted clean
+    trimmed_steps: List[dict] = []  # the non-cutting moves trimmed at the steps' ends (ClPlan.trimmed), with their step
 
     def guard_moves(Q, E) -> np.ndarray:
         """bool per sample of Q (n, dof) at table angles E (rad): the joint motion into it from the sample before
@@ -2636,14 +2814,25 @@ def _expand(station: Station, robot: Robot, program: Program, tools: Dict[str, o
         return out
 
     def guarded_link(what, qa, qb, ea, eb):
-        """links.link with the mounted statue cutter checked too (the guard as the link planner's backend)."""
+        """links.link with the mounted statue cutter checked too (the guard as the link planner's backend). With no
+        statue cutter guard (a roughing setup, any other step) the link is planned inside the cell's wrist turn
+        limit (the station's link_planning value and its cable allowance; studio.posture.wrist_scope): until
+        2026-11-28 the move into a step was planned with the robot's own limits (setup 3 of the statue roughing:
+        86 samples of the move into the step beyond the cable rule, refused at the cable check)."""
         inner = links.backend
         if cut_guard[0] is not None:
             links.backend = cut_guard[0]
-        try:
+            try:
+                return links.link(what, qa, qb, ea, eb)
+            finally:
+                links.backend = inner
+        from . import posture as _posture
+        wc = _posture.wrist_settings(links.cfg.get("wrist_turn_limit", WRIST_TURN_LIMITS.get(
+            str(getattr(station, "robot", "")))))
+        if robot.dof == 6:
+            wc = _posture.wrist_settings(_cell_limits.wrist_limit_from_cables(cab, wc))
+        with _posture.wrist_scope(robot, links.backend, wc, links):
             return links.link(what, qa, qb, ea, eb)
-        finally:
-            links.backend = inner
 
     links = _Links(station, robot, backend, part, msgs, errors, recs, table_mode)
     links.report = stage = _progress_events.stage_of(progress)   # PROGRESS: stages inside a step (progress panel)
@@ -2758,6 +2947,8 @@ def _expand(station: Station, robot: Robot, program: Program, tools: Dict[str, o
                 tq, te = list(planned[0]), list(planned[1])
                 tok = [True] * len(tq)
             else:
+                if not all(tok) or gmv.any():     # in contact, and no link planned for it (refused, or planning off)
+                    bad_trans.append((int(last.step), int(i)))
                 if any(hits):
                     msgs.append("step {}: the joint move into '{}' collides at {} of {} samples".format(
                         i + 1, label, sum(hits), len(tq)))
@@ -2804,8 +2995,18 @@ def _expand(station: Station, robot: Robot, program: Program, tools: Dict[str, o
         left_out_steps[0] += int(getattr(pl, "left_out", 0) or 0)
         if getattr(pl, "left_out_unknown", False):
             left_out_unknown[0] = True
+        if getattr(pl, "causes", None) is not None:
+            from . import causes as _causes
+            ledger_steps[0] = _causes.add(ledger_steps[0], pl.causes)
+            if pl.causes.get("total"):
+                msgs.append("step {}: {}".format(i + 1, "; ".join(t.strip() for t in _causes.lines(pl.causes))))
         if st.kind == "statue_rough" and pl.done and not int(getattr(pl, "left_out", 0) or 0):
             left_out_steps[0] += 1               # a roughing step that posts no cut counts as left out
+        if st.kind == "statue_rough":            # its posted cuts by position, read when the record is written
+            rough_plans[i] = (int(p.get("index", 0) or 0), pl)
+        for row_ in (getattr(pl, "trimmed", None) or []):
+            trimmed_steps.append(dict(row_, step=i + 1, **({"setup": int(p.get("index", 0) or 0) + 1}
+                                                          if st.kind == "statue_rough" else {})))
         for iss in pl.issues:                    # e.g. CHORD_GOUGE: a posted move into the part (statue steps)
             text = "step {}: {}: {}".format(i + 1, iss["code"], iss["message"])
             if iss.get("severity") == "error":
@@ -2821,7 +3022,7 @@ def _expand(station: Station, robot: Robot, program: Program, tools: Dict[str, o
             from . import statue_ops
             from . import stock_guard as _sg
             ref_ = _sg.step_ref(station, program, i, st.kind)
-            sb, _, _ = _sg.wrap(backend, robot, work, F, yaw[0], {} if ref_ is None else {_sg.REF_KEY: ref_}, station,
+            sb, _, _, _ = _sg.wrap(backend, robot, work, F, yaw[0], {} if ref_ is None else {_sg.REF_KEY: ref_}, station,
                                 part, tool)
             stock_g[0] = sb if isinstance(sb, _sg.StockGuard) else None
             cut_guard[0] = statue_ops.link_guard(sb, robot, work, F, yaw[0])
@@ -3063,7 +3264,22 @@ def _expand(station: Station, robot: Robot, program: Program, tools: Dict[str, o
                 if table_mode != "e1":
                     proc.all_off()                     # the operator or the PLC turns the table: drives off first
                 old = yaw[0]
-                yaw[0] = math.radians(float(p.get("yaw", 0.0)))
+                yaw_deg = float(p.get("yaw", 0.0))
+                if table_mode == "e1":
+                    # never a table angle outside the table's stated range: the equal angle inside it (whole turns)
+                    lo_, hi_ = table_settings(station.turntable)["e1_limits_deg"]
+                    tw_ = _cell_limits.table_window_deg(cab)
+                    if tw_ is not None:
+                        lo_, hi_ = max(lo_, tw_[0]), min(hi_, tw_[1])
+                    in_ = table_angle_in_range(yaw_deg, lo_, hi_)
+                    if in_ is None:
+                        errors.append("step {}: the setup's table angle {:g} deg has no equal angle inside the "
+                                      "table's range {:g} to {:g} deg: not posted".format(i + 1, yaw_deg, lo_, hi_))
+                    elif in_ != yaw_deg:
+                        msgs.append("step {}: the setup's table angle {:g} deg is outside the table's range {:g} to "
+                                    "{:g} deg: the equal angle {:g} deg is used".format(i + 1, yaw_deg, lo_, hi_, in_))
+                        yaw_deg = in_
+                yaw[0] = math.radians(yaw_deg)
                 rec = table_record(station, table_mode, math.degrees(yaw[0]))
                 if table_mode != "e1":
                     defer_index(i, rec, old, yaw[0])   # posted where the arm can wait while the table turns
@@ -3222,8 +3438,20 @@ def _expand(station: Station, robot: Robot, program: Program, tools: Dict[str, o
         if "stock" not in gaps:
             gaps = None
     # the roughing as planned, for the finishing steps that read it (studio.stock_guard.ROUGH_STATE)
+    rough_cuts = None
+    if rough_plans:
+        # what each roughing setup posts of its cuts, by position: the stone model credits these and no others
+        # (studio.stock_guard.swept_of). Two steps of one setup index add up.
+        from . import statue_ops as _so_r
+        rough_cuts = {}
+        for i_, (idx_, pl_) in sorted(rough_plans.items()):
+            rep_ = _so_r.rough_cut_report(pl_, entry_bad=any(b_ == i_ for _, b_ in bad_trans),
+                                          exit_bad=any(a_ == i_ for a_, _ in bad_trans))
+            have_ = rough_cuts.setdefault(str(idx_), {"posted": [], "left": [], "drop": []})
+            for k_ in have_:
+                have_[k_] += rep_[k_]
     rough_rec = _sg.record_rough(program, station, sum(int((~s.ok).sum()) for s in segs), len(errors),
-                                 left_out_steps[0], left_out_unknown[0])
+                                 left_out_steps[0], left_out_unknown[0], cuts=rough_cuts, trimmed=trimmed_steps)
     # the cell data warnings of the steps (stone not modelled, arm not covered, roughing not checked): with the
     # station's own in cell_warnings, the result header and the posted header
     cell_warn += _cell_warnings_from(msgs, cell_warn)
@@ -3260,6 +3488,9 @@ def _expand(station: Station, robot: Robot, program: Program, tools: Dict[str, o
                                            cab["table_neutral_deg"]))
             errors.append(e_)
             issues.append(Issue("CABLE_ALLOWANCE", "error", None, e_, float(cable["axes"]["table"]["over"])))
+    if ledger_steps[0] is not None:
+        from . import causes as _causes
+        msgs.extend("left out: " + t for t in _causes.lines(ledger_steps[0]))
     for e in errors:
         msgs.append("ERROR " + e)
     checked = bool(backend is not None and getattr(backend, "checks_collision", False))
@@ -3268,7 +3499,8 @@ def _expand(station: Station, robot: Robot, program: Program, tools: Dict[str, o
                      stats={"links_planned": links.planned, "link_plan_s": links.plan_s,
                             "tier3": _tier3_summary([r for r in links.t3 if not r.get("clr")]),
                             "clearance": _clearance_summary([r for r in links.t3 if r.get("clr")])},
-                     collision=collision, body_gaps=gaps, cable=cable, cell_warnings=list(cell_warn), rough_record=rough_rec)
+                     collision=collision, body_gaps=gaps, cable=cable, cell_warnings=list(cell_warn), rough_record=rough_rec,
+                     left_out_causes=ledger_steps[0])
 
 
 def _clearance_summary(rows: list) -> dict:
@@ -3468,6 +3700,38 @@ def _dead_ends(kinds, oks, cut) -> Tuple[int, int]:
     return lo, hi
 
 
+def _trim_rows(rmoves, oks, lo: int, hi: int, cut) -> List[dict]:
+    """What _dead_ends trims of a statue step's moves (those before lo and from hi on), as report rows: where
+    ("before the first cut", "after the last cut"), the samples, their move kinds, the first and last tool tip
+    (part frame, mm), how many of them are not reached, and for the moves after the last cut how far along that
+    cut's tool axis the first trimmed one lies and how far off the axis the stretch goes (0 = a straight retract).
+    The rows say what the count holds; they prove nothing about the moves (a "rapid" is a kind, not a proof that
+    the tool meets no stone), so the roughing record still counts every one of them as left out."""
+    n = len(rmoves)
+    out = []
+
+    def tip(k):
+        return [round(float(v), 3) for v in np.asarray(rmoves[k][1], float)]
+    if lo > 0:
+        out.append({"where": "before the first cut", "samples": int(lo), "kinds": sorted({rmoves[k][0] for k in range(lo)}),
+                    "not_reached": int(sum(1 for k in range(lo) if not oks[k])), "first_tip": tip(0),
+                    "last_tip": tip(lo - 1)})
+    if hi < n:
+        row = {"where": "after the last cut", "samples": int(n - hi),
+               "kinds": sorted({rmoves[k][0] for k in range(hi, n)}),
+               "not_reached": int(sum(1 for k in range(hi, n) if not oks[k])), "first_tip": tip(hi),
+               "last_tip": tip(n - 1)}
+        last = max((k for k in range(hi) if rmoves[k][0] in cut), default=None)
+        if last is not None and len(rmoves[last]) > 2:
+            p0, ax = np.asarray(rmoves[last][1], float), np.asarray(rmoves[last][2], float)
+            d = np.array([np.asarray(rmoves[k][1], float) - p0 for k in range(hi, n)])
+            row["kept_after_the_last_cut"] = int(hi - last - 1)
+            row["along_tool_axis_mm"] = [round(float(d[0] @ ax), 1), round(float(d[-1] @ ax), 1)]
+            row["off_tool_axis_mm"] = round(float(np.linalg.norm(np.cross(d, ax), axis=1).max()), 3)
+        out.append(row)
+    return out
+
+
 def _links_below_stock(station: Station, segs, robot: Optional[Robot] = None) -> str:
     """An error text when a non-cutting sample puts the TCP more than BELOW_STOCK_MM below the bottom of the stock
     (into the table or the fixture), else "". Plunges that finish a through-cut sit a little under the bottom, hence
@@ -3658,6 +3922,7 @@ class _Links:
         self.coll = backend is not None and bool(getattr(backend, "checks_collision", False))
         self.planned = 0
         self.refused = 0
+        self.refused_spans = []        # the spans (s, g) refused since the caller last cleared it (spans())
         self.plan_s = 0.0              # summed planning wall time of the links noted (Expansion.stats["link_plan_s"])
         self.t3 = []                   # per link that reached tier 3: its counts (Expansion.stats["tier3"])
         self._shell = None             # the clearance links' obstacle envelope (built once, shell())
@@ -3917,6 +4182,7 @@ class _Links:
             if refuse:                                 # never posted silently: an error stands
                 for s, why in sorted(refuse.items()):
                     self.refuse("{}: link from {}".format(what, s), why)
+                    self.refused_spans.append((int(s), int(s)))
             return out
         # the reuse tier's memory lives for this call: the links of one step, in their order (a step is planned in
         # one process, so the serial and the parallel expansion remember the same links)
@@ -3941,6 +4207,7 @@ class _Links:
                     g += 1
                 if refuse and k in refuse and g + 1 < n:
                     self.refuse("{}: link {} -> {}".format(what, k, g), refuse[k])
+                    self.refused_spans.append((int(k), int(g)))
                     k = g + 1
                     continue
                 if g + 1 < n and g - k >= 1:                       # a span k..g between two cuts
@@ -3956,6 +4223,7 @@ class _Links:
                             out.append((s, g, res))
                         elif fail:
                             self.refuse(lab, res.reason)
+                            self.refused_spans.append((int(s), int(g)))
                 k = g + 1
             else:
                 k += 1
@@ -4015,7 +4283,8 @@ def station_key(station: Station, program: Program, collisions: bool = False) ->
     d = asdict(station)
     d.pop("controller", None)
     for k in ("table", "floor_z_mm", "fixtures", "end_effector", "part_model", "selections", "ruled_for",
-              "ruled_cleared", "body_clearance", "rough_unchecked_ok", "cable_allowance"):   # unset fields: a station file keeps its key
+              "ruled_cleared", "body_clearance", "rough_unchecked_ok", "cable_allowance",
+              "path_accuracy_mm", "path_tolerance_stated"):   # unset fields: a station file keeps its key
         if d.get(k) in (None, [], ""):
             d.pop(k, None)
     blob = json.dumps(d, indent=1) + "\n" + program.name + "\n" + json.dumps(

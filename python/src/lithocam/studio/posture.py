@@ -36,6 +36,19 @@ Station link_planning "arm_configuration" (or the step parameter of the same nam
   "single" one configuration and no regions, whatever it leaves out (for measurement: what one configuration costs).
   "free"   the ladder's own choice per sample (the behaviour until 2026-11-23, kept for comparison and tests).
 
+Setup steps under a wrist turn limit (2026-11-28, planner round 10). A step whose moves all carry one table angle (a
+roughing setup: studio.statue_ops.statue_rough) and that is planned inside a wrist turn limit (the cable allowance of
+the cell) gets "setup_table" from studio.program, with one arm configuration and one wrist branch ("single",
+"fixed"). For it the plan first asks the IK alone how many cut samples have a solution inside the limit in one
+branch code at the generated table angle, and how far their solutions turn the wrist; the same is asked with the table
+turned by a constant (every setup_table_step_deg, inside the table's range). The turn that reaches the most is
+kept; of those that reach as many, the one whose solutions turn the wrist least on average (the table turns, not
+the wrist); of those, the smaller table turn. The branch code is then the one that reaches the most (the wrist
+branch by the rule). The spin about the tool axis is axis 6 alone on a spindle coaxial with it,
+so the ladder is asked for the least wrist turn: a small cost on max(|axis 4|, |axis 6|, |axis 4 + axis 6|) at
+every node, and the wrist of the joints the step starts from is not counted (the link into the step is the link
+planner's). Every check runs as before; a cut that stays out is left out with its cause (studio.causes).
+
 Nothing is loosened: the ladder, its 10 degree joint step, the collision checks, split_unfollowed, the link-end
 repair, the cutter guard and the link planner's verification all run as before on the sequence this module returns.
 The table offsets (`table_deg`) and the smallest gain that justifies a region (`min_gain_samples`) are planning
@@ -53,7 +66,12 @@ DEFAULTS: Dict[str, object] = {
     "min_gain_samples": 1,      # preference: a pass joins another region only when that cuts this many more samples
     "region_j1_gap_deg": 90.0,
     "wrist": "free",            # "free": the wrist branch (sign of joint 5) may differ between passes; "fixed": one branch  # preference: a region of another configuration is split where joint 1 jumps more
+    "setup_table": False,       # set by studio.program for a setup step under a wrist turn limit (module text)
+    "setup_table_step_deg": 10.0,   # preference: the table turns tried for such a step, every this many degrees
 }
+SETUP_BOUND_SAMPLES = 3000      # the IK count of a table turn is taken on at most this many cut samples (evenly)
+TURN_COST_WEIGHT = 1e-3         # preference: the ladder's cost of a node's wrist turn (rad^2) in a setup step; a
+#                                 joint step of 45 degrees between two cuts costs 0.6, so the path stays smooth
 MODES = ("one", "single", "free")
 CUT_KINDS = ("feed", "plunge")
 NAMES = {3: "front", 2: "front, other elbow", 1: "back, other elbow", 0: "back"}
@@ -215,6 +233,7 @@ class _Solver:
         self.max_step = math.radians(max_step_deg)
         self.ladder_calls = 0
         self.bound_checks = 0
+        self.node_cost = None        # an extra cost per ladder node (a setup step: the wrist turn), or None
 
     def rungs(self, moves, e_deg):
         """Per move the (spins, 4, 4) tool0 poses of statue_ops._pose_of (the move turned into the frame of the table
@@ -286,7 +305,7 @@ class _Solver:
         while a < n:
             b = next((x for x in bounds if x >= a + SO.LADDER_PIECE), n)
             res = ladder(rungs[a:b], self.backend, seed=seed, max_step=self.max_step, ext=ext[a:b], ext_seed=eseed,
-                         branches=br)
+                         branches=br, node_cost=self.node_cost)
             self.ladder_calls += 1
             for r, qq, ch in zip(res.rungs, res.joints, res.choice):
                 by[a + r] = (qq, ch)
@@ -307,6 +326,79 @@ class _Solver:
                 oks.append(False)
                 chosen.append(chosen[-1] if chosen else 0.0)
         return qs, oks, chosen
+
+
+def _turn_cost(wl, weight: float = TURN_COST_WEIGHT):
+    """Node cost of the ladder in a setup step: weight x max(|axis 4|, |axis 6|, |axis 4 + axis 6|)^2 (rad, from the
+    neutral angles of the wrist turn limit `wl`)."""
+    n4, n6 = math.radians(float(wl.get("neutral4_deg", 0.0))), math.radians(float(wl.get("neutral6_deg", 0.0)))
+
+    def cost(Q):
+        Q = np.asarray(Q, float)
+        d4, d6 = Q[..., 3] - n4, Q[..., 5] - n6
+        t = np.maximum(np.maximum(np.abs(d4), np.abs(d6)), np.abs(d4 + d6))
+        return weight * t * t
+    return cost
+
+
+def _setup_bound(sol, cfg, wl, moves, e_deg) -> tuple:
+    """(cut samples with a joint solution inside the limits of the solver's backend in one class, their mean least
+    wrist turn in whole degrees) of the class that reaches the most, then turns the wrist least: IK alone, every
+    spin candidate, each solution at the wind nearest the neutral wrist. Without a closed form: (0, inf)."""
+    ik = getattr(getattr(sol.backend, "cell", None), "analytic", None)
+    if ik is None or not len(moves):
+        return 0, math.inf
+    R = sol.rungs(moves, e_deg)
+    F = np.ascontiguousarray(np.concatenate(R), dtype=float)
+    n4, n6 = math.radians(float(wl.get("neutral4_deg", 0.0))), math.radians(float(wl.get("neutral6_deg", 0.0)))
+    ref = np.array([0.0, 0.0, 0.0, n4, 0.0, n6])
+    Ts = []
+    for a in range(0, len(F), 4096):
+        Q, ok = ik.solve(F[a:a + 4096])
+        W, ins = ik.wrap_near(Q, ref)
+        d4, d6 = W[..., 3] - n4, W[..., 5] - n6
+        t = np.maximum(np.maximum(np.abs(d4), np.abs(d6)), np.abs(d4 + d6))
+        Ts.append(np.where(ok & ins, t, np.inf))
+    T = np.concatenate(Ts).reshape(len(moves), -1, 8)
+    best = (0, math.inf)
+    for p in _classes(cfg):
+        t = T[:, :, _br(cfg, p)].reshape(len(moves), -1).min(axis=1)
+        got = np.isfinite(t)
+        key = (int(got.sum()), float(round(math.degrees(float(t[got].mean())))) if got.any() else math.inf)
+        if key[0] > best[0] or (key[0] == best[0] and key[1] < best[1]):
+            best = key
+    return best
+
+
+def _setup_table(sol, cfg, wl, moves, e_deg, iscut) -> dict:
+    """The constant table turn of a setup step (module text): {"cut_samples", "bound_samples", "in_limit_before",
+    "turn_deg_before", "shift_deg", "in_limit_after", "turn_deg_after", "tried"}. Counts and turns are those of
+    _setup_bound on at most SETUP_BOUND_SAMPLES cut samples. The turn that reaches the most cut samples is kept;
+    of those that reach as many, the one with the least mean wrist turn (the table turns, not the wrist); of
+    those, the smaller table turn."""
+    cut = np.nonzero(iscut)[0]
+    cut = cut[::max(int(math.ceil(len(cut) / float(SETUP_BOUND_SAMPLES))), 1)]
+    sub = [moves[k] for k in cut]
+    c0 = _setup_bound(sol, cfg, wl, sub, e_deg[cut])
+    best = (c0, 0.0)
+    out = {"cut_samples": int(iscut.sum()), "bound_samples": int(len(cut)), "in_limit_before": c0[0],
+           "turn_deg_before": None if not math.isfinite(c0[1]) else c0[1], "tried": 0}
+    step = float(cfg.get("setup_table_step_deg", 10.0))
+    e_lo, e_hi = float(cfg.get("e1_min", -360.0)), float(cfg.get("e1_max", 360.0))
+    k = 1
+    while step > 0 and k * step <= 180.0 + 1e-9:
+        for s_ in ((1.0, -1.0) if k * step < 180.0 - 1e-9 else (1.0,)):
+            ev = e_deg[cut] + s_ * k * step
+            if ev.min() < e_lo - 1e-9 or ev.max() > e_hi + 1e-9:
+                continue
+            got = _setup_bound(sol, cfg, wl, [_with_e1(m, e) for m, e in zip(sub, ev)], ev)
+            out["tried"] += 1
+            if got[0] > best[0][0] or (got[0] == best[0][0] and got[1] < best[0][1]):
+                best = (got, s_ * k * step)          # an equal count and turn keeps the smaller table turn
+        k += 1
+    out.update(shift_deg=float(best[1]), in_limit_after=int(best[0][0]),
+               turn_deg_after=None if not math.isfinite(best[0][1]) else best[0][1])
+    return out
 
 
 def followed(moves, qs, oks, lim) -> np.ndarray:
@@ -560,6 +652,14 @@ def limited_backend(backend, robot_w, cfg):
     """A view of the backend whose cell is _WristCell (the window of `cfg`): the backend's own methods run on the
     view, every attribute is read from and written to the backend itself (its collision scene, cutter and table
     state stay one), only `cell` differs. The backend is not changed. cfg None or no cell: the backend itself."""
+    inner = getattr(backend, "__dict__", {}).get("_inner") if backend is not None else None
+    if cfg is not None and inner is not None and "_run" in backend.__dict__:
+        # a backend that passes everything on to the one inside it (studio.parallel.PooledBackend: the parent's
+        # backend when workers share the collision checks): the view is made of the backend inside, and the pool
+        # wraps the view. A view of the wrapper itself found its IK methods through the wrapper's __getattr__,
+        # bound to the backend inside: the ladder then solved outside the wrist turn limit (planner round 10: a
+        # roughing setup posted 25,550 of 25,611 samples beyond the cable rule with two workers, none with one)
+        return type(backend)(limited_backend(inner, robot_w, cfg), backend._run)
     cell = getattr(backend, "cell", None) if backend is not None else None
     if cfg is None or cell is None:
         return backend
@@ -648,6 +748,24 @@ def plan(robot, backend, work, F, rmoves, q, spins, e1_deg, yaw0: float, max_ste
     if M is None or not n:
         return None
     lim = math.radians(max_step_deg)
+    q_seed = q                   # the joints pass 1 is solved from
+    if cfg.get("setup_table") and getattr(robot, "wrist_cfg", None) and iscut.any():
+        # a setup step under a wrist turn limit (module text): the table turned by a constant where the IK alone
+        # says more cut samples lie inside the limit; then the least wrist turn asked of the ladder
+        wl_ = robot.wrist_cfg
+        st_ = _setup_table(sol, cfg, wl_, moves, e_deg, iscut)
+        if st_["shift_deg"]:
+            e_deg = e_deg + st_["shift_deg"]
+            moves = [_with_e1(m, e) for m, e in zip(moves, e_deg)]
+            R_all = sol.rungs(moves, e_deg)
+            M = sol.mask(R_all)
+        sol.node_cost = _turn_cost(wl_)
+        q_seed = np.asarray(q, float).copy()
+        if len(q_seed) == 6:     # the wrist the step starts from is not counted: the link into the step is planned
+            q_seed[3] = math.radians(float(wl_.get("neutral4_deg", 0.0)))
+            q_seed[5] = math.radians(float(wl_.get("neutral6_deg", 0.0)))
+    else:
+        st_ = None
     # the main posture: reaches the most cut samples (IK and limits); ties: the start joints' posture
     C_ = list(_classes(cfg))
     reach = np.array([int((M[iscut][:, _br(cfg, p)].any(axis=1)).sum()) for p in C_])
@@ -659,11 +777,14 @@ def plan(robot, backend, work, F, rmoves, q, spins, e1_deg, yaw0: float, max_ste
            "posture_units": 0, "posture_table_tried": 0, "posture_table_units": 0, "posture_table_gain": 0,
            "posture_choice": "one configuration", "posture_regions": [_cname(cfg, main)], "posture_repositioning_moves": [],
            "posture_region_units": 0, "posture_region_gain": 0, "posture_region_mm": 0.0}
+    rep["posture_main_branches"] = [int(b) for b in _br(cfg, main)]
+    if st_ is not None:
+        rep["posture_setup_table"] = st_
     U = units(moves)
     rep["posture_units"] = len(U)
     # pass 1: the main configuration over the whole step
     rep["posture_prep_s"] = round(time.perf_counter() - t0, 1)
-    qs, oks, chosen = sol.solve(moves, e_deg, q, _br(cfg, main), rungs=R_all)
+    qs, oks, chosen = sol.solve(moves, e_deg, q_seed, _br(cfg, main), rungs=R_all)
     fol = followed(moves, qs, oks, lim)
     rep["posture_pass1_s"] = round(time.perf_counter() - t0 - rep["posture_prep_s"], 1)
     offset = {}                  # unit index -> table offset (deg)
@@ -683,6 +804,15 @@ def plan(robot, backend, work, F, rmoves, q, spins, e1_deg, yaw0: float, max_ste
         Mf = orig.ik_branch_mask(R_all) if orig is not None else None
         if Mf is not None:
             lost = Mf.any(axis=1) & ~M.any(axis=1) & iscut
+            # a cut the stone guard stops is not the cable's: its tool bodies are within their clearance of the
+            # stone present at any wrist angle (studio.causes; planner round 10: the count held 16,598 such cuts
+            # of 21,532 on the round 8 poses)
+            from . import causes as _causes
+            li = np.nonzero(lost)[0]
+            st_ = _causes.stone_stops(backend, robot, [R_all[k] for k in li], e_deg[li]) if len(li) else None
+            if st_ is not None:
+                rep["wrist_out_of_reach_stone_stopped"] = int(st_.sum())
+                lost[li[st_]] = False
             rep["wrist_out_of_reach_samples"] = int(lost.sum())
             rep["wrist_limit"] = wrist_text(wl)
             # where they fall in axis 5: the bends of their solutions inside the robot's own limits

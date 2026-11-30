@@ -426,8 +426,18 @@ def _edt_pass(D: np.ndarray, K: int, axis: int) -> np.ndarray:
 class Field:
     """Distance from points to an occupied voxel set, exact (Euclidean between voxel centres) up to `max_dist`, then
     clamped. `dist(P)` returns the distance to the solid's surface for points outside it as the centre distance
-    minus 0.6 cell (within about 0.3 cell, more on diagonals) and a negative value inside; points outside the grid
-    count as free."""
+    minus 0.6 cell (within about 0.3 cell, more on diagonals) and a negative value inside.
+
+    Points outside the grid (O60, 2026-11-28: they read max_dist, so a body just past the grid's end read clear):
+    every occupied node lies in the grid, so the segment from such a point to it crosses the grid's box at a point
+    within sqrt(2)/2 cell of a border node. In the field's own terms the distance is then at least the distance to
+    the box plus the least border value less (0.6 + sqrt(2)/2) cell. It grows with the distance from the grid, so a
+    far body still reads clear. Near the grid the value at the nearest grid node less the distance to it is the
+    tighter one (alone it would fall with distance and refuse every far body); the larger of the two, capped at
+    max_dist. This bound is a lower bound in the field's own terms (of the reading inside the grid), not of the
+    exact mesh distance: inside the grid the reading can be up to the stated cell term (about 0.3 cell, more on
+    diagonals) clearer than the exact mesh, and so can the bound outside it. A point with a coordinate that is not
+    finite (NaN or inf) reads NaN (not clear; before 2026-11-30 an inf coordinate read max_dist, clear)."""
 
     def __init__(self, occ: np.ndarray, origin, cell: float, max_dist: float):
         self.occ = np.asarray(occ, bool)
@@ -441,16 +451,30 @@ class Field:
             D = _edt_pass(D, K, axis)
         self.d = (np.sqrt(np.minimum(D, big)) * self.cell).astype(np.float32)
         self.shape = self.occ.shape
+        self.hi = self.origin + (np.array(self.shape) - 1) * self.cell
+        dd = self.d
+        self.border = float(min(dd[0].min(), dd[-1].min(), dd[:, 0].min(), dd[:, -1].min(), dd[:, :, 0].min(),
+                                dd[:, :, -1].min())) if dd.size else 0.0
 
     def dist(self, P) -> np.ndarray:
         P = np.asarray(P, float)
-        q = np.rint((P - self.origin) / self.cell).astype(np.int64)
-        ok = np.all((q >= 0) & (q < np.array(self.shape)), axis=-1)
+        with np.errstate(invalid="ignore"):
+            q = np.rint((P - self.origin) / self.cell).astype(np.int64)
+        ok = np.all((q >= 0) & (q < np.array(self.shape)), axis=-1) & np.all(np.isfinite(P), axis=-1)
         qq = np.where(ok[..., None], q, 0)
         d = self.d[qq[..., 0], qq[..., 1], qq[..., 2]].astype(float)
         inside = self.occ[qq[..., 0], qq[..., 1], qq[..., 2]]
         out = np.where(inside, -self.cell, d - 0.6 * self.cell)
-        return np.where(ok, out, self.max_dist)
+        box = np.linalg.norm(np.maximum(np.maximum(self.origin - P, P - self.hi), 0.0), axis=-1)
+        grow = box + self.border - (0.6 + math.sqrt(2.0) / 2.0) * self.cell
+        # the nearest grid node n: the distance is at least its own less |x - n| (1-Lipschitz); tight near the grid
+        qn = np.clip(q, 0, np.array(self.shape) - 1)
+        Pn = self.origin + qn * self.cell
+        dn = self.d[qn[..., 0], qn[..., 1], qn[..., 2]].astype(float)
+        on = np.where(self.occ[qn[..., 0], qn[..., 1], qn[..., 2]], -self.cell, dn - 0.6 * self.cell) - \
+            np.linalg.norm(P - Pn, axis=-1)
+        far = np.minimum(np.maximum(grow, on), self.max_dist)
+        return np.where(np.all(np.isfinite(P), axis=-1), np.where(ok, out, far), np.nan)
 
 
 def mesh_field(V, F, cell: float, max_dist: float, margin: float = 0.0, extra=None) -> Field:
@@ -1073,15 +1097,30 @@ class RoughResult:
     min_clearance_mm: float = math.inf    # nearest approach of the tool to the part
     feed_mm: float = 0.0
     messages: List[str] = field(default_factory=list)
+    # (setup frame R, SweptBoxes): boxes inside the volume this setup's cut rows sweep, for the stone model
+    # (studio.stock_guard: the depth of a body point inside them); None when the cutter gives none
+    swept: Optional[tuple] = None
+    # the cut rows as generated, setup frame: (pixel grid, pixels between two rows, [(level z, cut mask of the row
+    # pixels (nx, rows))], tool radius, flute length, height of the full disc above the tip or None). The stone
+    # model credits the posted part of them (studio.statue_ops.rough_credit); tools/rough_close.py finds in them
+    # the cuts that were not posted
+    row_cuts: Optional[tuple] = None
+    # with a floor: wanted, gouge-free tool positions the floor keeps the tip from, summed over levels; and the row
+    # pixels among them per level, [(level z, mask (nx, rows))]
+    floor_skipped_mm2: Optional[float] = None
+    floor_rows: Optional[list] = None
 
     def report(self) -> Dict[str, object]:
-        return {"table_deg": self.setup.table_deg, "tilt_deg": self.setup.tilt_deg, "levels": self.levels,
-                "moves": len(self.moves), "feed_m": round(self.feed_mm / 1000, 2),
-                "cut_area_dm2": round(self.cut_area_mm2 / 1e4, 2),
-                "refused_area_cm2": round(self.refused_area_mm2 / 100, 1),
-                "safe_stickout_mm": round(self.safe_stickout_mm, 1), "carved_dm3": round(self.carved_mm3 / 1e6, 3),
-                "gouge_mm": round(self.gouge_mm, 3),
-                "min_clearance_mm": None if not math.isfinite(self.min_clearance_mm) else round(self.min_clearance_mm, 3)}
+        out = {"table_deg": self.setup.table_deg, "tilt_deg": self.setup.tilt_deg, "levels": self.levels,
+               "moves": len(self.moves), "feed_m": round(self.feed_mm / 1000, 2),
+               "cut_area_dm2": round(self.cut_area_mm2 / 1e4, 2),
+               "refused_area_cm2": round(self.refused_area_mm2 / 100, 1),
+               "safe_stickout_mm": round(self.safe_stickout_mm, 1), "carved_dm3": round(self.carved_mm3 / 1e6, 3),
+               "gouge_mm": round(self.gouge_mm, 3),
+               "min_clearance_mm": None if not math.isfinite(self.min_clearance_mm) else round(self.min_clearance_mm, 3)}
+        if self.floor_skipped_mm2 is not None:          # only a setup with a floor reports it
+            out["floor_skipped_cm2"] = round(self.floor_skipped_mm2 / 100, 1)
+        return out
 
 
 def _runs_1d(mask_row: np.ndarray) -> List[Tuple[int, int]]:
@@ -1114,10 +1153,203 @@ def _segment_ok(mask: np.ndarray, g: Grid2, p, q) -> bool:
     return bool(ok.all() and mask[i, j].all())
 
 
+class SweptBoxes:
+    """A set of boxes inside the volume the roughing tool of one setup sweeps, and the exact distance from a point
+    to the outside of their union (setup frame, mm). It is the free distance the roughing leaves at a point, from
+    the safe side: every box lies in the swept volume, so the stone is outside their union and at least this far.
+
+    The cut of a level is the tool at the level's height along its rows (`rows` pixels apart, runs of `cut` pixels,
+    rough_setup). A tool of radius rho with its tip at z holds the full disc of radius rho from z + lift to z + flute
+    (lift: 0 for a flat tool, the corner radius of a bull nose, the radius of a ball). The run from x_a to x_b of the
+    row at y_r therefore sweeps, in every strip of y whose farthest line lies u <= rho from the row, the box
+    [x_a - e, x_b + e] x strip x [z + lift, z + flute] with e = sqrt(rho^2 - u^2). The strips are `sub` per pixel
+    and tile y; the heights are split at every level's z + lift and z + flute. So the boxes sit on a lattice of
+    strips and height intervals with x intervals in each, and the distance to the outside of the union is the least
+    of sqrt(dz^2 + dy^2 + dx^2) over the lattice cells, dx the distance along x to the nearest point of the cell
+    that no box holds. Not counted (so the bound stays low): plunges, the links between runs, the round ends of a
+    run beyond its boxes, the flutes of a tool that is not flat, bull or ball."""
+
+    def __init__(self, g: Grid2, rows: int, levels, rho: float, flute: float, lift: float = 0.0, sub: int = 2):
+        self.ok = False
+        rows, sub = max(int(rows), 1), max(int(sub), 1)
+        if not levels or not (rho > 0) or not (flute - lift > 0):
+            return
+        c = float(g.cell)
+        zs = np.array([float(z) for z, _ in levels])
+        lo_z, hi_z = zs + float(lift), zs + float(flute)
+        b = np.unique(np.round(np.r_[lo_z, hi_z], 6))
+        if len(b) < 2:
+            return
+        nt = len(b) - 1
+        runs = [np.asarray(m, bool)[:, ::rows] for _, m in levels]
+        nx, nr = runs[0].shape
+        M = np.zeros((nt, nr, nx), bool)
+        for k in range(len(levels)):
+            cover = (lo_z[k] <= b[:-1] + 1e-6) & (hi_z[k] >= b[1:] - 1e-6)
+            M[cover] |= runs[k].T[None]
+        d = np.diff(np.pad(M.reshape(nt * nr, nx), ((0, 0), (1, 1))).astype(np.int8), axis=1)
+        ks, i0 = np.nonzero(d == 1)
+        _, i1 = np.nonzero(d == -1)
+        if not len(ks):
+            return
+        xa, xb = g.lo[0] + i0 * c, g.lo[0] + (i1 - 1) * c
+        tt, rr_ = ks // nr, ks % nr
+        sy = c / sub
+        nq = int(g.shape[1]) * sub
+        ybot = float(g.lo[1]) - 0.5 * c                       # strip q holds y in ybot + [q, q + 1] sy
+        yrow = float(g.lo[1]) + rr_ * rows * c
+        qc = np.floor((yrow - ybot) / sy + 1e-9).astype(np.int64)       # the strip that starts at the row's line
+        K, X0, X1 = [], [], []
+        for o in range(-int(math.ceil(rho / sy)) - 1, int(math.ceil(rho / sy)) + 2):
+            q = qc + o
+            u = np.maximum(np.abs(ybot + q * sy - yrow), np.abs(ybot + (q + 1) * sy - yrow))
+            m = (q >= 0) & (q < nq) & (u <= rho)
+            if not m.any():
+                continue
+            e = np.sqrt(np.maximum(rho * rho - u[m] ** 2, 0.0))
+            K.append(tt[m] * nq + q[m])
+            X0.append(xa[m] - e)
+            X1.append(xb[m] + e)
+        if not K:
+            return
+        K, X0, X1 = np.concatenate(K), np.concatenate(X0), np.concatenate(X1)
+        self.xmin = float(X0.min())
+        self.span = float(X1.max()) - self.xmin + 1.0
+        order = np.argsort(K * self.span + (X0 - self.xmin), kind="stable")
+        K, X0, X1 = K[order], X0[order], X1[order]
+        reach = np.maximum.accumulate(K * self.span + (X1 - self.xmin))     # intervals that meet join
+        first = np.nonzero(np.r_[True, (K[1:] * self.span + (X0[1:] - self.xmin)) > reach[:-1]])[0]
+        self.X0, self.X1, self.key = X0[first], np.maximum.reduceat(X1, first), K[first]
+        self._ord = self.key * self.span + (self.X0 - self.xmin)
+        self.b, self.nt, self.nq, self.sy, self.ybot = b, nt, nq, sy, ybot
+        self.ok = True
+
+    def _dx(self, key, x) -> np.ndarray:
+        """Distance along x from x to the nearest point that no box of the lattice cell `key` holds (0 outside)."""
+        q = key * self.span + np.clip(x - self.xmin, 0.0, self.span - 1e-6)
+        pos = np.searchsorted(self._ord, q, side="right") - 1
+        ps = np.maximum(pos, 0)
+        inside = (pos >= 0) & (self.key[ps] == key) & (x >= self.X0[ps]) & (x <= self.X1[ps])
+        return np.where(inside, np.minimum(x - self.X0[ps], self.X1[ps] - x), 0.0)
+
+    def depth(self, P, cap: float) -> np.ndarray:
+        """Distance (mm, at most `cap`) from the points P (n, 3) to the outside of the boxes' union; 0 outside it."""
+        P = np.asarray(P, float).reshape(-1, 3)
+        out = np.zeros(len(P))
+        if not self.ok or not len(P):
+            return out
+        b, sy, ybot = self.b, self.sy, self.ybot
+        ytop = ybot + self.nq * sy
+        sel = np.nonzero((P[:, 2] > b[0]) & (P[:, 2] < b[-1]) & (P[:, 1] > ybot) & (P[:, 1] < ytop) &
+                         (P[:, 0] > self.xmin) & (P[:, 0] < self.xmin + self.span))[0]
+        if not len(sel):
+            return out
+        x, y, z = P[sel, 0], P[sel, 1], P[sel, 2]
+        t0 = np.clip(np.searchsorted(b, z, side="right") - 1, 0, self.nt - 1)
+        q0 = np.clip(np.floor((y - ybot) / sy).astype(np.int64), 0, self.nq - 1)
+        D = np.minimum(self._dx(t0 * self.nq + q0, x), float(cap))
+        D = np.minimum(D, np.minimum(np.minimum(z - b[0], b[-1] - z), np.minimum(y - ybot, ytop - y)))
+        D = np.maximum(D, 0.0)
+        live = np.nonzero(D > 0)[0]
+        wt = int(max(np.searchsorted(b, b + cap, side="right") - np.arange(len(b)))) + 1
+        wq = int(math.ceil(cap / sy)) + 1
+        for dt in range(-wt, wt + 1):
+            if not len(live):
+                break
+            t = t0[live] + dt
+            okt = (t >= 0) & (t < self.nt)
+            tc = np.clip(t, 0, self.nt - 1)
+            dz = np.maximum(np.maximum(b[tc] - z[live], z[live] - b[tc + 1]), 0.0)
+            okt &= dz < D[live]
+            if not okt.any():
+                continue
+            lv, tc, dz = live[okt], tc[okt], dz[okt]
+            for dq in range(-wq, wq + 1):
+                if dt == 0 and dq == 0:
+                    continue
+                q = q0[lv] + dq
+                okq = (q >= 0) & (q < self.nq)
+                qk = np.clip(q, 0, self.nq - 1)
+                yl = ybot + qk * sy
+                dy = np.maximum(np.maximum(yl - y[lv], y[lv] - (yl + sy)), 0.0)
+                okq &= dz * dz + dy * dy < D[lv] ** 2
+                if not okq.any():
+                    continue
+                j = lv[okq]
+                dx = self._dx(tc[okq] * self.nq + qk[okq], x[j])
+                D[j] = np.minimum(D[j], np.sqrt(dz[okq] ** 2 + dy[okq] ** 2 + dx * dx))
+            live = live[D[live] > 0]
+        out[sel] = D
+        return out
+
+
+def cutter_full_disc(cutter: "Cutter") -> Optional[float]:
+    """Height above the tip from which a cutter holds its full disc of radius `radius` up to its flute length (flat
+    0, bull nose its corner radius, ball its radius); None for a cutter that never does over a known height."""
+    if cutter.kind == "flat":
+        return 0.0
+    if cutter.kind == "bull":
+        return float(cutter.corner)
+    if cutter.kind == "ball":
+        return float(cutter.r)
+    return None
+
+
+@dataclass
+class Floor:
+    """A height map in a setup frame (mm): the lowest height the tool tip may take at a pixel (rough_setup). Pixel
+    (i, j) has its centre at lo + (i, j) * cell; -inf = no floor there. It keeps its own pixel lattice: the grid a
+    setup is roughed on is built from the stock the setups before it leave, so it can move between two plans."""
+    lo: np.ndarray
+    cell: float
+    z: np.ndarray
+
+    def __post_init__(self):
+        self.lo = np.asarray(self.lo, float).reshape(2)
+        self.cell = float(self.cell)
+        self.z = np.asarray(self.z, float)
+        if self.z.ndim != 2 or not (self.cell > 0) or not np.isfinite(self.lo).all():
+            raise ValueError("a floor is a 2D height map with a positive cell and a finite origin")
+        bad = np.isnan(self.z) | np.isposinf(self.z)
+        if bad.any():                  # a value that is not a height never reads as "no floor"
+            raise ValueError("the floor holds {} values that are not a height (NaN or +inf)".format(int(bad.sum())))
+
+    def at(self, g: "Grid2") -> np.ndarray:
+        """The floor at the pixel centres of g: the largest of the floor pixels around each centre (the one pixel
+        when the centre is a floor pixel's centre, else the two per axis that hold it between them, so a floor on
+        another lattice never reads lower than it is at a pixel it was written for); -inf where it holds none."""
+        nx, ny = self.z.shape
+
+        def pair(n_g, lo_g, lo_f):
+            u = (lo_g + g.cell * np.arange(n_g) - lo_f) / self.cell
+            r = np.rint(u)
+            same = np.abs(u - r) < 1e-6
+            return (np.where(same, r, np.floor(u)).astype(np.int64),
+                    np.where(same, r, np.floor(u) + 1).astype(np.int64))
+        out = np.full(g.shape, -np.inf)
+        for ix in pair(g.shape[0], float(g.lo[0]), float(self.lo[0])):
+            okx = (ix >= 0) & (ix < nx)
+            for iy in pair(g.shape[1], float(g.lo[1]), float(self.lo[1])):
+                oky = (iy >= 0) & (iy < ny)
+                v = self.z[np.clip(ix, 0, nx - 1)[:, None], np.clip(iy, 0, ny - 1)[None, :]]
+                out = np.maximum(out, np.where(okx[:, None] & oky[None, :], v, -np.inf))
+        return out
+
+    def save(self, path, **extra) -> None:
+        """Write the floor as an .npz file (lo, cell, z), with any extra arrays of the writer beside it."""
+        with open(path, "wb") as fh:
+            np.savez(fh, lo=self.lo, cell=np.float64(self.cell), z=self.z, **extra)
+
+    @staticmethod
+    def load(path) -> "Floor":
+        with np.load(str(path), allow_pickle=False) as d:
+            return Floor(d["lo"], float(d["cell"]), d["z"])
+
+
 def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: float, stepover: float,
                 allowance: float, clearance: float = 20.0, cell: float = 0.0, obstacles=(),
                 query: Optional[MeshQuery] = None, check_step: float = 0.0,
-                part_field: Optional[Field] = None) -> RoughResult:
+                part_field: Optional[Field] = None, floor: Optional[Floor] = None) -> RoughResult:
     """Z-level roughing of one setup in its own frame (z' = the tool axis), on the leftover stock, which is carved in
     place. Per level (stepdown apart, from the stock top down):
 
@@ -1131,7 +1363,23 @@ def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: f
 
     Passes are rows along x' `stepover` apart. A link stays at the level when the straight move is gouge free, else
     it retracts along the axis to `clearance` above the stock top (in the setup frame). The tool samples of every
-    cut are checked against the part mesh (`query`: exact distance; the tool's bottom disc and side)."""
+    cut are checked against the part mesh (`query`: exact distance; the tool's bottom disc and side).
+
+    Stock values after the carve (2026-11-28, planner round 10). The sign is the planner's leftover as before (a
+    node the footprint of a level covers is cleared). The value of a cleared node, and of a node that was air
+    already, is a lower bound of the distance from the node to stone: the distance to the outside of the boxes the
+    cut rows sweep (SweptBoxes), at most the stock's band; 0 for a cleared node that no box holds (cleared by the
+    footprint, not known to be swept: no free distance is claimed for it). Until then every cleared node carried
+    half a cell, which says nothing about the stone around it.
+
+    `floor` (a Floor in the setup frame; None = none: the moves and the stock are what they were before the
+    argument existed). The tool tip never goes under it: a level cuts a pixel only where the floor is at or under
+    the level, a link at the level does not cross a pixel whose floor is above it, and a link over the stock stays
+    over the floor. A pixel between two rows follows the floors of the two row pixels beside it as well as its own,
+    so the footprint that carves the stock never comes from beside a position the tip is kept from: the stone of a
+    floored cut stays in the stock and out of the swept boxes (the neighbouring cuts still take what their own
+    footprint covers). The wanted, gouge-free positions the floor keeps the tip from are counted
+    (floor_skipped_mm2)."""
     res = RoughResult(setup, [])
     R = setup.frame
     axis = setup.axis
@@ -1173,15 +1421,30 @@ def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: f
     M = np.zeros((nlev,) + g.shape, bool)
     M[lev_of, si, sj] = True
     rows = max(int(round(stepover / c)), 1)
+    Fe = None
+    if floor is not None:
+        Fz = floor.at(g)
+        jj = np.arange(g.shape[1])
+        j_lo = (jj // rows) * rows                               # the row at or before each pixel column
+        j_hi = np.minimum(j_lo + np.where(jj % rows > 0, rows, 0), ((g.shape[1] - 1) // rows) * rows)
+        Fe = np.maximum(Fz, np.maximum(Fz[:, j_lo], Fz[:, j_hi]))
+        res.floor_skipped_mm2 = 0.0
+        res.floor_rows = []
     moves: List[Move] = []
     pos_retracted = True
     safe_need = 0.0
     holder_r = [(r, ln) for r, ln in cutter.holder]
     carve_cols = []
+    cut_rows = []
     for k, zk in enumerate(levels):
         Mk = dilate(M[k], 0.75)
         need = dilate(Mk, rr / c)
         allowed = Hc <= zk + 1e-9
+        if Fe is not None:
+            under = Fe > zk + 1e-9                               # the tip would be under the floor here
+            res.floor_skipped_mm2 += float((allowed & need & under).sum()) * c * c
+            res.floor_rows.append((zk, (allowed & need & under)[:, ::rows].copy()))
+            allowed &= ~under
         T = np.maximum(np.where(np.isfinite(H), H, -np.inf), Stop)       # everything standing now
         ok_holder = np.ones(g.shape, bool)
         need_so = np.zeros(g.shape)
@@ -1210,6 +1473,8 @@ def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: f
         for r, ln in holder_r:
             Zl = np.maximum(Zl, dilate(T, r / c + 0.5) - off - cutter.stickout)
             off += ln
+        if Fe is not None:
+            Zl = np.maximum(Zl, Fe)                              # a link stays over the floor too
         # rows along x', boustrophedon
         flip = False
         for j in range(0, g.shape[1], rows):
@@ -1245,12 +1510,15 @@ def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: f
         # carve the stock: the tool footprint of this level, from the level up
         foot = dilate(cut, rr / c)
         carve_cols.append((zk, foot))
+        cut_rows.append((zk, cut))
         Stop = np.where(foot, np.minimum(Stop, zk), Stop)
     if moves and not pos_retracted:
         last = moves[-1][1] @ R.T
         moves.append(("rapid", np.array([last[0], last[1], z_safe]) @ R, axis))
     res.moves = moves
     res.safe_stickout_mm = safe_need
+    res.row_cuts = (g, rows, [(zk, cut[:, ::rows].copy()) for zk, cut in cut_rows], float(rr), float(cutter.flute),
+                    cutter_full_disc(cutter))
     # voxel carve of the stock (the planner's own leftover for the next setup)
     if carve_cols:
         zq = Qs[:, 2]
@@ -1260,8 +1528,20 @@ def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: f
             gone |= qok & foot[qi, qj] & (zq >= zk - 1e-9) & (zq <= zk + cutter.flute)
         before = float((stock.sdf < 0).sum())
         gi = idx[gone]
-        stock.sdf[gi[:, 0], gi[:, 1], gi[:, 2]] = np.float32(0.5 * stock.cell)
+        stock.sdf[gi[:, 0], gi[:, 1], gi[:, 2]] = np.float32(0.0)
         res.carved_mm3 = (before - float((stock.sdf < 0).sum())) * stock.cell ** 3
+        # the free distance of the nodes that are air now (cleared here or before, or never stone): a lower bound
+        lift = cutter_full_disc(cutter)
+        boxes = SweptBoxes(g, rows, cut_rows, rr, cutter.flute, lift) if lift is not None else None
+        if boxes is not None and boxes.ok:
+            res.swept = (np.asarray(R, float).copy(), boxes)
+            air = np.argwhere(stock.sdf >= 0)
+            d = boxes.depth((stock.origin + air * stock.cell) @ R.T, stock.band * stock.cell)
+            m = d > 0
+            if m.any():
+                a = air[m]
+                low = (d[m] * (1.0 - 1e-6)).astype(np.float32)          # float32 rounding stays under the bound
+                stock.sdf[a[:, 0], a[:, 1], a[:, 2]] = np.maximum(stock.sdf[a[:, 0], a[:, 1], a[:, 2]], low)
     res.feed_mm = sum(float(np.linalg.norm(b[1] - a[1])) for a, b in zip(moves, moves[1:]) if b[0] in ("feed", "plunge"))
     if query is not None and moves:
         g_mm, clr = gouge_flat(moves, cutter, query, allowance, check_step or c, part_field)
@@ -1370,7 +1650,7 @@ def make_model(V, F, table_radius: float = 0.0, table_height: float = 40.0, fiel
     F = np.asarray(F, np.int64)
     FC, FN, FA = face_geometry(V, F)
     extra = [table_mesh(table_radius, table_height)] if table_radius > 0 else []
-    fld = mesh_field(V, F, field_cell, field_max, margin=0.0, extra=extra)
+    fld = mesh_field(V, F, field_cell, field_max, margin=float(field_max), extra=extra)
     return Model(V, F, vertex_normals(V, F), FC, FN, FA, MeshQuery(V, F, query_h), fld, float(table_radius),
                  float(table_height))
 

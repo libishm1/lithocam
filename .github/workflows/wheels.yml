@@ -1,0 +1,113 @@
+name: wheels
+
+# Binary wheels with the compiled core (_lithocam, _lithocam_meshquery), Windows x64 and Linux x64 (manylinux_2_28),
+# Python 3.11, 3.12 and 3.13. Run by hand, or when a v* tag is pushed; on a tag the wheels are attached to the release.
+# Build: scikit-build-core (python/pyproject.toml). Test: each wheel is installed in a clean environment and checked
+# by python/tools/wheel_check.py (import, studio smoke offscreen, a pytest subset that needs the core).
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/cibuildwheel@v3.2.1
+        with:
+          package-dir: python
+          output-dir: wheelhouse
+        env:
+          CIBW_BUILD: "cp311-* cp312-* cp313-*"
+          CIBW_ARCHS_WINDOWS: AMD64
+          CIBW_ARCHS_LINUX: x86_64
+          CIBW_SKIP: "*-musllinux_* *-win32 *_i686"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_BUILD_FRONTEND: build
+          # the wheels are tested in the next job, in a clean runner environment with Qt libraries
+          CIBW_TEST_SKIP: "*"
+          # Linux: auditwheel copies libgomp into the wheel (the default repair step)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  test:
+    name: test ${{ matrix.os }} py${{ matrix.python }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4          # only for python/tools/wheel_check.py and python/tests; the wheel is tested, not the source
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse
+      - name: Qt libraries, Xvfb with software OpenGL for Qt3D, Liberation fonts
+        if: runner.os == 'Linux'
+        run: >
+          sudo apt-get update && sudo apt-get install -y libgl1 libegl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+          xvfb libgl1-mesa-dri fonts-liberation
+      - name: clean environment, wheel only
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          if [ "$RUNNER_OS" = "Windows" ]; then VPY="$RUNNER_TEMP/clean/Scripts/python"; else VPY="$RUNNER_TEMP/clean/bin/python"; fi
+          echo "VPY=$VPY" >> "$GITHUB_ENV"
+          TAG="cp$(echo '${{ matrix.python }}' | tr -d .)"
+          WHL=$(ls wheelhouse/lithocam-*-${TAG}-${TAG}-*.whl)
+          echo "wheel: $WHL"
+          "$VPY" -m pip install "${WHL}[studio,test]"
+      - name: import, studio smoke, test subset
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+          LITHOCAM_FORCE_CPU: "1"
+        run: |
+          cd "$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a "$VPY" "$GITHUB_WORKSPACE/python/tools/wheel_check.py"
+          else
+            "$VPY" "$GITHUB_WORKSPACE/python/tools/wheel_check.py"
+          fi
+
+  release:
+    name: attach to the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: wheelhouse
+      - name: create or update the release, upload the wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -l wheelhouse
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "lithocam ${GITHUB_REF_NAME#v} (alpha)" --notes "Wheels for Windows x64 and Linux x64 (Python 3.11, 3.12, 3.13). Install: pip install <file>.whl"
+          gh release upload "$GITHUB_REF_NAME" wheelhouse/*.whl --clobber

@@ -85,15 +85,19 @@ COLLISION_PART = {"mode": "pieces", "cell_mm": 25.0}
 # min(rating x L, (180/pi) x (L - D0 - h x b) / (R + r)), b the axis 5 bend with the pack outside (no rating given: the
 # vendor figure, flagged). L 1.4 m and r 43 mm are the dress pack of Hermansson et al. 2016 (Procedia CIRP 43, their
 # pack, used here only as example sizes); D0 0.9 m, R 100 mm and h 153 mm (R + r + a 10 mm clamp offset, the study's
-# layout) are round example values: 150.2 deg at a straight wrist. Which sign of axis 5 puts the pack outside is not
-# stated, so both senses count as toward the pack and a bend over 55 deg is refused. The table is declared to carry
-# no cable (an EXAMPLE statement). Only the IRB 6700 cell has the example; the UR10e cell has no cable data, so its
+# layout) are round example values: 150.2 deg at a straight wrist. The pack is stated on top of the forearm
+# (outside_bend_sign +1: on this robot model the pack is on the outside of the bend when axis 5 is positive), an
+# EXAMPLE statement (owner's decision of 2026-11-28; a real cell has one side, and the side is not chosen by how
+# much of the example it lets through). The rule, its 0.75 and the 55 deg cap toward the pack are unchanged: the
+# outside bend gets less twist (150.2 deg straight, about 78 deg at 90 deg), a bend toward the pack over 55 deg is
+# refused. The table is declared to carry no cable (an EXAMPLE statement). Only the IRB 6700 cell has the example; the UR10e cell has no cable data, so its
 # programs are planned but not posted until a user enters them.
 EXAMPLE_CABLE = {
     "irb6700": {"geometry": {"free_length_m": 1.4, "clamp_distance_m": 0.9, "forearm_radius_m": 0.10,
                              "pack_radius_m": 0.043, "bend_height_m": 0.153, "torsion_deg_per_m": 180.0,
-                             "note": "EXAMPLE lengths and EXAMPLE torsion rating, not a measurement of any real "
-                                     "cell nor a data sheet value"},
+                             "outside_bend_sign": 1,
+                             "note": "EXAMPLE lengths, EXAMPLE torsion rating and EXAMPLE pack side (on top of the "
+                                     "forearm), not a measurement of any real cell nor a data sheet value"},
                 "table": {"no_cable": True, "turned_by": "continuous axis",
                           "note": "EXAMPLE statement, not a check of any real table"}},
 }

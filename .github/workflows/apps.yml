@@ -1,0 +1,172 @@
+name: apps
+
+# Standalone studio: a PyInstaller one-folder build from the built wheels, Windows (zip) and Linux (AppImage).
+# Runs after the `wheels` workflow finished on a v* tag (or by hand with a wheels run id). Each app is unpacked in a
+# fresh folder and gated (packaging/app_gate.py: --selfcheck, --smoke offscreen). A failed gate blocks the upload.
+# Not run until a release push. Recipe and licences: packaging/.
+on:
+  workflow_run:
+    workflows: [wheels]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      wheels_run_id:
+        description: "run id of a finished wheels run (its artifacts are used)"
+        required: true
+      tag:
+        description: "release tag to attach to (empty: build and gate only)"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  RUN_ID: ${{ github.event.inputs.wheels_run_id || github.event.workflow_run.id }}
+
+jobs:
+  select:
+    name: select the wheels run
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.s.outputs.go }}
+      tag: ${{ steps.s.outputs.tag }}
+    steps:
+      - id: s
+        # Untrusted names (dispatch input, branch or tag name) reach the shell only through env, quoted.
+        env:
+          EV: ${{ github.event_name }}
+          IN_TAG: ${{ github.event.inputs.tag }}
+          WR_CONC: ${{ github.event.workflow_run.conclusion }}
+          WR_EVENT: ${{ github.event.workflow_run.event }}
+          WR_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          go=false; tag=""
+          if [ "$EV" = "workflow_dispatch" ]; then
+            go=true; tag="$IN_TAG"
+            # a dispatch may attach only to a release tag of the form v<digits>...
+            if [ -n "$tag" ] && ! [[ "$tag" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]; then echo "tag must look like v0.1.0a2"; exit 1; fi
+          fi
+          if [ "$EV" = "workflow_run" ] && [ "$WR_CONC" = "success" ] && [ "$WR_EVENT" = "push" ] \
+             && [[ "$WR_BRANCH" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]; then
+            go=true; tag="$WR_BRANCH"
+          fi
+          echo "go=$go" >> "$GITHUB_OUTPUT"; echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows app
+    needs: select
+    if: needs.select.outputs.go == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.tag || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-windows-latest
+          path: wheelhouse
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+      - name: clean environment from the wheel, extras studio ruled brep robot
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/appenv"
+          V="$RUNNER_TEMP/appenv/Scripts/python"
+          WHL=$(ls wheelhouse/lithocam-*-cp312-cp312-win_amd64.whl)
+          "$V" -m pip install "${WHL}[studio,ruled,brep,robot]" pyinstaller
+          echo "V=$V" >> "$GITHUB_ENV"
+          echo "VER=$("$V" -c 'import importlib.metadata as m; print(m.version("lithocam"))')" >> "$GITHUB_ENV"
+      - name: build
+        shell: bash
+        run: '"$V" packaging/build_app.py --out "$RUNNER_TEMP/appout" --name "lithocam-studio-$VER-win64"'
+      - name: gate, unpacked in a fresh folder
+        shell: bash
+        run: 'python packaging/app_gate.py "$RUNNER_TEMP/appout/lithocam-studio-$VER-win64.zip"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-windows
+          path: ${{ runner.temp }}/appout/lithocam-studio-*-win64.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux app
+    needs: select
+    if: needs.select.outputs.go == 'true'
+    runs-on: ubuntu-22.04          # the oldest glibc we support: the AppImage runs here and on newer systems
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.tag || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-ubuntu-latest
+          path: wheelhouse
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+      - name: Qt libraries for the offscreen gate (Mesa software OpenGL, Xvfb)
+        run: >
+          sudo apt-get update && sudo apt-get install -y libgl1 libegl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+          xvfb libgl1-mesa-dri fonts-liberation libxcb-cursor0
+      - name: "clean environment from the wheel, extras studio ruled brep (no robot extra: its Linux wheel needs glibc 2.39, this build runs on 22.04)"
+        run: |
+          python -m venv "$RUNNER_TEMP/appenv"
+          V="$RUNNER_TEMP/appenv/bin/python"
+          WHL=$(ls wheelhouse/lithocam-*-cp312-cp312-*manylinux*.whl)
+          "$V" -m pip install "${WHL}[studio,ruled,brep]" pyinstaller
+          echo "V=$V" >> "$GITHUB_ENV"
+          echo "VER=$("$V" -c 'import importlib.metadata as m; print(m.version("lithocam"))')" >> "$GITHUB_ENV"
+      - name: build the one-folder app and its tarball
+        run: '"$V" packaging/build_app.py --out "$RUNNER_TEMP/appout" --name "lithocam-studio-$VER-linux-x86_64"'
+      - name: AppDir and AppImage
+        # appimagetool is an upstream release asset (https://github.com/AppImage/appimagetool/releases, tag continuous);
+        # it is fetched here, in CI only, and checked against the sha256 below (the build verified locally on
+        # 2026-11-30). The continuous asset can change: a mismatch fails the job and the pin must be updated.
+        run: |
+          curl -fL -o "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          echo "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03  $RUNNER_TEMP/appimagetool" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          APPIMAGETOOL="$RUNNER_TEMP/appimagetool" bash packaging/make_appimage.sh \
+            "$RUNNER_TEMP/appout/dist/lithocam-studio" "$RUNNER_TEMP/appout" "$VER"
+      - name: gate, the tarball and the AppImage unpacked or run in a fresh place
+        run: |
+          xvfb-run -a python packaging/app_gate.py "$RUNNER_TEMP/appout/lithocam-studio-$VER-linux-x86_64.tar.gz"
+          APPIMG="$RUNNER_TEMP/appout/lithocam-studio-$VER-x86_64.AppImage"
+          QT_QPA_PLATFORM=offscreen xvfb-run -a "$APPIMG" --appimage-extract-and-run --selfcheck || \
+            QT_QPA_PLATFORM=offscreen xvfb-run -a "$APPIMG" --selfcheck
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-linux
+          path: |
+            ${{ runner.temp }}/appout/lithocam-studio-*-x86_64.AppImage
+            ${{ runner.temp }}/appout/lithocam-studio-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: attach to the pre-release
+    needs: [select, windows, linux]
+    if: needs.select.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: app-*
+          merge-multiple: true
+          path: apps
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.select.outputs.tag }}
+        run: |
+          ls -l apps
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "lithocam ${TAG#v} (alpha)" --notes "Apps for Windows x64 (zip) and Linux x64 (AppImage, tarball). Unsigned."
+          gh release upload "$TAG" apps/* --clobber

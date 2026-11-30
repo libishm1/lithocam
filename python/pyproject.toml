@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.10", "nanobind>=2.0"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "lithocam"
-version = "0.1.0a1"
+version = "0.1.0a2"
 description = "Verified CAM building blocks for stone: kerf, scallop, and stone feature input from quiddity"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -41,21 +41,18 @@ lithocam-studio = "lithocam.launcher:main"
 # the same launcher without a console window (Windows); its messages are then not visible, so diagnose with lithocam-studio
 lithocam-studio-gui = "lithocam.launcher:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.scikit-build]
+# The wheel compiles _lithocam and _lithocam_meshquery (bindings/, nanobind, OpenMP; python/CMakeLists.txt) and puts
+# them inside the lithocam package. The package data (Hershey fonts, post plug-ins, robot descriptors, tool library,
+# schemas) are the non-Python files of src/lithocam; scikit-build-core ships all of them.
+cmake.version = ">=3.18"
+cmake.build-type = "Release"
+wheel.packages = ["src/lithocam"]
+wheel.install-dir = "lithocam"
+build-dir = "build/{wheel_tag}"
 
-[tool.setuptools.package-data]
-# Hershey single-stroke font data and its notice (lithocam/drawing/data/HERSHEY_NOTICE.txt)
-"lithocam.drawing" = ["data/*.jhf", "data/*.txt"]
-# plug-in posts (Apache-2.0, ros-industrial-attic/robodk_postprocessors), loaded as data: vendor/NOTICE
-"lithocam.posts_compat" = ["vendor/*.py", "vendor/LICENSE", "vendor/NOTICE", "vendor/README.md"]
-# robot library descriptors and their schema (the robots themselves are fetched on demand, lithocam.robotlib)
-"lithocam.robotlib" = ["schema.json", "descriptors/*.json"]
-# user-defined end effectors: the file schema and the shipped tools exported to it (lithocam.endeffector)
-"lithocam.endeffector" = ["schema.json", "library/*.json"]
-"lithocam" = ["controller_profiles.json"]
-# the plain-data body record schema of the B-rep worker (lithocam.brep.record, docs/BREP_WORKER.md)
-"lithocam.brep" = ["record.schema.json"]
+[tool.scikit-build.cmake.define]
+LITHOCAM_TESTS = "OFF"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

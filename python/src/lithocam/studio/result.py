@@ -153,6 +153,8 @@ def save(path, station: "program.Station", prog: "program.Program", expansion: "
         "body_gaps": None,
         # the roughing as planned (studio.stock_guard.record_rough): another session reads it back
         "rough_record": getattr(expansion, "rough_record", None),
+        # the left-out cut samples of the statue steps, one first cause each (studio.causes.ledger)
+        "left_out_causes": getattr(expansion, "left_out_causes", None),
     }
     gaps = getattr(expansion, "body_gaps", None)
     if gaps is not None and len(gaps.get("stock", ())) == N:
@@ -250,6 +252,7 @@ def load(path) -> Loaded:
     ex.cable = h.get("cable")
     ex.cell_warnings = list(h.get("cell_warnings", []) or [])
     ex.rough_record = h.get("rough_record")
+    ex.left_out_causes = h.get("left_out_causes")
     if ex.rough_record:                  # the roughing as planned in that session, for the finishing steps here
         from . import stock_guard
         stock_guard.register_rough(ex.rough_record)

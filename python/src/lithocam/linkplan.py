@@ -1013,6 +1013,26 @@ def _shortcut(path, chk, E_of, rng, iters, swept=False):
     return out
 
 
+def _program_points(prog, _between=None):
+    """Joint positions of every move in a Tesseract program (state or joint waypoints)."""
+    from tesseract_robotics.tesseract_command_language import (InstructionPoly_as_MoveInstructionPoly,
+                                                               WaypointPoly_as_JointWaypointPoly,
+                                                               WaypointPoly_as_StateWaypointPoly)
+    pts = []
+    for ins in prog.flatten():
+        # The SWIG cast returns an owning copy and getWaypoint() a reference into it: keep the copy alive while wp is
+        # used (chained, the copy is freed at the end of the statement and wp dangles).
+        mv = InstructionPoly_as_MoveInstructionPoly(ins)
+        wp = mv.getWaypoint()
+        if _between is not None:
+            _between()                      # test hook: churn the heap between the cast and the use
+        if wp.isStateWaypoint():
+            pts.append(np.asarray(WaypointPoly_as_StateWaypointPoly(wp).getPosition(), float).flatten())
+        elif wp.isJointWaypoint():
+            pts.append(np.asarray(WaypointPoly_as_JointWaypointPoly(wp).getPosition(), float).flatten())
+    return pts
+
+
 def _ompl(chk, robot, backend, qa, qb, e, opt):
     """OMPL RRTConnect through the tesseract-robotics wheel on the backend's cell; returns joint waypoints or None."""
     from tesseract_robotics.tesseract_command_language import (CompositeInstruction, InstructionPoly_as_MoveInstructionPoly,
@@ -1045,16 +1065,6 @@ def _ompl(chk, robot, backend, qa, qb, e, opt):
                                                                           "DEFAULT")))
         return p
 
-    def extract(prog):
-        pts = []
-        for ins in prog.flatten():
-            wp = InstructionPoly_as_MoveInstructionPoly(ins).getWaypoint()
-            if wp.isStateWaypoint():
-                pts.append(np.asarray(WaypointPoly_as_StateWaypointPoly(wp).getPosition(), float).flatten())
-            elif wp.isJointWaypoint():
-                pts.append(np.asarray(WaypointPoly_as_JointWaypointPoly(wp).getPosition(), float).flatten())
-        return pts
-
     ns = "OMPLMotionPlannerTask"
     prof = ProfileDictionary()
     prof.addProfile(ns, "DEFAULT", OMPLRealVectorMoveProfile())
@@ -1066,7 +1076,7 @@ def _ompl(chk, robot, backend, qa, qb, e, opt):
         res = OMPLMotionPlanner(ns).solve(req)
     if not res.successful:
         return None, "OMPL RRTConnect: " + str(getattr(res, "message", "no solution"))
-    pts = extract(res.results)
+    pts = _program_points(res.results)
     smooth = None
     if opt.trajopt:
         try:
@@ -1085,7 +1095,7 @@ def _ompl(chk, robot, backend, qa, qb, e, opt):
                 treq.profiles = tp
                 tres = TrajOptMotionPlanner(tns).solve(treq)
             if tres.successful:
-                smooth = extract(tres.results)
+                smooth = _program_points(tres.results)
         except Exception:  # noqa: BLE001 - TrajOpt is an optional smoothing step; OMPL's path stands without it
             smooth = None
     return (pts, smooth), ""

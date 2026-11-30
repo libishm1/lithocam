@@ -15,7 +15,7 @@ from lithocam.studio import cam, program, statue_ops  # noqa: E402
 from lithocam.studio.core import lc  # noqa: E402
 
 from test_statue import mushroom  # noqa: E402
-from test_statue_studio import FIN, TOOLS_CSV, _station, _write_stl  # noqa: E402
+from test_statue_studio import FIN, TOOLS_CSV, _station, _write_stl, engage_measured_clean  # noqa: E402
 
 HOME = [0, 0, 0, 0, 30, 0]
 
@@ -92,7 +92,8 @@ def test_indexed_program_is_off_at_zero_and_keeps_the_other_steps(cell):
         statue_ops.indexed_steps("statue_finish5", dict(FIN, table="e1"), part[0], tools["B6"], 0)
 
 
-def test_indexed_program_expands_with_the_table_still_inside_each_step(cell):
+def test_indexed_program_expands_with_the_table_still_inside_each_step(cell, monkeypatch):
+    engage_measured_clean(monkeypatch)       # not about the engagement rule (test_statue_studio)
     tmp, tools, part = cell
     st = _station("irb6700", [2.0, 0.0, 0.9], {"diameter": 0.12, "height": 0.02, "driven": "e1",
                                                 "e1_limits_deg": [-400, 400], "e1_speed_deg_s": 30,
