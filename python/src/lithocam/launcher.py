@@ -119,11 +119,14 @@ def find_core(dirs: List[Path], suffixes: Optional[List[str]] = None) -> Tuple[O
 
 def installed_core() -> Optional[Path]:
     """An importable _lithocam outside the searched folders (pip-installed or bundled), else None."""
-    try:
-        spec = importlib.util.find_spec("_lithocam")
-    except (ImportError, ValueError):
-        return None
-    return Path(spec.origin) if spec is not None and spec.origin else None
+    for name in ("lithocam._lithocam", "_lithocam"):      # the module a wheel bundles, then a top-level one
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, ValueError):
+            continue
+        if spec is not None and spec.origin:
+            return Path(spec.origin)
+    return None
 
 
 def git_info(root: Optional[Path]) -> Tuple[str, str]:
@@ -182,7 +185,8 @@ def diagnose(core_override: str = "", env: Optional[Dict[str, str]] = None) -> D
     root = repo_root()
     core_env = core_override or env.get("LITHOCAM_CORE", "")
     dirs = search_dirs(root, core_env)
-    core, notes = find_core(dirs)
+    bundled = None if core_env else installed_core()
+    core, notes = (bundled, []) if bundled is not None and bundled.parent.name == "lithocam" else find_core(dirs)
     if core is None and not core_override:
         inst = installed_core()
         if inst is not None:
@@ -231,7 +235,7 @@ def prepare_env(d: Dict[str, object]) -> None:
     """What the old lithocam_studio_launch.cmd set: PYTHONPATH=<repo>/python/src and LITHOCAM_CORE, for this
     process and for the worker processes it starts (lithocam.worker.pool passes the environment on)."""
     core: Optional[Path] = d["core"]          # type: ignore[assignment]
-    if core is not None:
+    if core is not None and core.parent.name != "lithocam":      # a bundled core imports as lithocam._lithocam
         cdir = str(core.parent)
         os.environ["LITHOCAM_CORE"] = cdir
         if cdir not in sys.path:

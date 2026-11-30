@@ -234,6 +234,59 @@ transform on a grid padded with air (exact up to 250 mm, capped there), less h, 
 error term of section 8 statement 3; a cell with a stone corner reads as stone. On the statue the near band is 3 mm
 + 5.2 mm: a rigid body keeps 8.2 mm from the finished surface plus its clearance where no other stone is near.
 
+**The roughing as posted** (2026-11-28, planner round 10). The chain above is the roughing as generated. A roughing
+cut the planner did not post removed no stone, so a planned roughing program writes a record (`record_rough`, kept
+in the result file) and a finishing step reads it:
+
+- What the record counts. `unreachable`: posted samples that are not ok. `errors`: the program's errors (a refused
+  link is one). `left_out`: the cut samples generated and not posted, one per roughing step that posts no cut, AND
+  the non-cutting moves the planner trimmed at the ends of a step. `left_out_unknown`: a step whose report was
+  missing. For the reader the record also gives the two parts of `left_out` apart: `left_out_cuts`, and
+  `trimmed_moves` (the samples, and per stretch where it is, its move kinds, its first and last tool tip and how far
+  along the last cut's tool axis it lies). On the statue the trimmed moves are mostly the last retract of a setup
+  along the tool axis to the safe height, of which the cell reaches the first 5 mm.
+- The rule (`rough_refusal`). A finishing step is refused when any roughing program of its chain has `unreachable`,
+  `errors`, `left_out` or `left_out_unknown` set, or has no record. It reads `left_out` whole: trimmed non-cutting
+  moves refuse too, because a move's kind is not a proof that the tool meets no stone on it. `left_out_cuts` and
+  `trimmed_moves` are a report and change nothing in the rule.
+- What the stone model credits. Beside the grid, the model takes the depth of a body point inside the boxes the
+  roughing tool's flutes sweep (`statue.SweptBoxes`). The boxes are those of the posted cuts only, per cut: the
+  record lists per setup the pieces of its cuts that are posted, by position (`cuts`, "posted"), and a generated
+  cut pixel is credited when its centre lies on such a piece at its level (`statue_ops.rough_cover`,
+  `rough_credit`, `stock_guard.swept_of`). A left-out, dropped, refused or unreached cut is in no list and is
+  credited nothing; a chain with no record, a record without the list, or a setup without an entry is credited
+  nothing. The credit does not wait for a clean record; whether the step may post is the rule's question. The grid
+  itself is still carved by the chain as generated, which only the rule guards.
+- The joined credit (2026-11-29, planner round 11; `stock_guard.CutSolids`, `FreeCubes`, `cuts_of`). The depth of
+  a point inside one swept solid is at most the tool radius, under any body radius plus its clearance, so the free
+  space is joined. A credited solid is the cutting part of the tool (the full disc from `statue.cutter_full_disc`
+  up to the flute length the tool states; none stated, no credit), eroded by the roughing's path tolerance plus the
+  record's rounding, swept along one posted piece that lies on a generated level and normal to the setup axis: a
+  stadium prism. A posted piece that a dropped run lies on is left out. Two prisms of one setup whose lines are
+  closer than two radii add a pair box (in the frame of piece i, piece j on one side with its ends at v = va, vb,
+  max <= 2 r: u in the common range, v in [-r, min(va, vb) + r], w in the common range lies in their union; the
+  statue's rows are 18 mm apart with a 20 mm tool, so two sweeps overlap by 2 mm only). A cube of a 2.5 mm lattice
+  is free when its 8 corners lie in one solid, or when its centre is outside the blank (all three ray parities, and
+  near the surface the pseudo-normal sign, agree) and farther than half its diagonal from the blank's surface. The
+  bound is the distance to the cubes that are not free, by statement 8, exact up to 120 mm and capped there. It
+  holds against all stone, the part included, so the model takes the larger of it and the bound above, where a
+  caller needs more. A path tolerance that is not a number, a value that is not a number: no credit.
+- The clip to the blank (2026-11-29, planner round 11, model skin; `stock_guard.BlankClip`). All stone lies in the
+  blank the roughing starts from (the blank STL as the job states it, else the stock box), so outside it the
+  distance to the stone is at least the exact distance to the blank. Where a caller needs more, a point outside the
+  blank takes the larger of the bound and that distance. Outside needs the pseudo-normal sign at the closest point
+  and the parity of a +z ray to agree, farther than 1e-3 mm from the surface; a blank mesh that is not closed and
+  consistently oriented, or has a face of no area, gives no credit. Inside the blank nothing changes, so the fin
+  rule of the grid stays binding there. Without it, the grid's balls of radius h about the stone nodes and the
+  cubes that straddle the blank face read as stone up to about h outside the blank (the model-only skin).
+- Closing the roughing on what it posts (`tools/rough_close.py`). A setup of the chain may name a floor,
+  `table,tilt,floor=<file>#<sha256>,stepdown=<mm>`: a height map in the setup frame that the tool tip never goes
+  under (`statue.Floor`). The tool raises the floor of a setup, to the level above, at every generated cut pixel that
+  was not posted, and at the cuts that hang on a move that was not posted. The chain is generated again and the
+  stone of those cuts stays in the stock. The floor's file and hash are part of the setups text, so the chain's
+  identity and the record carry them; a missing or changed file is an error. No floor shortens a retract after the
+  last posted cut: trimmed moves stay in `left_out`.
+
 What is checked against it (`StockGuard`, wrapped round the step's backend for the ladder, the link-end repair, the
 link planner and the moves the expansion adds; the cutter guard wraps it): the tool's rigid bodies as coaxial
 cylinders along the tool axis (sampled every half cell, or every quarter radius for a wide body, each sample a ball
@@ -294,6 +347,11 @@ pose_cache_hits, certificates, certified_skips, cert_near_pairs, field_builds, f
    d > delta, the distance stays above d - delta (Zaragoza Chichell et al. 2024, Prop. 1, generalised).
 7. Joint step: for a revolute chain with |p - axis_j| <= R_j for every point p below joint j in every configuration,
    a joint step dq moves every point by at most `sum_j |dq_j| R_j`.
+8. Concave interpolation (the joined credit of section 5): for a closed set C, D its distance, a cap c and trilinear
+   weights w_k of x over the corners g_k of a cell of side s, `min(D(x), c)^2 >= sum_k w_k min(D(g_k), c)^2 -
+   s^2 sum_axes t (1 - t)`, because `min(D^2, c^2) - |x|^2` is the minimum of the affine `|y|^2 - 2 x.y` (y in C)
+   and the concave `c^2 - |x|^2`, so concave, and
+   `sum_k w_k |g_k|^2 - |x|^2 = s^2 sum_axes t (1 - t)`.
 
 ## References
 

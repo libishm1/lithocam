@@ -39,6 +39,8 @@ from typing import Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 CELLS = Path(__file__).resolve().parents[3] / "cells"
+if not CELLS.is_dir():                       # a wheel bundles cells/ inside the package
+    CELLS = Path(__file__).resolve().parent / "cells"
 
 # rad/s2 per joint. EXAMPLE values, not manufacturer data: 3.0 rad/s2 is the test assumption of the Pilz comparison
 # (outputs/2026-11-14/pilz_compare/REPORT.txt, section 2). Set the controller's limits for real use.

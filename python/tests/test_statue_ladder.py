@@ -126,13 +126,26 @@ def test_rest_step_works_where_the_finish_ball_left_stone_and_leaves_less():
     passes = O._passes("statue_rest", tris, small, p_rest)
     rep = O.REPORTS["_plan"]["statue_rest"]
     assert rep["rest_from"] == "leftover of B12"
-    assert rep["left_before_cm2"] > 0 and rep["left_after_cm2"] < 0.5 * rep["left_before_cm2"]
+    # O60 (2026-11-30): with the part field read soundly past its old grid the rest step leaves 5.5 of 10.7 cm2 (was
+    # 3.1): about 700 samples it posted before had the body 0.5 to 1 mm from the part, under the 1 mm margin, at
+    # points past the grid that the field read as clear. The share left is the measured one (0.51), not tuned lower
+    assert rep["left_before_cm2"] > 0 and rep["left_after_cm2"] < 0.55 * rep["left_before_cm2"]
     C = np.vstack([p.centres for p in passes])
     # nothing on the flat top the finishing ball already left within the target, away from the slot and the edges
     flat = ((np.abs(C[:, 0] - 30.0) > w / 2 + 8.0) & (C[:, 0] > 8.0) & (C[:, 0] < 52.0) & (C[:, 1] > 6.0)
             & (C[:, 1] < 14.0) & (C[:, 2] > 20.0))
     assert not flat.any()
     assert (np.abs(C[:, 0] - 30.0) < w / 2).any()                   # and the slot is worked
+    # the O60 fix itself: posted samples whose B4 body (4 to 40 mm up the axis, r 2; choose_axes's check) comes
+    # under the 1 mm margin of the part, by the exact signed mesh distance. Measured 467 with the fix, 1,161 with the
+    # old reading (clear past the grid); the bound sits between and fails if the fix is reverted
+    T_ = np.vstack([p.tips for p in passes])
+    A_ = np.vstack([p.axes for p in passes])
+    ts = np.arange(4.0, 40.0 + 1e-9, 0.25)
+    sd, _ = O.guard_signed(S.MeshQuery(V, F, 2.0), (T_[:, None, :] + A_[:, None, :] * ts[None, :, None]).reshape(-1, 3),
+                           30.0)
+    gap = np.where(np.isfinite(sd), sd, 30.0).reshape(len(T_), len(ts)).min(axis=1) - 2.0
+    assert int((gap < 1.0).sum()) < 700
     # the concave-radius map stays the rule without `previous`
     p_old = O._with_defaults("statue_rest", dict(model, previous_radius=6.0, mode="rest", step=0.5, stepover=0.6,
                                                  min_points=2))

@@ -5,6 +5,44 @@ from simulation, tests and review. The CAM layer is under test with partner fact
 no measured cut or controller run is published with this release. Read
 `docs/RELEASE_NOTES_0.1.0a1.md` ("Known limits") before you use a result.
 
+## [0.1.0a2] - 2026-11-30
+
+Tag `v0.1.0a2`. A normal GitHub release titled "lithocam 0.1.0a2 (alpha)". Release notes: `docs/RELEASE_NOTES_0.1.0a2.md`.
+
+### Added
+
+- Stone model of the statue planner: the roughing is credited per posted cut, joined across cuts. The joined credit
+  shrinks by `path_accuracy_mm` plus a stated corner tolerance, and there is no default path tolerance.
+- Blank clip: the stone model holds no stone outside the blank the roughing starts from.
+- Independent stone check `python/tools/stone_check.py`: posted Finish and Detail samples against the blank minus the posted
+  roughing sweeps, numpy only, no lithocam import.
+- The part field outside its grid is a 1-Lipschitz lower bound, not clear (O60).
+- Finishing engagement rule `stone_engagement_mm` (O69), with no default value: a cut sample with stone above the
+  part by more than the stated limit in the cutting part of the flute is left out (cause `stone_engagement`). The
+  rule is never skipped on a finishing step. The statue example reports its named refusal when there is no roughing
+  chain and no stone model.
+- Review fixes of the stone guard: sound without parity flags, with open blanks and with unplaced drops; a
+  non-finite coordinate in the statue field reads NaN.
+- Statue roughing: exits checked before planning, a shorter retract on a bad exit, an optional floor per setup, a
+  cause ledger in the plan, and `python/tools/rough_close.py` to close a roughing program on the cuts it posts.
+
+- Binary wheels (Windows x64, Linux x64; Python 3.11, 3.12, 3.13) with the compiled core inside the package.
+  The build backend is scikit-build-core (`python/pyproject.toml`, `python/CMakeLists.txt`); the CI is
+  `.github/workflows/wheels.yml`. The version is 0.1.0a2 in `python/pyproject.toml` and
+  `python/src/lithocam/__init__.py`. `lithocam-studio` finds the bundled core; `LITHOCAM_CORE` still overrides it.
+  The Linux CI wheel (`manylinux_2_28`) is unverified until the first CI run; a local Ubuntu 22.04 wheel passed.
+- An editable or source install (`pip install -e python`) now needs a C++ compiler, CMake and nanobind.
+- Standalone studio apps: a Windows zip, a Linux AppImage and a Linux tarball, built with PyInstaller from the
+  wheels, with a release gate, verified third-party licences and an apps CI (`packaging/`,
+  `.github/workflows/apps.yml`). The apps are unsigned. The Linux app has no robot planning (no Tesseract), because
+  its wheel needs glibc 2.39.
+- `CITATION.cff` and the README citation stay at 0.1.0a1 and its DOI on purpose until Zenodo issues the a2 DOI;
+  the all-versions DOI 10.5281/zenodo.24643212 always points to the latest.
+
+### Fixed
+
+- `linkplan` OMPL tier: a use-after-free on a Tesseract waypoint (the cast result was a temporary) crashed the process on Linux and Windows; the cast result is held now. The Linux planner works on glibc 2.39+ and is back in CI.
+
 ## [0.1.0a1] - 2026-11-29
 
 The first pre-release after the public commit 9898f5f. The version is 0.1.0a1 in `python/pyproject.toml` and

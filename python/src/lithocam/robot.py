@@ -42,6 +42,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 CELLS = Path(__file__).resolve().parents[3] / "cells"
+if not CELLS.is_dir():                       # a wheel bundles cells/ inside the package
+    CELLS = Path(__file__).resolve().parent / "cells"
 os.environ.setdefault("TESSERACT_RESOURCE_PATH", str(CELLS.parent))
 
 from tesseract_robotics.tesseract_common import FilesystemPath, GeneralResourceLocator, Isometry3d  # noqa: E402

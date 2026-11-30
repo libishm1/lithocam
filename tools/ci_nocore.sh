@@ -13,6 +13,8 @@ if [ $# -ge 1 ]; then
 else
   PY=python
 fi
-"$PY" -m pip install -q -e "python[test]"
+# Only the `test` extra of python/pyproject.toml, NOT the package: since 0.1.0a2 installing the package compiles
+# the core (scikit-build-core), which this job must not have. pytest finds the source through `pythonpath = ["src"]`.
+"$PY" -m pip install -q "pytest>=7" "ruckig>=0.14"
 mkdir -p junit
 "$PY" -m pytest -q -rs --durations=10 -p no:cacheprovider --junitxml=junit/nocore.xml python

@@ -58,12 +58,25 @@ FIN = {"tool": "B6", "stepover": 8.0, "step": 4.0, "families": "contour", "facin
        "rpm": 8000.0, "spins": 4, "tolerance": 0.05, "clearance": 10.0, "region": "42,54"}
 
 
+def engage_measured_clean(monkeypatch):
+    """For the tests that post a finishing step and are not about the engagement rule (O69): stock_guard.wrap
+    reports the rule as measured and passed, so the step posts its cuts with no stone model (planned without a
+    collision check). Since the review of 2026-11-30 (item 1) such a step refuses every cut; the rule has its own
+    tests (test_stone_engagement). TEST SCAFFOLDING: the program code keeps the refusal. The serial path
+    (LITHOCAM_WORKERS=1, the same plan bit for bit) so worker processes do not plan without the patch."""
+    from lithocam.studio import stock_guard as SG
+    monkeypatch.setenv("LITHOCAM_WORKERS", "1")
+    real = SG.wrap
+    monkeypatch.setattr(SG, "wrap", lambda *a, **k: tuple(real(*a, **k)[:3]) + ("",))
+
+
 def test_steps_are_registered():
     for k in ("statue_rough", "statue_finish5", "statue_rest", "statue_trace"):
         assert k in cam.GENERATORS and k in catalog.BY_ID and catalog.BY_ID[k].status == "done"
 
 
-def test_e1_finishing_turns_the_table_per_move_and_posts_rapid(cell):
+def test_e1_finishing_turns_the_table_per_move_and_posts_rapid(cell, monkeypatch):
+    engage_measured_clean(monkeypatch)
     tmp, tools, part = cell
     st = _station("irb6700", [2.0, 0.0, 0.9], {"diameter": 0.12, "height": 0.02, "driven": "e1",
                                                 "e1_limits_deg": [-400, 400], "e1_speed_deg_s": 30,
@@ -100,7 +113,8 @@ IO = {"angle": {"register": 0, "type": "float"}, "request": [{"do": 4, "value": 
       "done": {"di": 4, "value": True}, "release": [{"do": 4, "value": False}]}
 
 
-def test_indexed_table_on_the_ur10e_requests_and_waits(cell):
+def test_indexed_table_on_the_ur10e_requests_and_waits(cell, monkeypatch):
+    engage_measured_clean(monkeypatch)
     tmp, tools, part = cell
     st = _station("ur10e", [0.75, 0.0, 0.1], {"diameter": 0.12, "height": 0.02, "driven": "io", "io": IO}, tmp)
     p = {k: v for k, v in FIN.items() if k != "tool"}

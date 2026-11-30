@@ -1,14 +1,23 @@
 # Copyright 2026 The lithocam authors. SPDX-License-Identifier: Apache-2.0
 """Statue steps on a small generated figure (a 120 mm turned finial) on a turntable: an indexed statue_finish5 sector,
 and optionally one statue_rough setup. Coarse on purpose so it runs in under a minute; a real statue is a long run
-(examples/statue_turntable.py, docs/STATUE_MILLING.md). Simulated with collision checks and posted.
+(examples/statue_turntable.py, docs/STATUE_MILLING.md). Simulated with collision checks.
 
     python ops_statue_small.py
     python ops_statue_small.py --set FINISH_SECTOR_DEG=90
 
-ROUGH is off by default. On 2026-11-21 (integration head ba3aeff) statue_rough on this figure refused 35 to 43 links
-("the start configuration is in collision") on the IRB 6700 and the KR120; the statue link planner is being reworked
-on another branch. Turn ROUGH on to see the refusals; do not post a plan that has them.
+With ROUGH off (the default) the plan is NOT posted, and that is the expected end. A finishing step is checked by the
+engagement rule (stone_engagement, O69): stone more than the tool's engagement limit above the finished part must not
+meet the cutter. The rule needs the stone present (the stock after a statue_rough chain before the step) and the
+limit for the tool (Station.stone_engagement_mm, job data, no default). With no roughing step there is no stone model,
+so the rule refuses every cut sample and the Post gate refuses the plan. The example then prints
+"NOT POSTED ops_statue_small (stone_engagement)" with the reason; any other problem fails it. It does not invent a
+stone model to make the finish pass.
+
+ROUGH on gives the finishing step its stone model, but on 2026-11-30 (dev/planner10-stone 61ecc96) statue_rough on
+this figure still refused 19 to 45 links ("the start configuration is in collision") on the IRB 6700 and the KR120;
+the statue link planner is being reworked on another branch. Turn ROUGH on to see the refusals; do not post a plan
+that has them.
 
 Edit only PARAMS (or --set KEY=VALUE). Tool sizes and feeds are EXAMPLE values. Simulation only; a PASS is not proof
 of clearance until the owner checks the simulation by eye.
@@ -42,6 +51,10 @@ PARAMS = {
 # this example can post, NOT a measurement of any real cell: 270 deg is the joint restriction of Carlson et al. 2016
 # (Procedia CIRP 44) for another robot and dress pack. Enter your own: a limit measured by jogging the robot, or the
 # five dressing measurements (docs/STATUE_MILLING.md, studio.cell_limits).
+# The refusal this example expects with ROUGH off (studio.stock_guard.wrap): the finishing step has no stone model.
+NO_STONE_MODEL = ("no stone model to measure the tool's engagement against (no roughing step before it): the "
+                  "engagement rule refuses every cut sample")
+
 EXAMPLE_CABLE = {"wrist": {"measured_deg": 270.0, "date": "EXAMPLE, not a measurement"},
                  "table": {"measured_deg": 360.0, "date": "EXAMPLE, not a measurement"}}
 
@@ -151,6 +164,20 @@ def main():
         for e in r.errors[:3]:
             print("  error:", e.splitlines()[0][:160])
         station = s.save(str(out / "statue_small.lcs.json"))
+        # Expected with ROUGH off: the engagement rule refuses the finishing step (no stone model, see the docstring)
+        # and nothing else is wrong. Then the Post gate must refuse the plan, and this example prints NOT POSTED.
+        errs = [str(e).splitlines()[0] for e in r.errors]
+        codes = sorted({getattr(i, "code", "") for i in r.issues if getattr(i, "severity", "") == "error"})
+        if not P["ROUGH"] and errs and all(NO_STONE_MODEL in e for e in errs) and codes == ["ERROR"]:
+            try:
+                s.post("Statue", P["DIALECT"])
+            except api.ApiError as e:
+                if NO_STONE_MODEL not in str(e):
+                    raise SystemExit("FIX: refused for another reason: " + str(e).splitlines()[0])
+                print("NOT POSTED ops_statue_small (stone_engagement): {} ({} samples, {:.1f} s). Station {}".format(
+                    errs[0].split(": ", 1)[-1], r.samples, time.perf_counter() - t0, station))
+                return
+            raise SystemExit("FIX: the engagement rule refused every cut sample but the plan was posted")
         if not r.ok:
             raise SystemExit("FIX: statue plan not OK; run lc_check.py station {}".format(station))
         text = s.post("Statue", P["DIALECT"])

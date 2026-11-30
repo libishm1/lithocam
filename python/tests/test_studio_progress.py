@@ -337,6 +337,7 @@ def _fake_links(report=None):
 
     obj = L()
     obj.planned = []
+    obj.refused_spans = []          # _Links.refused_spans (6c94b8a): _spans appends each refused span (s, g)
     obj.report = report or PE.stage_of(None)
     obj._spans = types.MethodType(program._Links._spans, obj)
     return obj

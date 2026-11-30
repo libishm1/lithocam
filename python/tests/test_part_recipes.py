@@ -146,6 +146,7 @@ def test_check_step_refuses_an_unreadable_file(ocp_python, tmp_path):
 
 def test_plan_table_passes_the_api_checks(tmp_path):
     """Every PLANS entry builds a valid station (step kinds, parameters, tools) on a small box part. No planning."""
+    pytest.importorskip("numpy", reason="the part recipes need numpy")
     pytest.importorskip("lithocam.studio.core", reason="the _lithocam core is not built", exc_type=ImportError)
     sys.path.insert(0, str(PARTS))
     try:

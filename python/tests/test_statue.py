@@ -297,3 +297,43 @@ def test_links_never_head_for_the_table():
         moves, _ = S.passes_to_moves(m, cut, passes, clearance=15.0, e1=e1)
         z = np.array([mv[1][2] for mv in moves if mv[0] == "rapid"])
         assert z.min() >= 1.0 - 1e-9
+
+
+def test_the_part_field_past_its_grid_is_a_growing_lower_bound():
+    """O60 (2026-11-28): Field.dist read max_dist outside its grid, and the grid ends two cells past the part, so a
+    75 mm body 12 mm above a flat top read clear. Past the grid it now reads the distance to the grid's box plus the
+    least border value less (0.6 + sqrt(2)/2) cell, capped at max_dist: the body above the top is refused, a far
+    body still reads clear, the bound is under the true distance, and a point that is not a number is not clear."""
+    V = np.array([[x, y, z] for x in (0.0, 200.0) for y in (0.0, 200.0) for z in (0.0, 50.0)], float)
+    F = np.array([[0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3],
+                  [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5]])
+    fld = S.mesh_field(V, F, 4.0, 90.0)
+    body = S.Cutter("flat", 37.5, 37.5, 60.0, 37.5, 60.0)              # a 75 mm body from the tip up
+    tip, ax = np.array([[100.0, 100.0, 62.0]]), np.array([[0.0, 0.0, 1.0]])
+    assert not S.body_clear(fld, tip, ax, body, 0.0)[0]                   # 12 mm over the top: not clear
+    assert S.body_clear(fld, tip + np.array([0.0, 0.0, 150.0]), ax, body, 0.0)[0]   # far over it: clear
+    rng = np.random.default_rng(0)
+    P = rng.uniform([-150.0, -150.0, -150.0], [350.0, 350.0, 250.0], (4000, 3))
+    box_d = np.linalg.norm(np.maximum(np.maximum(V.min(0) - P, P - V.max(0)), 0.0), axis=1)
+    d = fld.dist(P)
+    out = np.linalg.norm(np.maximum(np.maximum(fld.origin - P, P - fld.hi), 0.0), axis=1) > 0.5 * fld.cell
+    assert out.sum() > 1000
+    assert np.all(d[out] <= box_d[out] + 1e-6)                          # under the true distance past the grid
+    assert np.all(d[out] <= fld.max_dist)
+    far = out & (box_d > fld.max_dist + 6 * fld.cell)                   # the grid reaches 2 cells past the part
+    assert far.any() and np.all(d[far] == fld.max_dist)
+    assert not (fld.dist(np.array([[np.nan, 0.0, 0.0]]))[0] >= 0)
+
+
+def test_the_part_field_reads_a_coordinate_that_is_not_finite_as_not_clear():
+    """Review of 2026-11-30, item 7: a point with an inf coordinate read max_dist (clear); now it reads NaN, as a
+    NaN point does. A body sample at inf is then not clear (body_clear refuses a NaN gap)."""
+    V = np.array([[x, y, z] for x in (0.0, 200.0) for y in (0.0, 200.0) for z in (0.0, 50.0)], float)
+    F = np.array([[0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3],
+                  [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5]])
+    fld = S.mesh_field(V, F, 4.0, 90.0)
+    P = np.array([[np.inf, 0.0, 0.0], [0.0, -np.inf, 60.0], [100.0, 100.0, np.inf], [np.nan, np.inf, 0.0],
+                  [100.0, 100.0, 300.0]])
+    d = fld.dist(P)
+    assert np.isnan(d[:4]).all() and d[4] == fld.max_dist
+    assert fld.dist(P[None])[0].shape == (5,) and np.isnan(fld.dist(P[None])[0, :4]).all()

@@ -229,8 +229,10 @@ def examples(only: str = ""):
 
 
 # Examples whose run may end in a named refusal of the Post gate (a known planner gap, docs/STATUE_MILLING.md): the
-# last line starts with NOT POSTED and names the issue code. Any other ending than PASS fails.
-EXPECTED_NOT_POSTED = {"ops_disc_saw": "CABLE_ALLOWANCE"}
+# last line starts with NOT POSTED and names the issue code, or for an untyped error the rule's cause name
+# (studio.causes): ops_statue_small finishes with no roughing chain before it, so the engagement rule has no stone
+# model and refuses every cut sample. Any other ending than PASS fails.
+EXPECTED_NOT_POSTED = {"ops_disc_saw": "CABLE_ALLOWANCE", "ops_statue_small": "stone_engagement"}
 
 
 def run_example(path: Path, timeout: float = EXAMPLE_TIMEOUT_S):

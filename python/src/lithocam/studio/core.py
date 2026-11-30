@@ -1,6 +1,6 @@
 # Copyright 2026 The lithocam authors. SPDX-License-Identifier: Apache-2.0
-"""Locate the compiled C++ core (_lithocam). Order: an installed or bundled module, the LITHOCAM_CORE directory,
-then the repo's build_py/Release and build_py."""
+"""Locate the compiled C++ core (_lithocam). Order: the LITHOCAM_CORE directory (an override), the module a wheel bundles in the
+lithocam package, an installed top-level module, then the repo's build_py/Release and build_py."""
 from __future__ import annotations
 
 import math
@@ -10,17 +10,32 @@ from pathlib import Path
 
 
 def _load():
+    pkg = Path(__file__).resolve().parents[1]      # the lithocam package folder (a wheel bundles the module there)
+    repo = Path(__file__).resolve().parents[4]
+    env = os.environ.get("LITHOCAM_CORE", "")
+    if env and Path(env).is_file():          # LITHOCAM_CORE may name the module file itself
+        env = str(Path(env).parent)
+    if env and Path(env).resolve() == pkg:   # a worker passes the bundled folder on: that is no override
+        env = ""
+    if env and Path(env).is_dir() and env not in sys.path:     # an explicit LITHOCAM_CORE wins over the bundled module
+        sys.path.insert(0, env)
+        try:
+            import _lithocam
+            return _lithocam
+        except ImportError:
+            sys.path.remove(env)
+    try:
+        from lithocam import _lithocam           # the module a wheel bundles
+        return _lithocam
+    except ImportError:
+        pass
     try:
         import _lithocam
         return _lithocam
     except ImportError:
         pass
-    repo = Path(__file__).resolve().parents[4]
-    env = os.environ.get("LITHOCAM_CORE", "")
-    if env and Path(env).is_file():          # LITHOCAM_CORE may name the module file itself
-        env = str(Path(env).parent)
-    for d in [env, repo / "build_py" / "Release", repo / "build_py"]:
-        if d and Path(d).is_dir() and str(d) not in sys.path:
+    for d in [repo / "build_py" / "Release", repo / "build_py"]:
+        if Path(d).is_dir() and str(d) not in sys.path:
             sys.path.insert(0, str(d))
             try:
                 import _lithocam
