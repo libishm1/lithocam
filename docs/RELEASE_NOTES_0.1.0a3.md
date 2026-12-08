@@ -226,5 +226,5 @@ Read `docs/KNOWN_GAPS_0.1.0a3.md` before posting anything. It lists every open S
 
 ## Citation
 
-DOI of this version: assigned after publication. The all-versions DOI
+DOI of this version: [10.5281/zenodo.24981217](https://doi.org/10.5281/zenodo.24981217). The all-versions DOI
 `10.5281/zenodo.24643212` always points to the latest release. See `CITATION.cff`.
