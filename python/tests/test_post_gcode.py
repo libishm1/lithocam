@@ -12,6 +12,19 @@ from lithocam import post  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MACHINES = ROOT / "examples" / "gcode_machines"
+POCKETS = {"T1": 1, "T2": 2, "W7": 7}   # the tools of these tests, in the cell I/O tool_change pockets
+
+
+def machine(name, **kw):
+    """A shipped machine file with POCKETS added to its cell I/O. The shipped files list no pockets, and a length
+    compensation template with {pocket} and no pocket number refuses the machine post (claim C3, 2026-12-06)."""
+    d = post.MillMachine.load(MACHINES / name).to_dict()
+    if d.get("io"):
+        tc = dict(d["io"].get("tool_change") or {})
+        tc["pockets"] = dict(POCKETS, **(tc.get("pockets") or {}))
+        d["io"] = dict(d["io"], tool_change=tc)
+    d.update(kw)
+    return post.MillMachine.from_dict(d)
 
 
 def pose(tip_mm, axis):
@@ -45,7 +58,7 @@ def recs_from(points, feed=600.0, rpm=8000.0, tool="T1", lead=True):
 
 
 def ac_machine(**kw):
-    d = post.MillMachine.load(MACHINES / "generic_5axis_ac.json").to_dict()
+    d = machine("generic_5axis_ac.json").to_dict()
     d.update({"table_pivots": {"primary": [0.0, 30.0, -120.0], "secondary": [5.0, -10.0, -80.0]},
               "feed_mode": "G94", "max_rotary_step_deg": None})
     d.update(kw)
@@ -53,8 +66,8 @@ def ac_machine(**kw):
 
 
 def test_example_machines_load_and_bad_definitions_are_refused():
-    m3 = post.MillMachine.load(MACHINES / "generic_3axis.json")
-    m5 = post.MillMachine.load(MACHINES / "generic_5axis_ac.json")
+    m3 = machine("generic_3axis.json")
+    m5 = machine("generic_5axis_ac.json")
     assert m3.kinematics == "3axis" and m5.kinematics == "table" and m3.placeholder and m5.placeholder
     d = m3.to_dict()
     for bad in ({"arcs": True, "kinematics": "table", "axes": m5.axes}, {"tcp": True}, {"axes": {"x": "X", "y": "Y",
@@ -94,7 +107,7 @@ def test_three_axis_reads_back_equal_and_refuses_a_tilted_tool():
     pts = [((x, y, 5.0 + 0.01 * x), (0, 0, 1), True) for y in (0.0, 4.0) for x in np.linspace(0, 40, 21)]
     pts = [((0, 0, 30.0), (0, 0, 1), False)] + pts
     recs = recs_from(pts)
-    mc = post.MillMachine.load(MACHINES / "generic_3axis.json")
+    mc = machine("generic_3axis.json")
     texts = post.write_gcode(recs, mc)
     assert len(texts) == 1
     chk = post.compare_gcode(recs, texts, mc)
@@ -117,7 +130,7 @@ def test_three_axis_reads_back_equal_and_refuses_a_tilted_tool():
 def test_process_m_codes_wrap_the_cuts():
     pts = [((0, 0, 20.0), (0, 0, 1), False)] + [((x, 0, 2.0), (0, 0, 1), True) for x in range(0, 50, 5)]
     recs = recs_from(pts, rpm=9000)
-    mc = post.MillMachine.load(MACHINES / "generic_3axis.json")
+    mc = machine("generic_3axis.json")
     text = post.write_gcode(recs, mc)[0]
     lines = [l.split(" ", 1)[1] if l.startswith("N") else l for l in text.splitlines()]
     cuts = [k for k, l in enumerate(lines) if l.startswith("G1 ")]
@@ -132,6 +145,10 @@ def test_process_m_codes_wrap_the_cuts():
     assert "T7 M6" in text and "G43 H7" in text and "G49" in text
     warn = []
     bare = post.MillMachine.from_dict(dict(mc.to_dict(), io=None))
+    # no cell I/O and a length_comp template with {pocket}: no length compensation, the machine post is refused
+    with pytest.raises(post.GcodeError, match=r"record 1 \(tool_change\) has no tool length compensation"):
+        post.write_gcode(recs, bare)
+    bare = post.MillMachine.from_dict(dict(mc.to_dict(), io=None, length_comp=None))   # a machine set by hand
     text = post.write_gcode(recs, bare, warnings=warn)[0]
     bare_lines = [l.split(" ", 1)[1] if l.startswith("N") else l for l in text.splitlines()]
     assert "M3" not in bare_lines and "map to the cell's spindle I/O" in text
@@ -140,7 +157,7 @@ def test_process_m_codes_wrap_the_cuts():
 
 def test_arcs_fit_and_read_back():
     R = 25.0
-    mc = post.MillMachine.from_dict(dict(post.MillMachine.load(MACHINES / "generic_3axis.json").to_dict(),
+    mc = post.MillMachine.from_dict(dict(machine("generic_3axis.json").to_dict(),
                                          arcs=True, line_numbers=0))
 
     def circle(n, plane="xy", cw=False):
@@ -236,7 +253,7 @@ def test_split_subprograms_and_files_keep_the_path():
         pts += [((x, y, 2.0 + 0.001 * x * y), (0, 0, 1), True) for x in range(0, 100, 2)]
         pts.append(((98, y, 10.0), (0, 0, 1), False))
     recs = recs_from(pts)
-    base = post.MillMachine.load(MACHINES / "generic_3axis.json").to_dict()
+    base = machine("generic_3axis.json").to_dict()
     whole = post.write_gcode(recs, base)[0]
     ref = [g.tip for g in post.gcode_points(whole, base)]
     for split in ("subprograms", "files"):
@@ -293,7 +310,7 @@ def test_dome_raster_posts_three_axis_and_reads_back_equal(dome_setup):
                                                          "tolerance": 0.01})])
     ex = program.expand(st, program.load_robot("ur10e"), prog, tools, part)
     W = st.work_frame()
-    mc = post.MillMachine.load(MACHINES / "generic_3axis.json")
+    mc = machine("generic_3axis.json")
     texts = post.write_gcode(ex.records, mc, work_frame=W)
     chk = post.compare_gcode(ex.records, texts, mc, work_frame=W)
     cl = post.cl_points(ex.records, W)
@@ -321,7 +338,7 @@ def test_dome_surfacing5_posts_on_an_ac_table_and_reads_back(dome_setup):
     cl = post.cl_points(ex.records, W)
     assert sum(1 for _, a, c in cl if c and a[2] < math.cos(math.radians(5))) > 20     # tilted cutting points
     with pytest.raises(post.GcodeError, match="vertical"):
-        post.write_gcode(ex.records, post.MillMachine.load(MACHINES / "generic_3axis.json"), work_frame=W)
+        post.write_gcode(ex.records, machine("generic_3axis.json"), work_frame=W)
     for kw in ({}, {"max_rotary_step_deg": 2.0, "feed_mode": "G93", "rotary_feed_deg_min": 3600.0}, {"tcp": True}):
         mc = ac_machine(**kw)
         warn = []

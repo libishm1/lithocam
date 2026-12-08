@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "lithocam/diagnostics.schema.json",
+  "title": "lithocam diagnostic record",
+  "description": "One line of a diagnostics JSONL file (lithocam.diagnostics.records). Codes: docs/ERRORS.md. step and setup are 1-based. Lengths in mm.",
+  "type": "object",
+  "required": ["code", "severity", "step", "setup", "sample", "pair", "depth_mm", "clearance_mm", "gap_mm", "tried", "message", "versions", "schema"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": 1},
+    "code": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]*$"},
+    "severity": {"enum": ["error", "warning", "info"]},
+    "step": {"type": ["integer", "null"], "minimum": 1},
+    "setup": {"type": ["integer", "null"], "minimum": 1},
+    "sample": {"type": ["integer", "null"], "minimum": 0},
+    "pair": {"type": ["array", "null"], "items": {"type": "string"}, "minItems": 2, "maxItems": 2},
+    "depth_mm": {"type": ["number", "null"]},
+    "clearance_mm": {"type": ["number", "null"]},
+    "gap_mm": {"type": ["number", "null"]},
+    "tried": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "properties": {
+          "end": {"enum": ["start", "goal"]},
+          "label": {"type": "string"},
+          "ok": {"type": "boolean"},
+          "why": {"type": "string"}
+        }
+      }
+    },
+    "message": {"type": "string", "minLength": 1},
+    "versions": {
+      "type": "object",
+      "required": ["lithocam", "commit", "python", "numpy", "platform"],
+      "properties": {
+        "lithocam": {"type": "string"},
+        "commit": {"type": ["string", "null"]},
+        "python": {"type": "string"},
+        "numpy": {"type": "string"},
+        "platform": {"type": "string"}
+      }
+    },
+    "source": {"type": "string", "description": "where the record was read: issues, errors, cell_warnings, link_refusals, stats.link_refusals, rough_record, rough_record.link_refusals, rough_record.cuts, rough_record.unreachable_causes, left_out_causes"},
+    "count": {"type": "integer", "minimum": 1, "description": "findings this record stands for (a group of left-out samples)"},
+    "value": {"type": ["number", "null"]},
+    "limit": {"type": ["number", "null"]},
+    "what": {"type": "string", "description": "the move a link refusal belongs to"},
+    "failure": {"type": "string", "description": "the linkplan FAIL_* string"},
+    "contact_source": {"type": "string", "description": "the backend layer that named the pair (ERRORS.md section 7)"},
+    "xyz_mm": {"type": "array", "items": {"type": ["number", "null"]}, "minItems": 3, "maxItems": 3}
+  }
+}

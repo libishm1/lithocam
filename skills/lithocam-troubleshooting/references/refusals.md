@@ -13,7 +13,7 @@ run, so this table cannot silently go stale for those.
 | `step 'raster' has no parameter 'stepovr'. Parameters: stepover (float, mm), ...` | typo | a listed parameter |
 | `joints [...] are outside the limits [...] .. [...] deg` | joint target | values inside the printed limits |
 | `pose of target 'x' is out of reach` | Cartesian target | a reachable pose, or joints |
-| `program 'Main' has machining steps; load a part first (load_part)` | no part | `load_part` |
+| `program 'Program1' has machining steps; load a part first (load_part)` | no part | `load_part` |
 | `part file not found` / `part file must be .stl or a height-field .npz` | path or format | a valid file |
 | `no tool 'ZZ9' in the library. Use Session.tools() to list them` | tool id | a listed id |
 | `collisions=True needs tesseract-robotics` | environment | the owner installs it |

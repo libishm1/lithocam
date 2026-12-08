@@ -25,7 +25,7 @@ from typing import Dict, Optional, Tuple
 
 import numpy as np
 
-from . import DEVICE, available, warp
+from . import available, device, warp
 
 VERIFY_M32 = 2e-5        # FK closure required of a float32 branch: position (m)
 VERIFY_RAD32 = 2e-4      # and rotation (Frobenius norm of the rotation difference)
@@ -51,7 +51,7 @@ class GpuIK:
         from . import _ik_kernels as K
         self._K = K
         self._wp = wp
-        d = DEVICE
+        d = device()
         self.w = wp.array(_f32(ik.w), dtype=wp.vec3, device=d)
         self.p = wp.array(_f32(ik.p), dtype=wp.vec3, device=d)
         self.MR = wp.mat33(*_f32(ik.M[:3, :3]).ravel())
@@ -72,10 +72,10 @@ class GpuIK:
             return self.ik.fk(Q)
         wp, K = self._wp, self._K
         n = len(Q)
-        q = wp.array(_f32(Q), dtype=float, device=DEVICE)
-        R = wp.empty(n, dtype=wp.mat33, device=DEVICE)
-        t = wp.empty(n, dtype=wp.vec3, device=DEVICE)
-        wp.launch(K.fk_kernel, dim=n, inputs=[q, self.w, self.p, self.MR, self.Mt], outputs=[R, t], device=DEVICE)
+        q = wp.array(_f32(Q), dtype=float, device=device())
+        R = wp.empty(n, dtype=wp.mat33, device=device())
+        t = wp.empty(n, dtype=wp.vec3, device=device())
+        wp.launch(K.fk_kernel, dim=n, inputs=[q, self.w, self.p, self.MR, self.Mt], outputs=[R, t], device=device())
         T = np.zeros((n, 4, 4))
         T[:, :3, :3] = R.numpy()
         T[:, :3, 3] = t.numpy()
@@ -95,19 +95,19 @@ class GpuIK:
             return (Q, V, None) if errors else (Q, V)
         wp, K = self._wp, self._K
         h = np.zeros((n, 6)) if hint is None else np.broadcast_to(np.asarray(hint, float), (n, 6))
-        Rs = wp.array(_f32(T[:, :3, :3]), dtype=wp.mat33, device=DEVICE)
-        ts = wp.array(_f32(T[:, :3, 3]), dtype=wp.vec3, device=DEVICE)
-        hh = wp.array(_f32(h), dtype=float, device=DEVICE)
-        Q = wp.empty((n, 8, 6), dtype=float, device=DEVICE)
-        V = wp.empty((n, 8), dtype=wp.int32, device=DEVICE)
-        E = wp.empty((n, 8, 2), dtype=float, device=DEVICE)
+        Rs = wp.array(_f32(T[:, :3, :3]), dtype=wp.mat33, device=device())
+        ts = wp.array(_f32(T[:, :3, 3]), dtype=wp.vec3, device=device())
+        hh = wp.array(_f32(h), dtype=float, device=device())
+        Q = wp.empty((n, 8, 6), dtype=float, device=device())
+        V = wp.empty((n, 8), dtype=wp.int32, device=device())
+        E = wp.empty((n, 8, 2), dtype=float, device=device())
         tol = [SINGULAR32, ACOS_TOL32, VERIFY_M32, VERIFY_RAD32]
         if self.kind == "opw":
             kern, inp = K.ik_opw_kernel, [Rs, ts, hh, self.w, self.p, self.MR, self.Mt, self.MinvR, *self.extra, *tol]
         else:
             kern, inp = K.ik_ur_kernel, [Rs, ts, hh, self.w, self.p, self.MR, self.Mt, self.MinvR, self.Minvt,
                                          *self.extra, *tol]
-        wp.launch(kern, dim=n, inputs=inp, outputs=[Q, V, E], device=DEVICE)
+        wp.launch(kern, dim=n, inputs=inp, outputs=[Q, V, E], device=device())
         Qn = Q.numpy().astype(float)
         Vn = V.numpy().astype(bool)
         return (Qn, Vn, E.numpy()) if errors else (Qn, Vn)

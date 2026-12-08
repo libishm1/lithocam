@@ -449,7 +449,10 @@ def test_part_stock_and_tool_reasons_are_step_not_ready(qapp, studio, monkeypatc
     st = _station(stock=box)
     st.programs[0].steps = [_step("raster", tool="B8")]
     ex = program.expand(st, studio.robot, st.programs[0], {t.id: t for t in tools}, part=None)
-    assert [i.code for i in ex.typed_issues] == ["STEP_NOT_READY"] and "needs a part" in ex.errors[0]
+    # 7a6d766: a station with no link-move limits also records the LINK_LIMITS_MISSING warning
+    assert [i.code for i in ex.typed_issues if i.severity == "error"] == ["STEP_NOT_READY"]
+    assert [i.code for i in ex.typed_issues] == ["STEP_NOT_READY", "LINK_LIMITS_MISSING"]
+    assert "needs a part" in ex.errors[0]
     # no fitting tool: pencil with no ball end mill in the library, a disc step with no saw
     flats = [t for t in tools if t.kind == K.FlatEndMill]
     s = O.op_state(catalog.BY_ID["pencil"], _station(stock=box), flats, True)

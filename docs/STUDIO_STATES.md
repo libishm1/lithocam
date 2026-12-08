@@ -911,7 +911,7 @@ States: NO UNDO SINCE THE RESULT, UNDONE OR REDONE SINCE THE RESULT. Initial: NO
 | Post | Window is STARTING or READY | else: The window is closing. |
 | Post | Generate is IDLE | PREPARING: Generate is waiting for a detection.; RUNNING: Generate is running.; CANCELLING: The cancelled Generate is still stopping. |
 | Post | Model evaluation is IDLE | else: The part model is being evaluated. |
-| Post | Program result is FRESH | BLOCKED: The result has errors. The Issues tab lists them.; REPLAY: This is a replay. It is shown, not posted. Generate, then post.; NONE: There is no result yet. Generate first (F5).; STALE: The program changed since it was generated. Generate again (F5).; OUTDATED: The part or the tools were replaced. Generate again (F5). |
+| Post | Program result is FRESH | BLOCKED: The result has errors. The Problems tab lists them.; REPLAY: This is a replay. It is shown, not posted. Generate, then post.; NONE: There is no result yet. Generate first (F5).; STALE: The program changed since it was generated. Generate again (F5).; OUTDATED: The part or the tools were replaced. Generate again (F5). |
 | Post | Stock run is NONE or DONE or STALE | RUNNING: The stock run is still working, and Post reads its leftover check. Wait, or cancel it.; CANCELLING: The stock run is still stopping. |
 | Stock run | Window is STARTING or READY | else: The window is closing. |
 | Stock run | Generate is IDLE | else: Generate is running. The stock is cut when it has finished. |

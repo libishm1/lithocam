@@ -155,6 +155,20 @@ def save(path, station: "program.Station", prog: "program.Program", expansion: "
         "rough_record": getattr(expansion, "rough_record", None),
         # the left-out cut samples of the statue steps, one first cause each (studio.causes.ledger)
         "left_out_causes": getattr(expansion, "left_out_causes", None),
+        # Station.machine_until: the text when this program is simulated only, not posted ("" = posted)
+        "simulated_only": str(getattr(expansion, "simulated_only", "") or ""),
+        # every refused link, typed (linkplan.FAIL_*, the body pair and depth of an end in collision, the postures
+        # tried): Expansion.stats["link_refusals"], for lithocam.diagnostics (2026-12-02; absent in older files)
+        "link_refusals": list((getattr(expansion, "stats", None) or {}).get("link_refusals") or []),
+        # every Expansion.stats entry (2026-12-05): the post gate reads "wire_stock_missing" (claim C5), so a reloaded
+        # wire plan without its stock box is refused as in the session that planned it (wiresaw fixes 4, finding 1)
+        "stats": dict(getattr(expansion, "stats", None) or {}),
+        # "prove" or "inspect" (studio.inspect_mode; an INSPECT plan is never posted) and its marks
+        "mode": str(getattr(expansion, "mode", "prove") or "prove"),
+        "inspect": getattr(expansion, "inspect", None),
+        # sha256 of the input files the plan read (program.inputs_digest, claim C9): a loaded result whose input
+        # files changed since is refused by the post gate ("" = not recorded)
+        "inputs_digest": str(getattr(expansion, "inputs_digest", "") or ""),
     }
     gaps = getattr(expansion, "body_gaps", None)
     if gaps is not None and len(gaps.get("stock", ())) == N:
@@ -253,6 +267,14 @@ def load(path) -> Loaded:
     ex.cell_warnings = list(h.get("cell_warnings", []) or [])
     ex.rough_record = h.get("rough_record")
     ex.left_out_causes = h.get("left_out_causes")
+    ex.simulated_only = str(h.get("simulated_only") or "")
+    ex.mode = str(h.get("mode") or "prove")             # files before 2026-12-02 are PROVE plans
+    ex.inspect = h.get("inspect")
+    ex.inputs_digest = str(h.get("inputs_digest") or "")    # files before 2026-12-05 have none: taken at the post
+    if isinstance(h.get("stats"), dict):     # files of 2026-12-05 on: every stats entry, the gate's inputs among them
+        ex.stats.update(h["stats"])
+    if h.get("link_refusals") is not None:   # files of 2026-12-02 on; older ones have none (diagnostics then types
+        ex.stats["link_refusals"] = list(h["link_refusals"])     # the refusals from their error text)
     if ex.rough_record:                  # the roughing as planned in that session, for the finishing steps here
         from . import stock_guard
         stock_guard.register_rough(ex.rough_record)

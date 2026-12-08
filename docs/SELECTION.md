@@ -65,7 +65,7 @@ s.select("top", where={"planar": True, "normal": [0, 0, 1]}, kind="face_group")
 s.select("rough", where={"kind": "rough"}, kind="face_group", method="roughness")
 s.select("picked", ids=[hit.id])                  # ids from edgeselect.pick_chain / pick_group
 p.add("chamfer", tool="W19", width=2.0, selection="top_rim")
-s.apply_selections("Main")                        # what simulate does first; returns what was filled
+s.apply_selections("Program1")                        # what simulate does first; returns what was filled
 s.selections(); s.resolve_selection("top"); s.remove_selection("picked")
 ```
 

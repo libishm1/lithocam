@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-from ..studio import cam, ops, program, sidestate  # noqa: F401  (ops registers its generators in cam.GENERATORS)
+from ..studio import cam, ops, program, reuse, sidestate  # noqa: F401  (ops registers its generators in cam.GENERATORS)
 from ..studio.progress_events import FrameStages
 from . import protocol as P
 from .fingerprint import robot_fingerprint, tool_fingerprint
@@ -60,6 +60,7 @@ class Ctx:
         self.table_mode = program.check_table(self.station)[0]
         self.framed = {}
         self.backend = None
+        self.cell_errors = []           # cellscene.prepare's errors for this cell (fail closed: cell() refuses)
         self.cell_s = 0.0
 
     def frame(self, tilt: float):
@@ -85,7 +86,17 @@ class Ctx:
             if self.backend is None:
                 raise Mismatch("no collision backend in the worker (tesseract-robotics missing)")
             from .. import cellscene
-            cellscene.prepare(self.backend, self.station)      # the parent's table, floor and fixtures
+            # the parent's body clearances, table, floor and fixtures before any job reads the cell (a reuse key
+            # or a check made before a step's plan sets the clearances again)
+            try:
+                self.cell_errors, _ = cellscene.prepare(self.backend, self.station)
+            except Exception as e:   # noqa: BLE001 - a refused table kind: the cell stays refused for every job
+                self.cell_errors = ["the cell could not be set up for the station: {}".format(e)]
+        if self.cell_errors:
+            # fail closed (2026-12-06): a cell with set-up errors serves no job (no mask, no plan, no certificate);
+            # the job fails and the parent, whose own cell refuses the same way, reports the errors
+            from .. import cellscene
+            cellscene.refuse(self.cell_errors)
         return self.backend
 
 
@@ -149,6 +160,9 @@ def plan_band(h, obj, cancelled=lambda: False, progress=lambda s, t, **k: None, 
         raise Mismatch("the robot differs from the studio's")
     robot = c.robot
     backend = c.cell() if obj.get("collisions") else None
+    reuse.adopt(obj.get("reuse"))                          # W4: the parent's store, or none
+    if backend is not None and obj.get("reuse"):
+        reuse.attach(backend, obj["reuse"].get("cell_key"))
     work = c.station.work_frame()
     q = np.asarray(obj["q0"], dtype=float)
     out = []
@@ -177,11 +191,21 @@ def plan_band(h, obj, cancelled=lambda: False, progress=lambda s, t, **k: None, 
             _set_cutter(c, backend, s.get("cutter"))       # as the parent's mount() (compared there)
             rec["cutter"] = _cutter_used(backend)
             pside: dict = {}
-            with sidestate.capture(pside):
-                pl = program._plan_cl(i, s["p"], s["label"], moves, F, wk, q, robot, backend, links, work,
-                                      s["yaw"], c.table_mode, int(obj["max_feed_points"]), msgs, tool=tool)
-            pl.msgs, pl.errors, pl.refused = msgs, errors, links.refused
-            pl.t3 = list(links.t3)                         # tier 3 counts (measurements) for the parent's stats
+            hit = False
+            if s["kind"] == "statue_rough" and reuse.folder() is not None:
+                # W4: the step plan from the store (studio.reuse) when every input is the same (whole-setup key and
+                # the stone compared where the stored plan read it, as the parent's run_cl)
+                pl, pside, hit = reuse.plan_setup(
+                    dict(i=i, p=s["p"], label=s["label"], moves=moves, F=F, wk=wk, q=q, robot=robot,
+                         backend=backend, work=work, yaw=s["yaw"], table_mode=c.table_mode,
+                         max_feed_points=int(obj["max_feed_points"]), tool=tool), msgs, links, "statue_rough")
+            else:
+                with sidestate.capture(pside):
+                    pl = program._plan_cl(i, s["p"], s["label"], moves, F, wk, q, robot, backend, links, work,
+                                          s["yaw"], c.table_mode, int(obj["max_feed_points"]), msgs, tool=tool)
+            if not hit:
+                pl.msgs, pl.errors, pl.refused = msgs, errors, links.refused
+                pl.t3 = list(links.t3)                     # tier 3 counts (measurements) for the parent's stats
             rec["plan"] = pl
             rec["plan_side"] = pside
             q = np.asarray(pl.q_end, dtype=float)
@@ -199,6 +223,7 @@ def plan_spec(h, obj, cancelled=lambda: False, progress=lambda s, t, **k: None, 
     c = _ctx(h["key"])
     if not c.robot_ok:
         raise Mismatch("the robot differs from the studio's")
+    reuse.adopt(None)                                      # a speculative 3-axis plan never reads the store
     i = int(obj["i"])
     gen = P.unpack(obj["gen"])
     if gen.get("error") is not None or not gen.get("moves"):
@@ -271,8 +296,27 @@ def _scene(c: Ctx, obj: dict):
                                    {k: float(v) for k, v in obj.get("stock_extra") or []})
     if obj.get("wire_d") and hasattr(getattr(be, "cell", None), "set_wire_diameter"):
         be.cell.set_wire_diameter(float(obj["wire_d"]))
-    if getattr(be, "table_axis", False):
-        be.e1 = float(obj.get("e1", 0.0))
+    # positioner fix 11: the worker cell's own axes (planner.ext_axes) decide, and they must match the parent's scene:
+    # the table angle, the (E1, E2) pair, or a placed part. A mismatch raises (the parent checks the chunk itself).
+    from lithocam.studio.planner import ext_axes
+    ne, why = ext_axes(be)
+    if why:
+        raise ValueError("worker scene refused: " + why)
+    has = "e1" if "e1" in obj else ("e12" if "e12" in obj else None)
+    if (ne == 1) != (has == "e1") or (ne >= 2) != (has == "e12"):
+        raise ValueError("worker scene refused: the worker cell has {} external axes, the parent sent {}".format(
+            ne, has or "no axis value"))
+    from lithocam import positioner as pz
+    if ne == 1:                                 # positioner fix 12: a finite real number, never cast (True, NaN, "0.5")
+        e1, why = pz.real_check(obj["e1"], "the parent's table angle", ())
+        if why:
+            raise ValueError("worker scene refused: " + why)
+        be.e1 = float(e1)
+    elif ne:
+        e12, why = pz.real_check(obj["e12"], "the parent's E1/E2 pair", (ne,))
+        if why:
+            raise ValueError("worker scene refused: " + why)
+        be.e12 = tuple(float(v) for v in e12)
     elif obj.get("placed") is not None and getattr(be, "has_part", False):
         T = np.asarray(obj["placed"], dtype=float)
         last = getattr(be, "_placed", None)
@@ -282,6 +326,8 @@ def _scene(c: Ctx, obj: dict):
             be._placed = T
             be.cell.env.applyCommand(ChangeJointOriginCommand("part_joint", _iso(T)))
             be.cell._mgr = None
+            from .. import cellscene
+            cellscene.recheck(be)       # a fixture riding on the part: the base checked at this place (fail closed)
     return be
 
 

@@ -20,6 +20,10 @@ PARAMS = {
 # five dressing measurements (docs/STATUE_MILLING.md, studio.cell_limits).
 EXAMPLE_CABLE = {"wrist": {"measured_deg": 270.0, "date": "EXAMPLE, not a measurement"},
                  "table": {"measured_deg": 360.0, "date": "EXAMPLE, not a measurement"}}
+# The body clearance per rigid body class (owner's ruling of 2026-12-05: without it nothing is posted for the
+# machine). EXAMPLE values: 0 mm = contact only, the gap the planner keeps when none is entered; enter the
+# least gaps of your cell (mm per class: shank, holder, spindle, arm).
+EXAMPLE_BODY_CLEARANCE = {"shank": 0.0, "holder": 0.0, "spindle": 0.0, "arm": 0.0}
 
 
 def _bootstrap():
@@ -87,33 +91,38 @@ def main():
         s = api.Session(P["ROBOT"], material="granite", tool_library=LIBRARY)
         if cable:
             s.set_cable_allowance(EXAMPLE_CABLE)       # EXAMPLE values, see EXAMPLE_CABLE
+            s.set_body_clearance(EXAMPLE_BODY_CLEARANCE)     # EXAMPLE values, see EXAMPLE_BODY_CLEARANCE
         s.load_part(str(out / "relief.npz"))
-        p = s.program("Main")
+        p = s.program("Program1")
         p.add("set_tool", tool="B8")
         p.add("movej", joints=home)
-        p.add("raster", tool="B8", stepover=10.0, feed=600.0, rpm=12000.0)
+        # the relief face only (the 100 mm panel): not down the slab's sides in the stock margin (a contact there)
+        p.add("raster", tool="B8", stepover=10.0, feed=600.0, rpm=12000.0, boundary="0,0,100,100")
+        # EXAMPLE link limits, unwind data, safe height and approach (studio.link_limits; no default)
+        from lithocam.studio.link_limits import set_example_link_data
+        set_example_link_data(s.station)
         return s
 
     def unknown_tool():
         s = session()
-        s.program("Main").set(0, tool="ZZ9")
-        return s.simulate("Main", collisions=True)
+        s.program("Program1").set(0, tool="ZZ9")
+        return s.simulate("Program1", collisions=True)
 
     cases = [
-        ("misspelt step", lambda: api.Session(P["ROBOT"]).program("Main").add("rastr")),
-        ("misspelt parameter", lambda: api.Session(P["ROBOT"]).program("Main").add("raster", stepovr=3)),
+        ("misspelt step", lambda: api.Session(P["ROBOT"]).program("Program1").add("rastr")),
+        ("misspelt parameter", lambda: api.Session(P["ROBOT"]).program("Program1").add("raster", stepovr=3)),
         ("unknown tool", unknown_tool),
-        ("post with no recorded collision choice", lambda: session().post("Main")),
-        ("plan without collisions", lambda: (lambda s: (s.simulate("Main", collisions=False), s.post("Main")))(
+        ("post with no recorded collision choice", lambda: session().post("Program1")),
+        ("plan without collisions", lambda: (lambda s: (s.simulate("Program1", collisions=False), s.post("Program1")))(
             session())),
-        ("wrong controller dialect", lambda: (lambda s: (s.simulate("Main", collisions=True),
-                                                          s.post("Main", "urscript")))(session())),
-        ("no cable allowance entered", lambda: (lambda s: (s.simulate("Main", collisions=True),
-                                                           s.post("Main")))(session(cable=False))),
+        ("wrong controller dialect", lambda: (lambda s: (s.simulate("Program1", collisions=True),
+                                                          s.post("Program1", "urscript")))(session())),
+        ("no cable allowance entered", lambda: (lambda s: (s.simulate("Program1", collisions=True),
+                                                           s.post("Program1")))(session(cable=False))),
     ]
     if P["ROBOT"].startswith("kr"):
-        cases.append(("KUKA generation not chosen", lambda: (lambda s: (s.simulate("Main", collisions=True),
-                                                                         s.post("Main")))(session())))
+        cases.append(("KUKA generation not chosen", lambda: (lambda s: (s.simulate("Program1", collisions=True),
+                                                                         s.post("Program1")))(session())))
     unmapped = []
     for name, fn in cases:
         try:
@@ -135,8 +144,8 @@ def main():
         s = session()
         if P["ROBOT"].startswith("kr"):
             s.set_generation(P["KUKA_GENERATION"], note="refusals_demo PARAMS")
-        r = s.simulate("Main", collisions=True)
-        s.post("Main")
+        r = s.simulate("Program1", collisions=True)
+        s.post("Program1", sim_only=True)     # EXAMPLE cell values: SIMULATION ONLY (owner 2026-12-06)
     except api.ApiError as e:
         raise SystemExit("FIX: the fixed program still refuses: " + str(e).splitlines()[0])
     if unmapped:

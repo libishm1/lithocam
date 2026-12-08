@@ -21,7 +21,8 @@ from lithocam.machine import Chain, MachineError, MachineRefused  # noqa: E402
 from test_bridgesaw import (BLADE, BLADE_350, KERF, MITRE, R, SAW, T, TOP, TREAD, TREAD_OWN, blade,  # noqa: E402
                             chain, code, rules, saw_cut, tread_cuts)
 
-TREAD_LINES = 166            # the posted program of the tread: lines of the one file, measured 2026-11-28
+TREAD_LINES = 167            # the posted program of the tread: lines of the one file, measured 2026-11-28 (166), plus
+                             # the alpha banner line every posted file carries (post.ALPHA_BANNER, owner 2026-12-07)
 # The acceptance cases. The example's own blade at the example's own position (a corner of the tread on the origin
 # of the work frame), and the EXAMPLE 625 mm blade 800 and 600 mm from there: at the origin its mitre needs the
 # carriage 73 mm below its EXAMPLE travel.
@@ -66,7 +67,7 @@ def tread():
 @pytest.mark.parametrize("case", list(CASES))
 def test_acceptance_the_tread_posts_for_the_example_machine_with_both_read_backs_pass(case):
     """The L-shaped tread of examples/disc_saw_slab.py: an undercut 45 deg mitre on edge 0, five vertical edges, a
-    30 mm slab on the bed top. Both blades post 166 lines and pass both read-backs."""
+    30 mm slab on the bed top. Both blades post TREAD_LINES lines and pass both read-backs."""
     bl, P = bs.Blade(**CASES[case][0]), CASES[case][1]
     Rb, k = bl.radius, bl.kerf
     cuts, rems = tread_cuts(bl, outline=P)

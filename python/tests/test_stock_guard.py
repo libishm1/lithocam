@@ -163,6 +163,10 @@ def test_clearance_per_class_refuses_closer_than_set():
     axes = np.array([[0.0, 0.0, 1.0]])
     _, gap, _ = g.gaps_at(tips, axes)
     assert 0 < gap[0] < 40
+    # a body under its clearance is read again as its exact cylinder (O72): the gap a large clearance reads
+    gap = G(_Free(), SimpleNamespace(dof=6), np.eye(4), np.eye(4), 0.0, m, stack, {"shank": 1000.0}).body_gaps(
+        tips, axes)[:, 0]
+    assert 0 < gap[0] < 40
     g2 = G(_Free(), SimpleNamespace(dof=6), np.eye(4), np.eye(4), 0.0, m, stack, {"shank": float(gap[0]) + 1.0})
     m2, _, _ = g2.gaps_at(tips, axes)
     assert m2[0] < 0                    # closer than its class clearance: refused

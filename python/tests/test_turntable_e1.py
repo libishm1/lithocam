@@ -104,7 +104,7 @@ def _e1_records():
     q = [0.1, -1.2, 1.3, 0.2, 0.5, -0.3]
     T = np.eye(4)
     T[:3, 3] = [1.2, -0.3, 0.6]
-    return [post.Rec("start", {"name": "e1test"}),
+    return [post.Rec("start", {"name": "e1test", "axes": {"e1": "turntable"}}),     # the station declares E1 (fix 5)
             post.Rec("table", {"deg": 30.0, "driven": "e1"}),
             post.Rec("movej", {"q": q, "e1": 30.0}),
             post.Rec("movel", {"q": [v + 0.01 for v in q], "pose": T.tolist(), "cut": True, "v": 5.0, "e1": 32.5}),

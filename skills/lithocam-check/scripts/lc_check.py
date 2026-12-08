@@ -24,6 +24,10 @@ from pathlib import Path
 
 # (pattern in the lithocam message, the fix). First match wins. Fixes never suggest an allow_* flag.
 FIXES = [
+    (r"EXAMPLE value, counts as not entered|EXAMPLE values?, not entered for this cell",
+     "the station holds EXAMPLE values (examples and simulation only): ask the owner for the cell's own values and "
+     "enter them on the Cell setup page (the refusal names each one); until then post SIMULATION ONLY "
+     "(Session.post(..., sim_only=True))"),
     (r"no cable allowance is entered",
      "enter the cell's cable allowance: Session.set_cable_allowance({...}) with a limit measured on the cell (jog the "
      "robot slowly and watch the clamp nearest the spindle) or the five dressing measurements L, D0, R, r, h "
@@ -150,7 +154,7 @@ def check_station(path: str, program: str = "", dialect: str = "") -> int:
             str(e).splitlines()[0][:200]))
     names = s.programs()
     if not names:
-        return _say(False, "the station has no program: Session.program('Main').add(...)")
+        return _say(False, "the station has no program: Session.program('Program1').add(...)")
     name = program or names[0]
     if name not in names:
         return _say(False, "no program '{}'; programs: {}".format(name, ", ".join(names)))
@@ -170,19 +174,29 @@ def check_station(path: str, program: str = "", dialect: str = "") -> int:
     if r.unreachable:
         return _say(False, "{} of {} samples unreachable or colliding: {}".format(
             r.unreachable, r.samples, fix_for("unreachable or colliding")))
+    sim = ""
     try:
         s.post(name, dialect)
     except api.ApiError as e:
-        return _say(False, fix_for(str(e)))
+        # EXAMPLE values only (owner decision 2026-12-06: never for a machine post): the SIMULATION ONLY post must pass
+        if not re.search(FIXES[0][0], str(e)):
+            return _say(False, fix_for(str(e)))
+        sim = str(e).splitlines()[0]
+        try:
+            s.post(name, dialect, sim_only=True)
+        except api.ApiError as e2:
+            return _say(False, fix_for(str(e2)))
     rb = list(getattr(s, "last_post", None).readback) if getattr(s, "last_post", None) is not None else []
     if rb and not all("PASS" in x for x in rb):
         return _say(False, fix_for("do not read back: " + "; ".join(rb)))
     warns = [i for i in r.issues if getattr(i, "severity", "") == "warning"]
     wtxt = "; {} warning(s) to report, first: {}".format(len(warns), warns[0].message.splitlines()[0][:120]) \
         if warns else "; no warnings"
-    return _say(True, "station {} program {}: {} samples, 0 unreachable, collisions checked ({}), post gate passed, "
+    gate = "post gate passed" if not sim else \
+        "SIMULATION ONLY post gate passed; machine post refused, EXAMPLE values: {}".format(fix_for(sim))
+    return _say(True, "station {} program {}: {} samples, 0 unreachable, collisions checked ({}), {}, "
                       "read-back {}{}. Not proof of clearance: the owner checks the simulation by eye".format(
-                          Path(path).name, name, r.samples, r.collision.split(";")[0][:60] or "Tesseract",
+                          Path(path).name, name, r.samples, r.collision.split(";")[0][:60] or "Tesseract", gate,
                           "PASS" if rb else "n/a (plug-in post)", wtxt))
 
 

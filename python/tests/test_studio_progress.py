@@ -332,7 +332,7 @@ def _fake_links(report=None):
             self.planned.append((qa, qb))
             return types.SimpleNamespace(ok=len(self.planned) % 3 != 0, tier=1 + len(self.planned) % 2, reason="no")
 
-        def refuse(self, what, reason):
+        def refuse(self, what, reason, res=None):   # _Links.refuse takes the planner result (1f69113)
             self.refused += 1
 
     obj = L()

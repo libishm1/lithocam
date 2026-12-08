@@ -52,7 +52,7 @@ def dome_session(tmp_path, robot="ur10e"):
     s.load_part(stl, stock_margin=3.0)
     s.set_work_frame(WORK[robot])
     s.add_target("approach", joints=np.degrees(program.HOME[robot]).tolist())
-    p = s.program("Main")
+    p = s.program("Program1")
     p.add("set_tool", tool="W7")
     p.add("movej", target="approach", speed=20.0)
     p.add("raster", tool="W7", stepover=12.0, feed=600.0)
@@ -77,10 +77,10 @@ def _same_segments(a, b):
 # ---------------------------------------------------------------- result files
 def test_result_round_trips_plan_records_and_stock_run(tmp_path):
     s = dome_session(tmp_path)
-    r = s.simulate("Main")
+    r = s.simulate("Program1")
     assert r.ok, r.summary()
-    path = s.save_result("Main", stock=True, cell_mm=4.0)
-    assert path == str(tmp_path / "dome.Main.lcr.npz")
+    path = s.save_result("Program1", stock=True, cell_mm=4.0)
+    assert path == str(tmp_path / "dome.Program1.lcr.npz")
     got = s.open_result(path)
     assert not got.stale and got.header["version"] == result.VERSION and got.header["format"] == result.FORMAT
     ex = got.expansion
@@ -110,14 +110,14 @@ def test_result_round_trips_plan_records_and_stock_run(tmp_path):
 
 def test_result_refuses_another_program_or_station_unless_stale(tmp_path):
     s = dome_session(tmp_path)
-    path = s.save_result("Main")
-    s.program("Main").set(2, stepover=10.0)                    # step 3 changed
+    path = s.save_result("Program1")
+    s.program("Program1").set(2, stepover=10.0)                    # step 3 changed
     with pytest.raises(api.ApiError, match=r"step\(s\) 3 changed"):
         s.open_result(path)
     got = s.open_result(path, allow_stale=True)
     assert got.stale and got.expansion.key == "" and "step(s) 3" in got.reasons[0]
     assert got.expansion.messages[0].startswith("STALE")
-    s.program("Main").set(2, stepover=12.0)                    # back as it was: fresh again
+    s.program("Program1").set(2, stepover=12.0)                    # back as it was: fresh again
     assert not s.open_result(path).stale
     s.set_work_frame([0.6, 0.15, 0.05])
     with pytest.raises(api.ApiError, match="station changed"):
@@ -126,9 +126,9 @@ def test_result_refuses_another_program_or_station_unless_stale(tmp_path):
     with pytest.raises(api.ApiError, match="made for the ur10e"):
         other.open_result(path)
     unsaved = api.Session("ur10e")
-    unsaved.program("Main")
+    unsaved.program("Program1")
     with pytest.raises(api.ApiError, match="no station file"):
-        unsaved.save_result("Main")
+        unsaved.save_result("Program1")
 
 
 def test_result_keeps_the_table_angle_per_sample(tmp_path):
@@ -152,11 +152,11 @@ def test_result_keeps_the_table_angle_per_sample(tmp_path):
 @pytest.mark.parametrize("robot", ["ur10e", "kr120", "irb6700"])
 def test_posted_program_replays_to_the_planned_joints(tmp_path, robot):
     s = dome_session(tmp_path, robot)
-    r = s.simulate("Main")
+    r = s.simulate("Program1")
     assert r.ok, r.summary()
     dialect = NATIVE[robot]
-    f = tmp_path / ("main" + SUFFIX[dialect])
-    s.post("Main", dialect, path=f, collisions=False, allow_no_collisions=True, allow_unknown_payload=True)
+    f = tmp_path / ("Program1" + SUFFIX[dialect])
+    s.post("Program1", dialect, path=f, collisions=False, allow_no_collisions=True, allow_unknown_payload=True)
     got = s.replay(f)
     ex = got.expansion
     assert ex.key == "" and ex.origin.startswith("posted ")
@@ -198,7 +198,8 @@ def test_posted_table_axis_replays(tmp_path, dialect):
     robot = "kr120" if dialect == "krl" else "irb6700"
     rb = program.load_robot(robot)
     T = rb.tcp(np.asarray(q) + 0.01)
-    recs = [post.Rec("start", {"name": "e1test"}), post.Rec("table", {"deg": 30.0, "driven": "e1"}),
+    recs = [post.Rec("start", {"name": "e1test", "axes": {"e1": "turntable"}}),   # E1 declared (positioner fix 5)
+            post.Rec("table", {"deg": 30.0, "driven": "e1"}),
             post.Rec("movej", {"q": q, "e1": 30.0}),
             post.Rec("movel", {"q": [v + 0.01 for v in q], "pose": T.tolist(), "cut": True, "v": 5.0, "e1": 32.5}),
             post.Rec("movej", {"q": q, "e1": -12.25}), post.Rec("end")]
@@ -226,7 +227,7 @@ def test_operator_table_turns_are_read_from_the_program(tmp_path):
 
 def test_player_steps_through_an_expansion(tmp_path):
     s = dome_session(tmp_path)
-    ex = s.simulate("Main").expansion
+    ex = s.simulate("Program1").expansion
     pl = replay.Player(ex, s.robot)
     q = ex.joints()
     assert len(pl) == len(q)

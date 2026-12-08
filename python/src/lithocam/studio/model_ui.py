@@ -119,10 +119,14 @@ class DetectWorker(QObject):
         super().__init__()
         self.V, self.F, self.jobs, self.gen = V, F, copy.deepcopy(jobs), gen
         self.contour = contour             # callable(contour params, (V, F)) -> EdgeSet (studio.model_api.contour_es)
+        self.cancel = threading.Event()    # set when the window closes: stops before the next detection, no answer
 
     def run(self):
         out, errs = {}, []
         for k, p in enumerate(self.jobs):
+            if self.cancel.is_set():
+                return
+
             key = json.dumps(p, sort_keys=True, default=str)
             try:
                 self.progress.emit("Detecting {} ({}/{}) ...".format(
@@ -644,15 +648,29 @@ class ModelController(QObject):
         self._picking = False
         studio.view.win.installEventFilter(self)
 
+    CLOSE_WAIT_S = 10.0                    # closing waits this long for the model and detection workers in all
+
     def shutdown(self):
-        """The window closes: stop the workers at their next step and wait for their threads."""
+        """The window closes: stop the workers at their next step and wait for their threads (bounded). A thread
+        still running after the wait is parked (studio.app._park: never destroyed running, waited for at exit) and
+        named in `parked`."""
+        import time
         self._again = False
         self._timer.stop()
         if self._worker is not None:
             self._worker.cancel.set()
-        for th, _ in list(self._threads):
+        for th, wk in list(self._threads):
+            if hasattr(wk, "cancel"):
+                wk.cancel.set()
             th.quit()
-            th.wait(5000)
+        t_end = time.monotonic() + self.CLOSE_WAIT_S
+        self.parked = []
+        for th, wk in list(self._threads):
+            if not th.wait(int(max(0.05, t_end - time.monotonic()) * 1000)):
+                from .app import _park
+                _park(th, wk)
+                self.parked.append(type(wk).__name__)
+        self._threads = []
 
     # ---------------------------------------------------------------- model stack
     def load_station(self):

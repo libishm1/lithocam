@@ -49,9 +49,9 @@ Work from the repo root. Set `PYTHONPATH=python/src`. First run
 from lithocam.studio import api
 s = api.Session("ur10e", material="granite", tool_library="examples/data/temple_relief_tools.csv")
 s.load_part("part.stl")
-p = s.program("Main"); p.add("set_tool", tool="B6"); p.add("raster", tool="B6", stepover=4.0, feed=600.0)
-r = s.simulate("Main", collisions=True); print(r.summary())
-text = s.post("Main")            # own dialect, through the gate
+p = s.program("Program1"); p.add("set_tool", tool="B6"); p.add("raster", tool="B6", stepover=4.0, feed=600.0)
+r = s.simulate("Program1", collisions=True); print(r.summary())
+text = s.post("Program1")            # own dialect, through the gate
 s.save("station.lcs.json")
 ```
 

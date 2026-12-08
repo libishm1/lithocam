@@ -46,6 +46,19 @@ if not CELLS.is_dir():                       # a wheel bundles cells/ inside the
     CELLS = Path(__file__).resolve().parent / "cells"
 os.environ.setdefault("TESSERACT_RESOURCE_PATH", str(CELLS.parent))
 
+# Touch is a hit (orchestrator decision 2026-12-06, fail safe): a pair that is not allowed to touch (everything but
+# the pairs in the allowed-collision matrix, e.g. the cutting part against the part) is in contact when its distance
+# is at or under its clearance, closed set; with clearance 0, touching is a hit. Bullet reports a pair when its
+# distance is <= the pair's contact margin, but its distance is not exact: in the discrete distance study of 2026-12-03
+# it overestimated the exact distance by up to 0.255 mm and was never under it by more than 2e-6 m (docs/GPU.md, touch
+# tolerance: one setup, convex pieces and cylinders, discrete checks only). Every contact margin (margin_data) is
+# therefore the clearance plus TOUCH_TOL_MM, that largest overestimate rounded up: a true distance at or under the
+# clearance is not reported clear where the study's error holds. It is an observed maximum, not a proven bound; swept
+# casts and triangle meshes were not in the study. The relief finding of 2026-12-06: shank on a tile hull at exact
+# distance 0, Bullet 0.012 mm, called clear with margin 0.
+TOUCH_TOL_MM = 0.26
+TOUCH_TOL_M = TOUCH_TOL_MM / 1000.0
+
 from tesseract_robotics.tesseract_common import FilesystemPath, GeneralResourceLocator, Isometry3d  # noqa: E402
 from tesseract_robotics.tesseract_environment import Environment  # noqa: E402
 from tesseract_robotics.tesseract_kinematics import KinGroupIKInput, KinGroupIKInputs  # noqa: E402
@@ -83,8 +96,247 @@ def _iso(T: np.ndarray):
     return iso
 
 
+def _geometry_points(g) -> Optional[np.ndarray]:
+    """(n, 3) points (m, geometry frame) whose convex hull holds the Tesseract geometry g: mesh vertices, box corners,
+    the bounding box of a cylinder, capsule, cone or sphere. None for a geometry not bounded here (an octree, a plane)."""
+    try:
+        v = g.getVertices()
+        return np.asarray([np.asarray(v[i], dtype=np.float64).reshape(3) for i in range(len(v))]).reshape(-1, 3)
+    except AttributeError:
+        pass
+    try:
+        hx, hy, hz = float(g.getX()) / 2, float(g.getY()) / 2, float(g.getZ()) / 2
+    except AttributeError:
+        try:
+            r = float(g.getRadius())
+        except AttributeError:
+            return None
+        try:
+            ln = float(g.getLength())
+        except AttributeError:
+            ln = 0.0                                   # a sphere
+        hx, hy, hz = r, r, ln / 2 + (r if g.getType() in (_geometry_type("CAPSULE"), _geometry_type("SPHERE")) else 0.0)
+    return np.array([[sx * hx, sy * hy, sz * hz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)], dtype=np.float64)
+
+
+def _geometry_type(name: str):
+    from tesseract_robotics import tesseract_geometry as tg
+    return getattr(tg, "GeometryType_" + name, None)
+
+
+def _values_problem(*named) -> Optional[str]:
+    """The reason the first (value, name, size) given (value None skipped) is refused, else None: positioner.real_check
+    (a real number or an array of real dtype, every element checked before any cast; a bool, a string, bytes or None
+    refused, never cast; NaN and inf refused), and at most one axis holding `size` values when size is not None."""
+    from .positioner import real_check
+    for v, name, size in named:
+        if v is None:
+            continue
+        a, why = real_check(v, name)
+        if why:
+            return why
+        if size is not None and (a.ndim > 1 or a.size != size):
+            return "{} has shape {}, not ({},)".format(name, a.shape, size)
+    return None
+
+
+def _bad_rows(n: int, *arrs) -> np.ndarray:
+    """(n,) bool: rows of the (n, k) arrays (None skipped) holding a value that is not finite. An array that is not of
+    real numbers (positioner.real_check, checked before any cast: a bool, a string) makes every row bad."""
+    from .positioner import real_check
+    bad = np.zeros(n, bool)
+    if not n:                                    # an empty batch: no rows (reshape (0, -1) is undefined)
+        return bad
+    for a in arrs:
+        if a is not None:
+            arr, why = real_check(a, "rows", finite=False)
+            if why or arr.size % n:
+                bad[:] = True
+                return bad
+            bad |= ~np.all(np.isfinite(arr.reshape(n, -1)), axis=1)
+    return bad
+
+
+def _refused_batch(Q, why: str) -> np.ndarray:
+    """Every row of a batch whose values were refused (why), answered refused (True). The rows are the items of Q when any
+    item is itself a sequence (["bad", q] is two rows), else Q is one row (a single q). A batch with no rows to count (None,
+    a scalar) raises ValueError with the reason: no answer at all is never read as clear."""
+    if isinstance(Q, np.ndarray) and Q.ndim:
+        n = Q.shape[0] if Q.ndim >= 2 else 1
+    elif isinstance(Q, (list, tuple)):
+        n = len(Q) if any(isinstance(x, (list, tuple)) or (isinstance(x, np.ndarray) and x.ndim >= 1) for x in Q) else 1
+    else:                                        # None, a scalar: no rows to answer
+        raise ValueError("collision check refused: " + why)
+    COUNTS["nonfinite_refused"] = COUNTS.get("nonfinite_refused", 0) + n
+    return np.ones(n, bool)
+
+
+def _joint_rows(Qa: np.ndarray, nj: int, name: str) -> Tuple[Optional[np.ndarray], Optional[str]]:
+    """(rows (n, nj), None) of a checked joint array: n rows of nj values, or one q of nj values (one row); an empty array
+    is no rows. Any other shape (a wrong joint count, a third axis, a scalar) is (None, the reason): never reshaped."""
+    if Qa.ndim == 2 and Qa.shape[1] == nj:
+        return Qa, None
+    if Qa.ndim == 1 and Qa.size == nj:
+        return Qa.reshape(1, nj), None
+    if Qa.size == 0 and Qa.ndim <= 2:
+        return Qa.reshape(0, nj), None
+    return None, "{} have shape {}, not one row of {} joint values each".format(name, Qa.shape, nj)
+
+
+def _ext_rows(E: np.ndarray, n: int, ne: int, name: str) -> Tuple[Optional[np.ndarray], Optional[str]]:
+    """(rows (n, ne), None) of checked external-axis values: shape (n, ne), or (n,) with one external joint. With no
+    external joints only an empty array is taken. Any other shape is (None, the reason): never reshaped."""
+    if E.shape == (n, ne) or (ne == 1 and E.shape == (n,)) or (ne == 0 and E.size == 0 and E.ndim <= 2):
+        return E.reshape(n, ne), None
+    return None, "{} has shape {}, not one value per external joint ({}) on each of the {} rows".format(name, E.shape, ne, n)
+
+
+class MeshFileMissing(FileNotFoundError, RuntimeError):     # RuntimeError: the certs side's type (merge)
+    """A mesh obstacle's file is missing or holds no mesh: Tesseract would load an empty body, so the obstacle is refused
+    (code MESH_FILE_MISSING) instead of being left out of every check."""
+    code = "MESH_FILE_MISSING"
+
+    def __init__(self, path, why: str = "is missing"):
+        super().__init__("the mesh file {} {} (no collision geometry): it cannot be collision geometry".format(path, why))
+        self.path = str(path)
+
+
+# A swept check with external axes moving (a turntable, a positioner's E1/E2) casts every body from its pose at the start
+# to its pose at the end; a body turning about an axis leaves that straight cast by up to the bound of
+# Cell.ext_sweep_bound_m. The check is made with the gap grown by that bound (a clear answer is then proven); a contact
+# halves the step, at most EXT_SWEPT_HALVINGS times, and a contact left after the last halving counts (fail closed).
+EXT_SWEPT_HALVINGS = 8
+FLAT_M = 1e-9               # rms spread (m) under which a mesh's vertices count as a line or a point (no area)
+
+
+def _spread_fault(V: np.ndarray) -> Optional[str]:
+    """Why the vertices V (n x 3) make no sound body, or None: a vertex not finite, or all on one line (no area)."""
+    if not len(V):
+        return "no geometry (no vertices)"
+    if not np.isfinite(V).all():
+        return "a vertex is not finite"
+    D = V - V.mean(0)
+    w = np.sort(np.linalg.eigvalsh(D.T @ D / len(V)))[::-1]
+    if not np.sqrt(max(float(w[1]), 0.0)) > FLAT_M:
+        return "every vertex lies on one line or point (no area)"
+    return None
+
+
+def geometry_fault(geoms, file_checked: bool = False) -> Optional[str]:
+    """Why these collision geometries would collide with nothing or wrongly, or None: a primitive (box, cylinder,
+    sphere, capsule, cone) with a size not finite and over 0; a mesh with no vertices, a vertex not finite or all its
+    vertices on one line. Every vertex of every mesh element is read and tested, finiteness and spread on the full
+    array (certs round 9 audit, S2: a stride of 60,000 let one vertex at 1e40, loaded as inf/nan, pass between the
+    samples and its triangles stop colliding: a false clear). Tesseract hands vertices out one by one (about 2 us
+    each). `file_checked`: the meshes come from a binary STL whose every vertex stl_fault already tested, so their
+    vertices are not read again (the primitives are still checked)."""
+    geoms = list(geoms)
+    for k, g in enumerate(geoms):
+        dims = []
+        for get in ("getX", "getY", "getZ", "getRadius", "getLength"):
+            f = getattr(g, get, None)
+            if callable(f):
+                dims.append(float(f()))
+        if dims and not all(math.isfinite(d) and d > 0 for d in dims):
+            return "element {}: size {} (m) not finite and over 0".format(k, dims)
+        gv = getattr(g, "getVertices", None)
+        if not callable(gv) or file_checked:
+            continue
+        try:
+            v = gv()
+            n = len(v)
+        except Exception:  # noqa: BLE001 - a mesh without vertices counts as none
+            n = 0
+        V = np.array([v[i] for i in range(n)], dtype=np.float64).reshape(-1, 3)
+        bad = _spread_fault(V)
+        if bad:
+            return "element {}: {}".format(k, bad)
+    return None
+
+
+def is_binary_stl(path) -> bool:
+    """True for a file whose size matches a binary STL of the triangle count in its header (stl_fault reads it)."""
+    try:
+        with open(str(path), "rb") as fh:
+            head = fh.read(84)
+        if len(head) < 84:
+            return False
+        n = int(np.frombuffer(head[80:84], "<u4")[0])
+        return n > 0 and os.path.getsize(str(path)) == 84 + 50 * n
+    except OSError:
+        return False
+
+
+def stl_fault(path, scale: float = 1.0) -> Optional[str]:
+    """geometry_fault's vertex test on every vertex of a binary STL file, read with numpy; None for a sound one and
+    for any other file (ASCII STL, OBJ, unreadable: Tesseract's own reading and geometry_fault judge those)."""
+    try:
+        with open(str(path), "rb") as fh:
+            head = fh.read(84)
+            if len(head) < 84:
+                return None
+            n = int(np.frombuffer(head[80:84], "<u4")[0])
+            if os.path.getsize(str(path)) != 84 + 50 * n or n == 0:
+                return None
+            rec = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")])
+            a = np.frombuffer(fh.read(50 * n), dtype=rec, count=n)
+    except OSError:
+        return None
+    return _spread_fault(a["v"].reshape(-1, 3).astype(np.float64) * float(scale))
+
+
+class _GuardedEnv:
+    """Cell.env: the cell's Tesseract environment with its contact managers guarded at the source (owner decision of
+    2026-12-06, round 8). Everything is the environment's own, except that getDiscreteContactManager and
+    getContinuousContactManager raise cellscene.SceneError while the cell has set-up errors or a set-up is in progress
+    or was interrupted (Cell._refuse_bad_scene): no caller can build a manager on such a cell and answer from it. The
+    raw environment (a C++ argument, such as a planner request) comes from Cell.tesseract_env(), which refuses the
+    same way; cellscene's own set-up checks read Cell._tenv. While the cell refuses, only the names in OPEN are
+    forwarded (reading the scene, its state and kinematics, and the commands a set-up applies); every other name
+    refuses too (audit of 2026-12-06 round 8: clone() handed out a raw environment and its managers, and the SWIG
+    handle "this" passed the guarded view into C++ as the raw one)."""
+    __slots__ = ("_cell", "_env")
+    OPEN = frozenset((
+        "applyCommand", "applyCommands", "getActiveJointNames", "getActiveLinkNames", "getAllowedCollisionMatrix",
+        "getCurrentJointValues", "getGroupJointNames", "getJoint", "getJointNames", "getKinematicGroup", "getLink",
+        "getLinkCollisionEnabled", "getLinkNames", "getLinkVisibility", "getName", "getRevision", "getRootLinkName",
+        "getSceneGraph", "getState", "getStateSolver", "getStaticJointNames", "getStaticLinkNames", "init",
+        "isInitialized", "setState"))
+
+    def __init__(self, cell, env):
+        self._cell, self._env = cell, env
+
+    def __getattr__(self, name):
+        if name not in _GuardedEnv.OPEN:
+            self._cell._refuse_bad_scene()
+        return getattr(self._env, name)
+
+    def getDiscreteContactManager(self):
+        self._cell._refuse_bad_scene()
+        return self._env.getDiscreteContactManager()
+
+    def getContinuousContactManager(self):
+        self._cell._refuse_bad_scene()
+        return self._env.getContinuousContactManager()
+
+
 class Cell:
     """One robot cell: forward kinematics and verified inverse kinematics of group `manipulator`."""
+
+    @property
+    def env(self):
+        """The Tesseract environment, its contact managers guarded (_GuardedEnv)."""
+        return self._genv
+
+    @env.setter
+    def env(self, e):
+        self._tenv = e
+        self._genv = _GuardedEnv(self, e)
+
+    def tesseract_env(self):
+        """The raw Tesseract environment for a C++ call that takes one (a planner request); refuses like the managers."""
+        self._refuse_bad_scene()
+        return self._tenv
 
     def __init__(self, name: str, cells_dir: Optional[Path] = None):
         d = Path(cells_dir) if cells_dir else CELLS
@@ -113,12 +365,21 @@ class Cell:
         self.ext_joints: List[str] = []           # external-axis joints in the scene graph (a turntable)
         self.ext_values = np.zeros(0)             # their values at the last collision check
         self._mgr = None
-        self.part_field = None                    # lithocam.collfield prefilter of the part link (CellBackend sets it)
+        self._mgr_margin = None                   # the contact margin (m) self._mgr was built with
+        self.part_field = None                   # lithocam.collfield prefilter of the part link (CellBackend sets it)
+        self.gpu_clear = None                     # lithocam.gpu.clear pre-filter (LITHOCAM_GPU_CLEAR=1), made on use
+        self.gpu_swept = None                     # lithocam.gpu.swept clear (LITHOCAM_GPU_SWEPT=1), made on use
+        # set-up errors cellscene.prepare reported for this cell: while any stands every check raises
+        # cellscene.SceneError (fail closed, owner decision 2026-12-06: no verdict, no certificate)
+        self.scene_errors: List[str] = []
         # body clearances (studio.cell_limits, 2026-11-24): {(body class, obstacle class): mm}, and per body class
         # the extra gap kept from the part for stone the part does not hold (studio.stock_guard). Applied as Tesseract
         # pair margins on every contact manager built after a change (margin_data); empty = contact only
         self.body_clearance: Dict[Tuple[str, str], float] = {}
         self.stock_extra_mm: Dict[str, float] = {}
+        # an obstacle's own clearance (mm) from every moving body, the cutting part included: the enclosure bodies
+        # (lithocam.cellscene, studio.enclosure, 2026-12-06). Empty = none
+        self.obstacle_clearance_mm: Dict[str, float] = {}
 
     # ------------------------------------------------------------ body clearances
     def set_body_clearance(self, table=None, stock_extra_mm=None) -> bool:
@@ -134,31 +395,52 @@ class Cell:
 
     def pair_gap_mm(self, link: str, obstacle: str) -> float:
         """The gap (mm) a link keeps from a fixed obstacle link: the class clearance, plus the stock extra against the
-        part. 0 for a link without a body class (the cutting part, the wire bow)."""
+        part. 0 for a link without a body class (the cutting part, the wire bow). An obstacle with its own clearance
+        (an enclosure body) keeps at least that from every link, the cutting part included."""
         from .studio import cell_limits
+        own = float(self.obstacle_clearance_mm.get(obstacle, 0.0)) if self.obstacle_clearance_mm else 0.0
         b = cell_limits.body_class(link)
-        if b is None:
-            return 0.0
         o = cell_limits.obstacle_class(obstacle)
+        if o == "positioner":                  # every robot-side link keeps the positioner gap (also the tool and the wire bow)
+            return max(own, float(self.body_clearance.get(("*", "positioner"), 0.0)),
+                       0.0 if b is None else float(self.body_clearance.get((b, "positioner"), 0.0)))
+        if b is None:
+            return own
         g = float(self.body_clearance.get((b, o), 0.0))
         if o == "stock":
             g += float(self.stock_extra_mm.get(b, 0.0))
-        return g
+        return max(g, own)
 
     def pair_margins(self) -> Dict[Tuple[str, str], float]:
         """{(moving link, obstacle link): gap mm} of every pair with a gap over 0 in the present scene."""
-        if not self.body_clearance and not self.stock_extra_mm:
+        if not self.body_clearance and not self.stock_extra_mm and not self.obstacle_clearance_mm:
             return {}
         from .studio import cell_limits
         names = [str(n) for n in self.env.getLinkNames()]
         active = {str(n) for n in self.env.getActiveLinkNames()}
         fixed = [n for n in names if n not in active and (n == "part" or n in self.obstacles or
-                                                          n.startswith("turntable"))]
+                                                          n.startswith("turntable") or n.startswith("positioner"))]
+        fixed += [n for n in names if n in active and n.startswith("positioner")]      # the tilt and turn links
         fixed += [n for n in names if n in active and n.startswith("turntable")]       # a table driven as E1
         fixed += [n for n in names if n == "part" and n in active and n not in fixed]   # a part on that table
+        fixed += [n for n in names if n in active and n in self.obstacles and n not in fixed]   # a fixture on that table
+        # certs: every obstacle, a fixture riding an E1 table (active) as well, keeps its own class and clearances and
+        # is never a moving body
+        fixed += [n for n in names if n in self.obstacles and n not in fixed]
         out = {}
+        driven = set(self.driven_links()) if self.obstacle_clearance_mm else set()
         for a in active:
-            if a in fixed or cell_limits.body_class(a) is None:
+            if a in driven:
+                # a link the external axes drive (a table driven as E1, the part on it, a positioner's links): it keeps
+                # each enclosure body's own clearance (until 2026-12-07 it was skipped as "fixed": 0 mm)
+                for o, c in self.obstacle_clearance_mm.items():
+                    if o in names and o not in active and float(c) > 0:
+                        out[(a, o)] = float(c)
+                continue
+            if a in fixed or a.startswith("positioner"):
+                continue
+            if cell_limits.body_class(a) is None and not self.obstacle_clearance_mm and \
+                    not any(k[1] == "positioner" and v > 0 for k, v in self.body_clearance.items()):
                 continue
             for o in fixed:
                 g = self.pair_gap_mm(a, o)
@@ -166,13 +448,35 @@ class Cell:
                     out[(a, o)] = g
         return out
 
+    def driven_links(self) -> List[str]:
+        """The active links no arm joint moves: those the external axes drive (a table driven as E1, the part on it,
+        a positioner's links). From the scene graph: no arm joint on the link's path to the root."""
+        arm = {str(j) for j in self.joint_names}
+        sg = self.env.getSceneGraph()
+        out = []
+        for n in self.env.getActiveLinkNames():
+            cur, moved = str(n), False
+            for _ in range(256):
+                inb = sg.getInboundJoints(cur)
+                if not len(inb):
+                    break
+                j = inb[0]
+                if str(j.getName()) in arm:
+                    moved = True
+                    break
+                cur = str(j.parent_link_name)
+            if not moved:
+                out.append(str(n))
+        return out
+
     def margin_data(self, margin: float = 0.0):
-        """CollisionMarginData: `margin` (m) by default, and each body clearance pair at max(margin, its gap). A
-        contact test then reports a pair closer than its gap."""
+        """CollisionMarginData: `margin` (m) by default, and each body clearance pair at max(margin, its gap), each
+        plus TOUCH_TOL_M (the distance query's tolerance, module text). A contact test then reports a pair at or
+        under its gap, touching included."""
         from tesseract_robotics.tesseract_common import CollisionMarginData
-        d = CollisionMarginData(float(margin))
+        d = CollisionMarginData(float(margin) + TOUCH_TOL_M)
         for (a, o), g in self.pair_margins().items():
-            d.setCollisionMargin(a, o, max(float(margin), g / 1000.0))
+            d.setCollisionMargin(a, o, max(float(margin), g / 1000.0) + TOUCH_TOL_M)
         return d
 
     def part_extra_mm(self, link: str) -> float:
@@ -216,6 +520,100 @@ class Cell:
         self._mgr = None
         return name + "_link"
 
+    def add_positioner(self, desc: dict, pose=None, name: str = "positioner", energy_supply: bool = True,
+                       fixed_tilt_deg: Optional[float] = None) -> Dict[str, object]:
+        """A two-axis tilt-turn positioner (lithocam.positioner descriptor) as external axes E1 (tilt) and E2 (turn):
+        a fixed base link at `pose` ({"xyz_mm", "yaw_deg"}, the EXAMPLE pose when None), a tilt link on the revolute
+        joint name + "_e1" and a turn link on name + "_e2", each with the descriptor's own simplified collision bodies.
+        The two joints are appended to ext_joints in the order E1, E2. Obstacles added with parent=<turn link> turn
+        with E2 (place them at the faceplate frame returned as "faceplate_m"). Contact between neighbouring links is
+        allowed. `fixed_tilt_deg`: E1 is a FIXED joint at that tilt (range-checked) and only E2 is an external axis, so the
+        positioner acts as a turntable carrying a tilted part (the one-axis statue machinery runs on it unchanged).
+        Returns {"base_link", "tilt_link", "turn_link", "faceplate_m" (4x4, m, in the turn link frame)}."""
+        from tesseract_robotics.tesseract_common import AllowedCollisionMatrix
+        from tesseract_robotics.tesseract_environment import (AddLinkCommand, ModifyAllowedCollisionsCommand,
+                                                              ModifyAllowedCollisionsType_ADD)
+        from tesseract_robotics.tesseract_geometry import Box, Cylinder
+        from tesseract_robotics.tesseract_scene_graph import (Collision, Joint, JointLimits, JointType_FIXED,
+                                                              JointType_REVOLUTE, Link, Visual)
+        from . import positioner as pz
+        P = pz.pose_matrix(pose)                          # positioner fix 7: pose, tilt and energy_supply never cast
+        ranges = pz.ranges_deg(desc, energy_supply)       # the joint limits ARE the specification ranges
+        if fixed_tilt_deg is not None:
+            fixed_tilt_deg = pz.real_deg(fixed_tilt_deg, "positioner fixed_tilt_deg")
+        speed = desc.get("speeds_deg_s") or {}
+        names = {k: "{}_{}_link".format(name, k) for k in ("base", "tilt", "turn")}
+
+        def make_link(key):
+            lk = Link(names[key])
+            for b in desc["bodies"]:
+                if b["link"] != key:
+                    continue
+                if b["shape"] == "prism":        # a convex polygon extruded along y: one convex mesh (via an OBJ file)
+                    import tempfile
+                    from tesseract_robotics.tesseract_geometry import createConvexMeshFromPath
+                    V, Tr = pz.convex_prism_mesh(b)
+                    with tempfile.TemporaryDirectory() as td:
+                        obj = Path(td) / "prism.obj"
+                        obj.write_text("".join("v {:.6f} {:.6f} {:.6f}\n".format(*(p / 1000.0)) for p in V) +
+                                       "".join("f {} {} {}\n".format(*(int(i) + 1 for i in t)) for t in Tr))
+                        meshes = createConvexMeshFromPath(str(obj), np.array([1.0, 1.0, 1.0]))
+                    geoms, org = [meshes[i] for i in range(len(meshes))], _iso(np.eye(4))
+                else:
+                    geoms = [Box(*[float(v) / 1000 for v in b["size"]]) if b["shape"] == "box"
+                             else Cylinder(float(b["diameter"]) / 2000, float(b["length"]) / 1000)]
+                    org = _iso(pz.translate(np.asarray(b["center"], dtype=float) / 1000))
+                for g in geoms:
+                    c, v = Collision(), Visual()
+                    c.geometry, v.geometry = g, g
+                    c.origin = org
+                    v.origin = org
+                    lk.collision.push_back(c)
+                    lk.visual.push_back(v)
+            return lk
+
+        def joint(jn, parent, child, typ, T_mm, axis=None, lo=0.0, hi=0.0, vel=1.0):
+            j = Joint(jn)
+            j.parent_link_name, j.child_link_name, j.type = parent, child, typ
+            T = np.asarray(T_mm, dtype=float).copy()
+            T[:3, 3] = T[:3, 3] / 1000
+            j.parent_to_joint_origin_transform = _iso(T)
+            if axis is not None:
+                j.axis = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+                j.limits = JointLimits(float(lo), float(hi), 0.0, float(vel), 1.0, 1.0)
+            return j
+
+        ta, ua = desc["tilt_axis"], desc["turn_axis"]
+        e1, e2 = name + "_e1", name + "_e2"
+        cmds = [
+            (make_link("base"), joint(name + "_base_joint", "world", names["base"], JointType_FIXED, P)),
+            (make_link("tilt"), joint(e1, names["base"], names["tilt"], JointType_REVOLUTE, pz.translate(ta["point"]),
+                                      ta["dir"], math.radians(ranges["a1"][0]), math.radians(ranges["a1"][1]),
+                                      math.radians(float(speed.get("a1", 30.0))))
+             if fixed_tilt_deg is None else
+             joint(e1, names["base"], names["tilt"], JointType_FIXED,
+                   pz.translate(ta["point"]) @ pz.rot_axis(ta["dir"], float(fixed_tilt_deg)))),
+            (make_link("turn"), joint(e2, names["tilt"], names["turn"], JointType_REVOLUTE, pz.translate(ua["point"]),
+                                      ua["dir"], math.radians(ranges["a2"][0]), math.radians(ranges["a2"][1]),
+                                      math.radians(float(speed.get("a2", 30.0))))),
+        ]
+        for lk, j in cmds:
+            if not self.env.applyCommand(AddLinkCommand(lk, j)):
+                raise RuntimeError("could not add the positioner link " + lk.getName())
+        acm = AllowedCollisionMatrix()
+        acm.addAllowedCollision(names["base"], names["tilt"], "adjacent")
+        acm.addAllowedCollision(names["tilt"], names["turn"], "adjacent")
+        self.env.applyCommand(ModifyAllowedCollisionsCommand(acm, ModifyAllowedCollisionsType_ADD))
+        if fixed_tilt_deg is not None:
+            pz.require_range(desc, float(fixed_tilt_deg), 0.0, energy_supply)
+        self.ext_joints.extend([e2] if fixed_tilt_deg is not None else [e1, e2])
+        self.ext_values = np.zeros(len(self.ext_joints))
+        self._mgr = None
+        d = np.asarray(ua["dir"], dtype=float)
+        F = pz.translate(d / np.linalg.norm(d) * float(desc["faceplate"]["offset_mm"]) / 1000)
+        return {"base_link": names["base"], "tilt_link": names["tilt"], "turn_link": names["turn"],
+                "faceplate_m": F, "joints": [e2] if fixed_tilt_deg is not None else [e1, e2]}
+
     def allow_collision(self, a: str, b: str, reason: str = "touching"):
         """No contact check between links a and b (a part standing on the table top)."""
         from tesseract_robotics.tesseract_common import AllowedCollisionMatrix
@@ -226,11 +624,22 @@ class Cell:
         self.env.applyCommand(ModifyAllowedCollisionsCommand(acm, ModifyAllowedCollisionsType_ADD))
         self._mgr = None
 
-    def _add_static(self, name: str, geoms, xyz=(0.0, 0.0, 0.0), yaw: float = 0.0, parent: str = "world"):
+    def _add_static(self, name: str, geoms, xyz=(0.0, 0.0, 0.0), yaw: float = 0.0, parent: str = "world",
+                    file_checked: bool = False):
         from tesseract_robotics.tesseract_common import AngleAxisd, Translation3d
         from tesseract_robotics.tesseract_environment import AddLinkCommand
         from tesseract_robotics.tesseract_scene_graph import Collision, Joint, JointType_FIXED, Link, Visual
 
+        if not len(geoms):
+            # a missing or unreadable mesh file gives no mesh and no error from Tesseract: never a link that collides
+            # with nothing (audit of 2026-12-06, round 7)
+            raise RuntimeError("obstacle {}: no collision geometry (a missing, empty or unreadable mesh file?)".format(
+                name))
+        bad = geometry_fault(geoms, file_checked)
+        if bad:
+            # a box of size 0, a mesh with a vertex not finite or no area: a link that collides with nothing or
+            # wrongly (audit of 2026-12-06, round 8)
+            raise RuntimeError("obstacle {}: unsound collision geometry: {}".format(name, bad))
         link = Link(name)
         for g in geoms:
             c, v = Collision(), Visual()
@@ -254,8 +663,15 @@ class Cell:
         turned by `yaw` (radians, about z through its origin) and placed at xyz in the parent link (the world, or a
         turntable link from add_rotary_table)."""
         from tesseract_robotics.tesseract_geometry import createMeshFromPath
+        if not os.path.isfile(str(stl_path)):
+            raise MeshFileMissing(stl_path)
+        bad = stl_fault(stl_path, scale)              # every vertex of a binary STL, read at once (no budget)
+        if bad:
+            raise RuntimeError("obstacle {}: unsound collision geometry in {}: {}".format(name, stl_path, bad))
         meshes = createMeshFromPath(str(stl_path), np.array([scale, scale, scale], dtype=np.float64))
-        self._add_static(name, [meshes[i] for i in range(len(meshes))], xyz, yaw, parent)
+        if not len(meshes):
+            raise MeshFileMissing(stl_path, "holds no mesh")
+        self._add_static(name, [meshes[i] for i in range(len(meshes))], xyz, yaw, parent, is_binary_stl(stl_path))
 
     def add_convex_obstacle(self, name: str, path: str, scale: float = 1e-3, xyz=(0.0, 0.0, 0.0),
                             yaw: float = 0.0, parent: str = "world"):
@@ -264,9 +680,11 @@ class Cell:
         pieces check far faster than a triangle mesh of the same surface (a relief: lithocam.studio.planner
         .relief_collision_tiles)."""
         from tesseract_robotics.tesseract_geometry import createConvexMeshFromPath
+        if not os.path.isfile(str(path)):
+            raise MeshFileMissing(path)
         meshes = createConvexMeshFromPath(str(path), np.array([scale, scale, scale], dtype=np.float64))
         if not len(meshes):
-            raise RuntimeError("no convex pieces in " + str(path))
+            raise MeshFileMissing(path, "holds no convex piece")
         self._add_static(name, [meshes[i] for i in range(len(meshes))], xyz, yaw, parent)
 
     def add_box_obstacle(self, name: str, size, center, yaw: float = 0.0, parent: str = "world"):
@@ -284,6 +702,7 @@ class Cell:
         from tesseract_robotics.tesseract_scene_graph import Collision, Joint, JointType_FIXED, Link, Visual
 
         link = Link(name)
+        geoms = []
         for cyl in cylinders:
             c, v = Collision(), Visual()
             if len(cyl) == 3:            # (diameter m, length m, base frame 4x4 in m): a cylinder along the base z
@@ -295,10 +714,16 @@ class Cell:
                 d, z0, length, x, y = cyl
                 c.origin = Isometry3d.Identity() * Translation3d(float(x), float(y), float(z0) + float(length) / 2)
             g = Cylinder(float(d) / 2, float(length))
+            geoms.append(g)
             c.geometry, v.geometry = g, g
             v.origin = c.origin
             link.collision.push_back(c)
             link.visual.push_back(v)
+        # every cylinder sound (finite, a radius and length over 0), as every obstacle (_add_static): a tool of size 0
+        # collides with nothing (certs round 9 audit, S2)
+        bad = geometry_fault(geoms)
+        if bad:
+            raise RuntimeError("tool {}: unsound collision geometry: {}".format(name, bad))
         j = Joint(name + "_joint")
         j.parent_link_name = TIP
         j.child_link_name = name
@@ -378,19 +803,90 @@ class Cell:
         self._mgr = None
         return True
 
+    def _stored_ext_ok(self) -> bool:
+        """The stored external-axis values (used when a check is given ext=None) are one finite number per external
+        joint; True with no external joints. Anything else (NaN, inf, a wrong count) is never used for a check."""
+        return self._stored_ext_problem() is None
+
+    def _stored_ext_problem(self) -> Optional[str]:
+        """Why the stored external-axis values are not used, or None. Positioner fix 7: positioner.real_check walks every
+        element before any cast, so a mixed store such as [0.0, True] is refused (np.asarray would upcast it to floats)."""
+        if not self.ext_joints:
+            return None
+        from .positioner import real_check
+        return real_check(self.ext_values, "the stored external-axis values", (len(self.ext_joints),))[1]
+
+    def _refuse(self, why: str, n: int = 1) -> None:
+        """Count a refused check and keep its reason (last_refusal)."""
+        COUNTS["nonfinite_refused"] = COUNTS.get("nonfinite_refused", 0) + n
+        self.last_refusal = why
+
+    last_refusal: Optional[str] = None           # the reason of the last refused check (a value that is not a real number)
+
+    def _single_problem(self, *named) -> Optional[str]:
+        """Why a single check's joint values (one per arm joint) or external-axis values (one per external joint) are
+        refused (_values_problem), or None. Positioner fix 9: with no external joints an axis value must be None or empty;
+        a value given anyway (ext=[1.0, 2.0]) is refused, never dropped: a missing table or positioner joint would
+        otherwise answer for a stationary scene."""
+        nj, ne = len(self.joint_names), len(self.ext_joints)
+        return _values_problem(*[(v, name if ne or not ext else name + " (the cell has no external joints)",
+                                  ne if ext else nj) for v, name, ext in named])
+
+    def _stale(self, margin: float) -> bool:
+        """True when the discrete contact manager must be (re)built: none yet (a scene or clearance change sets it to
+        None), or built with another contact margin. Every manager derived from it (continuous, the prefilter's, the
+        GPU mirror) follows the new object, so a check never uses a margin smaller than the one it was asked for."""
+        return self._mgr is None or getattr(self, "_mgr_margin", None) != float(margin)
+
+    def _refuse_bad_scene(self) -> None:
+        """Raise cellscene.SceneError while cellscene.prepare's errors stand on this cell (scene_errors): every check
+        (in_collision, in_collision_many and its certificates, the swept checks) refuses instead of answering. Also
+        while a cellscene.prepare is in progress or was interrupted (cell._preparing): the scene is half built."""
+        if getattr(self, "scene_errors", None):
+            from .cellscene import refuse
+            refuse(self.scene_errors)
+        if getattr(self, "_preparing", False):
+            from .cellscene import refuse
+            refuse(["a set-up of the cell (cellscene.prepare) is in progress or was interrupted; it holds until a "
+                    "prepare completes"])
+
+    def drop_contact_managers(self) -> None:
+        """Forget every contact manager built from this cell (discrete, continuous, the self-pair cast's, the part
+        field's): a failed or interrupted cellscene.prepare leaves none warm (audit of 2026-12-06 round 8: a warm
+        manager answered clear on a refused cell). The first check after a full prepare builds them again."""
+        self._mgr = self._mgr_margin = None
+        self._cmgr = self._cmgr_for = None
+        self._swept_cache = None
+        self._scmgr = self._scmgr_key = None
+        self._wrap_masks = None
+        pf = getattr(self, "part_field", None)
+        if pf is not None and hasattr(pf, "drop_managers"):
+            pf.drop_managers()
+
     def in_collision(self, q, margin: float = 0.0, ext=None) -> bool:
         """True when any robot link touches an obstacle (or another link not excluded in the SRDF) at q. `ext`:
-        values of the external-axis joints (add_rotary_table), radians; None keeps their last values."""
+        values of the external-axis joints (add_rotary_table), radians; None keeps their last values. A value that is
+        not a finite real number (NaN, inf, a bool, a string, None; positioner.real_check, never cast) or a wrong count
+        is refused (True): such a state has no pose. With ext=None the stored values must be finite real numbers, one
+        per external joint (_stored_ext_ok); else the check is refused (True). The reason is kept in last_refusal. Raises
+        cellscene.SceneError while the cell has set-up errors (scene_errors)."""
         from tesseract_robotics.tesseract_collision import (ContactRequest, ContactResultMap,
                                                             ContactResultVector, ContactTestType_FIRST)
         from tesseract_robotics.tesseract_common import CollisionMarginData
+        self._refuse_bad_scene()
         COUNTS["collision_queries"] += 1
-        if self._mgr is None:
+        why = self._single_problem((q, "q", False), (ext, "ext", True))
+        if why is None and ext is None:
+            why = self._stored_ext_problem()
+        if why:
+            self._refuse(why)
+            return True
+        if self._stale(margin):                  # no manager, or one built with another margin
             self._solver = self.env.getStateSolver()
             m = self.env.getDiscreteContactManager()
             m.setActiveCollisionObjects(self.env.getActiveLinkNames())
             m.setCollisionMarginData(self.margin_data(margin))
-            self._mgr = m
+            self._mgr, self._mgr_margin = m, float(margin)
         if self.ext_joints and ext is not None:
             self.ext_values = np.asarray(ext, dtype=np.float64).reshape(len(self.ext_joints))
         pf = self._field(margin)
@@ -438,57 +934,201 @@ class Cell:
         field (lithocam.collfield) the part proofs run as one C++ batch over all poses (threads), and with
         `certify` a free pose with a certified clearance also certifies the following poses whose bodies move less
         than that clearance (safe-ball certificates, docs/COLLISION.md): those need no check at all. `ext`: one
-        external-axis value per row (or None)."""
-        Q = np.asarray(Q, dtype=np.float64).reshape(-1, len(self.joint_names))
+        external-axis value per row (or None). Values that are not real numbers (positioner.real_check: a bool, a
+        string, None, checked before any cast) or the wrong count of axis values refuse every row (True); a row with a
+        NaN or inf is refused alone. The certificates keep each pair's body clearance and add the motion of an external
+        axis (a turntable, a positioner's axes); LITHOCAM_CERT=0 turns them off. Raises cellscene.SceneError while the
+        cell has set-up errors: no mask and no certificate."""
+        self._refuse_bad_scene()
+        from .positioner import real_check
+        Qa, why = real_check(Q, "the joint rows", finite=False)
+        if why:
+            self.last_refusal = why
+            return _refused_batch(Q, why)
+        Q, why = _joint_rows(Qa, len(self.joint_names), "the joint rows")
+        if why:                                  # a wrong joint count or a reshaped batch: every row refused, never reshaped
+            self.last_refusal = why
+            return _refused_batch(Qa, why)
         n = len(Q)
         out = np.zeros(n, bool)
-        if self._mgr is None and n:
-            self.in_collision(Q[0], margin, None if ext is None else ext[0])
-        pf = self._field(margin)
+        if not n:                                # an empty batch: no answers (ext may then be shaped (0, k))
+            return out
+        if ext is not None:
+            E0, why = real_check(ext, "ext", finite=False)
+            if why is None and n == 1 and len(self.ext_joints) > 1 and np.shape(E0) == (len(self.ext_joints),):
+                E0 = np.asarray(E0).reshape(1, -1)  # one row: a 1-D ext with one value per axis is that row's (certs
+                #                                     2026-12-05; merge with positioner's shape rule 2026-12-07)
+            if why is None:
+                ext, why = _ext_rows(E0, n, len(self.ext_joints), "ext")
+            if why is None and not self.ext_joints:
+                ext = None                       # an empty ext on a cell with no external joints: nothing to set
+        else:
+            why = self._stored_ext_problem()     # every row would use stored axis values with no pose: refused
+        if why:
+            self._refuse(why, n)
+            out[:] = True
+            return out
+        bad = _bad_rows(n, Q, ext)
+        if bad.any():                            # a row with a value that is not finite is refused (no pose)
+            out[bad] = True
+            ok = ~bad
+            if ok.any():
+                out[ok] = self.in_collision_many(Q[ok], margin, None if ext is None else
+                                                 np.asarray(ext, dtype=np.float64).reshape(n, -1)[ok], certify)
+            return out
         E = None if ext is None else np.asarray(ext, dtype=np.float64).reshape(n, -1)
-        if pf is None or not n:
+        if n and self._stale(margin):            # row 0 with all its axis values (a 1-D ext of one row is one row)
+            self.in_collision(Q[0], margin, None if E is None else E[0])
+        pf = self._field(margin)
+        gc = self._gpu_clear() if n else None
+        from . import collfield
+        if certify and n:
+            why = "no_field" if pf is None else pf.cert_refusal(E)
+            if why is None:
+                return pf.check_sequence(Q, margin, out, E)
+            collfield.COUNTS["cert_refused." + why] += n
+        if (pf is None and gc is None) or not n:
             for i in range(n):
                 out[i] = self.in_collision(Q[i], margin, None if E is None else E[i])
             return out
-        from . import collfield
-        # safe-ball certificates assume one contact margin for every pair: none with body clearances set
-        if certify and not self.ext_joints and pf.reach is not None and not self.pair_margins():
-            return pf.check_sequence(Q, margin, out)
-        # batch: states of every pose, one C++ call for all part proofs, then Tesseract per pose
+        # batch: the GPU verdicts of all poses (when the GPU path is on), one C++ call for the part proofs of the poses
+        # Bullet decides, then Tesseract per pose (the full scene, the scene without the part, or the cell's self pairs
+        # only, as each is proven). With the GPU path on, a pose's solver state is made only when a Bullet call needs it.
+        from .gpu import clear as gpu_clear
+        lazy = gc is not None
         states, keys, todo, dups, first = [], [], [], [], {}
         for i in range(n):
             if E is not None:
                 self.ext_values = E[i].reshape(len(self.ext_joints))
-            key = pf.pose_key(Q[i], self.ext_values if self.ext_joints else None)
-            hit = pf.cache.get(key)
-            if hit is not None:
-                collfield.COUNTS["pose_cache_hits"] += 1
-                out[i] = hit
-                continue
-            if key in first:                     # the same pose earlier in this batch: its answer, once known
-                dups.append((i, first[key]))
-                collfield.COUNTS["pose_cache_hits"] += 1
-                continue
-            first[key] = i
-            if self.ext_joints:
-                self._solver.setState(self.joint_names + self.ext_joints, np.concatenate([Q[i], self.ext_values]))
+            key = None
+            if pf is not None:
+                key = pf.pose_key(Q[i], self.ext_values if self.ext_joints else None)
+                hit = pf.cache.get(key)
+                if hit is not None:
+                    collfield.COUNTS["pose_cache_hits"] += 1
+                    out[i] = hit
+                    continue
+                if key in first:                 # the same pose earlier in this batch: its answer, once known
+                    dups.append((i, first[key]))
+                    collfield.COUNTS["pose_cache_hits"] += 1
+                    continue
+                first[key] = i
+            if lazy:
+                states.append(None)
             else:
-                self._solver.setState(self.joint_names, Q[i])
-            states.append(self._solver.getState())
+                if self.ext_joints:
+                    self._solver.setState(self.joint_names + self.ext_joints, np.concatenate([Q[i], self.ext_values]))
+                else:
+                    self._solver.setState(self.joint_names, Q[i])
+                states.append(self._solver.getState())
             keys.append(key)
             todo.append(i)
         COUNTS["collision_queries"] += len(todo)
-        if pf.tree is not None and todo:         # SP2: frames from the joint rows in one C++ call
-            proven = pf.proofs_q(Q[todo], None if E is None else E[todo])
-        else:
-            proven = pf.proven_many(states)
+
+        def state_of(k):
+            if states[k] is None:
+                i = todo[k]
+                if self.ext_joints:          # ext=None: every row at the cell's present values
+                    self._solver.setState(self.joint_names + self.ext_joints,
+                                          np.concatenate([Q[i], (self.ext_values if E is None else E[i]
+                                                                 ).reshape(len(self.ext_joints))]))
+                else:
+                    self._solver.setState(self.joint_names, Q[i])
+                states[k] = self._solver.getState()
+            return states[k]
+
+        def ext_row(i):                          # the external-axis values of row i (spot key, disagreement record)
+            if E is not None:
+                return E[i]
+            return np.array(self.ext_values, dtype=np.float64) if self.ext_joints else None
+        codes = gc.verdicts(Q[todo], None if E is None else E[todo], margin) if (gc is not None and todo) else None
+        if codes is not None and gc.off:
+            codes = None
+        bl = list(range(len(todo))) if codes is None else [k for k in range(len(todo))
+                                                           if codes[k] == gpu_clear.V_BULLET]
+        proven = {}
+        if pf is not None and bl:
+            if pf.tree is not None:              # SP2: frames from the joint rows in one C++ call
+                rows = [todo[k] for k in bl]
+                pr = pf.proofs_q(Q[rows], None if E is None else E[rows])
+            else:
+                pr = pf.proven_many([state_of(k) for k in bl])
+            proven = {k: bool(x) for k, x in zip(bl, pr)}
         for k, i in enumerate(todo):
-            collfield.COUNTS["discrete_proven" if proven[k] else "discrete_fallback"] += 1
-            out[i] = self._contact(pf.mgr if proven[k] else self._mgr, states[k])
-            pf.remember(keys[k], bool(out[i]))
+            v = int(codes[k]) if (codes is not None and not gc.off) else gpu_clear.V_BULLET
+            if v == gpu_clear.V_CONTACT:
+                out[i] = self._gpu_contact(gc, state_of(k), Q[i], ext_row(i), margin, keys[k])
+            elif v in (gpu_clear.V_WORLD, gpu_clear.V_CLEAR):
+                out[i] = self._gpu_cleared(gc, state_of(k), Q[i], ext_row(i), margin, keys[k],
+                                           v == gpu_clear.V_CLEAR)
+            else:
+                if gc is not None:
+                    gpu_clear.COUNTS["to_bullet"] += 1
+                pk = proven.get(k)
+                if pk is not None:
+                    collfield.COUNTS["discrete_proven" if pk else "discrete_fallback"] += 1
+                out[i] = self._contact(pf.mgr if pk else self._mgr, state_of(k))
+            if pf is not None:
+                pf.remember(keys[k], bool(out[i]))
         for i, j in dups:
             out[i] = out[j]
         return out
+
+    def _gpu_clear(self):
+        """The GPU clear pre-filter (lithocam.gpu.clear) when LITHOCAM_GPU_CLEAR is on and usable, else None."""
+        from .gpu import clear
+        if not clear.enabled():
+            return None
+        if self.gpu_clear is None:
+            self.gpu_clear = clear.GpuClear(self)
+        return self.gpu_clear if self.gpu_clear.usable() else None
+
+    def pose_key(self, q, ext=None) -> bytes:
+        """collfield.pose_key with this cell's joint types (turning joints wrapped, a slide by its value), the masks
+        read once per scene (contact manager) and joint lists."""
+        from . import collfield
+        tag = (self._mgr, tuple(self.joint_names), tuple(self.ext_joints))
+        c = getattr(self, "_wrap_masks", None)
+        if c is None or c[0] is not tag[0] or c[1:3] != tag[1:]:
+            c = self._wrap_masks = tag + (collfield.wrap_mask(self.env, self.joint_names),
+                                          collfield.wrap_mask(self.env, self.ext_joints))
+        return collfield.pose_key(q, ext, c[3], c[4])
+
+    def _gpu_cleared(self, gc, state, q, ext, margin: float, key, self_done: bool = False) -> bool:
+        """The verdict of a sample the GPU proved clear of every world link: Bullet's own answer on what the GPU does
+        not cover (self pairs; with LITHOCAM_GPU_SELF the GPU proved those clear too: `self_done`, no Bullet call),
+        and, for the spot-check share, Bullet's answer on the full scene. A contact found there disagrees with the
+        GPU: the GPU verdicts go off and the sample is Bullet's contact."""
+        from .gpu import clear as gpu_clear
+        gpu_clear.COUNTS["cleared"] += 1
+        if self_done:
+            gpu_clear.COUNTS["self_gpu"] += 1
+        elif gc.self_check(state, margin):
+            return True
+        if key is None:
+            key = self.pose_key(q, ext)
+        if gc.spot(key):
+            gpu_clear.COUNTS["spot_checked"] += 1
+            if self._contact(self._mgr, state):
+                gc.disagree(q, ext, state, margin)
+                return True
+        return False
+
+    def _gpu_contact(self, gc, state, q, ext, margin: float, key) -> bool:
+        """The verdict of a sample the GPU proved in contact (LITHOCAM_GPU_CONTACT): a contact, without a Bullet call,
+        except for the spot-check share, which Bullet checks on the full scene. No contact there disagrees with the
+        GPU: the GPU verdicts go off for the run and the sample is Bullet's (no contact)."""
+        from .gpu import clear as gpu_clear
+        gpu_clear.COUNTS["gpu_contacts"] += 1
+        if key is None:
+            key = self.pose_key(q, ext)
+        if gc.spot(key):
+            gpu_clear.COUNTS["spot_checked"] += 1
+            gpu_clear.COUNTS["contact_spot_checked"] += 1
+            if not self._contact(self._mgr, state):
+                gc.disagree(q, ext, state, margin, "contact")
+                return False
+        return True
 
     def _field(self, margin: float = 0.0):
         """The part's distance-field prefilter (lithocam.collfield) ready for the present scene, or None (none
@@ -519,20 +1159,134 @@ class Cell:
         meet (a spindle and the wrist link it hangs from). When the only contacts found are such arm-to-arm pairs,
         the segment is checked again by discrete checks every `self_step` of the largest joint step, and only a
         contact there counts. Contacts with anything that does not move with the arm (the part, a table, a fixture,
-        the table turning as E1) count at once."""
+        the table turning as E1) count at once.
+
+        External axes moving (ext_a != ext_b): a body they carry turns about their axes and leaves the straight cast by
+        up to ext_sweep_bound_m. The cast is made with every gap grown by that bound, so a clear answer is proven; a
+        contact halves the step (arm and axes together), at most EXT_SWEPT_HALVINGS times, and a contact after the last
+        halving counts (a step that cannot be proven clear is refused).
+
+        A joint or external-axis value that is not finite (NaN, inf) is refused (True) before any cast: such a state
+        has no pose, and a cast through it would report nothing."""
+        self._refuse_bad_scene()
+        COUNTS["swept_queries"] += 1
+        why = self._single_problem((qa, "qa", False), (qb, "qb", False), (ext_a, "ext_a", True), (ext_b, "ext_b", True))
+        if why is None and (ext_a is None or ext_b is None):
+            why = self._stored_ext_problem()
+        if why:                                  # positioner fix 7: also a bool or a string (never cast), a wrong count
+            self._refuse(why)
+            return True
+        if self._stale(margin):
+            self.in_collision(qa, margin, ext_a)             # builds the state solver and the discrete manager
+        if self.ext_joints and ext_a is not None and ext_b is not None:
+            return self._swept_ext(qa, qb, margin, ext_a, ext_b, self_step, 0)
+        return self._swept_cast(qa, qb, margin, ext_a, ext_b, self_step)
+
+    def _swept_ext(self, qa, qb, margin, ext_a, ext_b, self_step, depth: int) -> bool:
+        s = self.ext_sweep_bound_m(qa, ext_a, ext_b)
+        if not math.isfinite(s):                              # no bound (a body not bounded here): refused, never cast
+            COUNTS["ext_swept_refused"] = COUNTS.get("ext_swept_refused", 0) + 1
+            return True
+        if s <= 1e-9:                                         # the axes do not move (or carry nothing): the plain cast
+            return self._swept_cast(qa, qb, margin, ext_a, ext_b, self_step)
+        if not self._swept_cast(qa, qb, margin, ext_a, ext_b, self_step, extra=s):
+            return False                                      # clear with every gap grown by the bound: proven clear
+        if depth >= EXT_SWEPT_HALVINGS:
+            COUNTS["ext_swept_refused"] = COUNTS.get("ext_swept_refused", 0) + 1
+            return True
+        qa_, qb_ = np.asarray(qa, dtype=np.float64), np.asarray(qb, dtype=np.float64)
+        ea, eb = np.asarray(ext_a, dtype=np.float64), np.asarray(ext_b, dtype=np.float64)
+        qm, em = 0.5 * (qa_ + qb_), 0.5 * (ea + eb)
+        return (self._swept_ext(qa_, qm, margin, ea, em, self_step, depth + 1) or
+                self._swept_ext(qm, qb_, margin, em, eb, self_step, depth + 1))
+
+    def _ext_points(self):
+        """{link: (n, 3) points in the link frame, m} bounding the collision geometry of every link the external axes
+        carry (its transform changes with them), per scene; None when a carried link has geometry that cannot be
+        bounded here (the sweep bound is then infinite: such steps are refused)."""
+        if getattr(self, "_ext_pts_for", None) is self._mgr and self._mgr is not None:
+            return self._ext_pts
+        n = len(self.joint_names)
+        st = []
+        for e in (np.zeros(len(self.ext_joints)), np.full(len(self.ext_joints), 0.3)):
+            self._solver.setState(self.joint_names + self.ext_joints, np.concatenate([np.zeros(n), e]))
+            st.append(self._solver.getState())
+        out = {}
+        for k in [str(x) for x in self.env.getLinkNames()]:
+            if np.allclose(np.asarray(st[0].link_transforms[k].matrix()), np.asarray(st[1].link_transforms[k].matrix()),
+                           atol=1e-12):
+                continue
+            pts = []
+            for c in self.env.getLink(k).collision:
+                p = _geometry_points(c.geometry)
+                if p is None:
+                    out = None
+                    break
+                M = np.asarray(c.origin.matrix(), dtype=np.float64)
+                pts.append(p @ M[:3, :3].T + M[:3, 3])
+            if out is None:
+                break
+            if pts:
+                out[k] = np.vstack(pts)
+        self._ext_pts, self._ext_pts_for = out, self._mgr
+        return out
+
+    def ext_sweep_bound_m(self, q, ext_a, ext_b) -> float:
+        """Upper bound (m) of how far a point of a body the external axes carry leaves the straight line between its two
+        end positions (at the same fraction of the step) when the axes go from ext_a to ext_b at constant rates: for a
+        chain of revolute axes, |p''| <= (sum |dE|)^2 R, and the linear interpolation error is at most |p''| / 8, with
+        R = max |P - o_last| + sum |o_(j+1) - o_j| (o_j a point on axis j, P over the bodies' bounding points). inf when
+        a carried body cannot be bounded."""
+        ea = np.asarray(ext_a, dtype=np.float64).reshape(len(self.ext_joints))
+        eb = np.asarray(ext_b, dtype=np.float64).reshape(len(self.ext_joints))
+        d = float(np.sum(np.abs(eb - ea)))
+        if d <= 0.0:
+            return 0.0
+        if self._mgr is None:
+            self.in_collision(q, 0.0, ea)                    # builds the state solver
+        pts = self._ext_points()
+        if pts is None:
+            return float("inf")
+        if not pts:
+            return 0.0
+        self._solver.setState(self.joint_names + self.ext_joints, np.concatenate([np.asarray(q, dtype=np.float64), ea]))
+        s = self._solver.getState()
+        o = [np.asarray(s.link_transforms[str(self.env.getJoint(j).child_link_name)].matrix())[:3, 3]
+             for j in self.ext_joints]
+        chain = sum(float(np.linalg.norm(o[i + 1] - o[i])) for i in range(len(o) - 1))
+        r = 0.0
+        for k, p in pts.items():
+            T = np.asarray(s.link_transforms[k].matrix(), dtype=np.float64)
+            P = p @ T[:3, :3].T + T[:3, 3]
+            r = max(r, float(np.max(np.linalg.norm(P - o[-1], axis=1))))
+        return (r + chain) * d * d / 8.0
+
+    def _margin_plus(self, margin: float, extra: float):
+        """margin_data with every gap (the default and each body clearance pair) grown by `extra` (m); each carries
+        TOUCH_TOL_M as margin_data does (merge of dev/touch-is-hit, 2026-12-07: touching is a hit here too)."""
+        from tesseract_robotics.tesseract_common import CollisionMarginData
+        d = CollisionMarginData(float(margin) + float(extra) + TOUCH_TOL_M)
+        for (a, o), g in self.pair_margins().items():
+            d.setCollisionMargin(a, o, max(float(margin), g / 1000.0) + float(extra) + TOUCH_TOL_M)
+        return d
+
+    def _swept_cast(self, qa, qb, margin: float = 0.0, ext_a=None, ext_b=None,
+                    self_step: float = math.radians(0.5), extra: float = 0.0) -> bool:
+        """The cast of in_collision_swept (see there); `extra` (m) grows every gap (the external-axis sweep bound)."""
         from tesseract_robotics.tesseract_collision import (ContactRequest, ContactResultMap,
                                                             ContactResultVector, ContactTestType_ALL,
                                                             ContactTestType_FIRST)
-        from tesseract_robotics.tesseract_common import CollisionMarginData, TransformMap
-        COUNTS["swept_queries"] += 1
-        if self._mgr is None:
+        from tesseract_robotics.tesseract_common import CollisionMarginData, TransformMap  # noqa: F401
+        self._refuse_bad_scene()
+        if self._stale(margin):
             self.in_collision(qa, margin, ext_a)             # builds the state solver and the discrete manager
         if getattr(self, "_cmgr_for", None) is not self._mgr:  # the scene changed since: a new continuous manager
             m = self.env.getContinuousContactManager()
             self._active = list(self.env.getActiveLinkNames())
             m.setActiveCollisionObjects(self.env.getActiveLinkNames())
             m.setCollisionMarginData(self.margin_data(margin))
-            self._cmgr, self._cmgr_for = m, self._mgr
+            self._cmgr, self._cmgr_for, self._cmgr_margin = m, self._mgr, float(margin)
+            self._swept_cache = {}
             # links that move with the arm joints (not with an external axis only)
             n = len(self.joint_names)
             e = np.asarray(self.ext_values, dtype=np.float64)
@@ -547,6 +1301,27 @@ class Cell:
                 np.asarray(st[0].link_transforms[k].matrix()), np.asarray(st[1].link_transforms[k].matrix()),
                 atol=1e-12)}
 
+        cmgr = self._cmgr
+        pf = self._field(margin) if extra <= 0 else None     # a grown gap: the full scene, no prefilter proof
+        # per-scene exact-bytes swept cache (reset whenever self._mgr changes, keyed on pf presence too so tests that
+        # toggle LITHOCAM_COLLISION_FIELD compare both paths genuinely); strictly bounded size
+        sc = getattr(self, "_swept_cache", None)
+        if sc is None:
+            sc = self._swept_cache = {}
+        qa_b = np.asarray(qa, dtype=np.float64).tobytes()
+        qb_b = np.asarray(qb, dtype=np.float64).tobytes()
+        if self.ext_joints:
+            ea_b = np.asarray(self.ext_values if ext_a is None else ext_a,
+                              dtype=np.float64).reshape(len(self.ext_joints)).tobytes()
+            eb_b = np.asarray(self.ext_values if ext_b is None else ext_b,
+                              dtype=np.float64).reshape(len(self.ext_joints)).tobytes()
+            skey = (qa_b, qb_b, ea_b, eb_b, float(margin), float(self_step), float(extra), pf is not None)
+        else:
+            skey = (qa_b, qb_b, float(margin), float(self_step), float(extra), pf is not None)
+        cached = sc.get(skey)
+        if cached is not None:
+            return cached
+
         def state(q, ext):
             if self.ext_joints:
                 e = self.ext_values if ext is None else np.asarray(ext, dtype=np.float64).reshape(len(self.ext_joints))
@@ -557,8 +1332,12 @@ class Cell:
             return self._solver.getState()
         sa = state(qa, ext_a)
         sb = state(qb, ext_b)
-        cmgr = self._cmgr
-        pf = self._field(margin)
+
+        def _store(val: bool) -> bool:
+            if len(sc) >= 65536:
+                sc.clear()
+            sc[skey] = val
+            return val
         if pf is not None:      # the cast hull of every link proven clear of the part: cast without the part
             from . import collfield
             if pf.tree is not None and pf.ok and len(pf.caps):    # SP2: the two frames from the joints
@@ -582,19 +1361,30 @@ class Cell:
             m1[n] = sa.link_transforms[n]
             m2[n] = sb.link_transforms[n]
         cmgr.setCollisionObjectsTransform(m1, m2)                        # moving links: cast from qa to qb
-        res = ContactResultMap()
-        cmgr.contactTest(res, ContactRequest(ContactTestType_FIRST))
-        vec = ContactResultVector()
-        res.flattenMoveResults(vec)
-        if not len(vec):
-            return False
-        res = ContactResultMap()
-        cmgr.contactTest(res, ContactRequest(ContactTestType_ALL))
-        vec = ContactResultVector()
-        res.flattenMoveResults(vec)
+        if extra > 0:
+            cmgr.setCollisionMarginData(self._margin_plus(margin, extra))
+        try:
+            res = ContactResultMap()
+            cmgr.contactTest(res, ContactRequest(ContactTestType_FIRST))
+            vec = ContactResultVector()
+            res.flattenMoveResults(vec)
+            if not len(vec):
+                return _store(False)
+            # ContactTestType_FIRST already proved a non-arm contact: ContactTestType_ALL would only return True
+            # after enumerating every triangle pair on the mesh; only arm-to-arm hits need ALL to check other pairs
+            if any(str(vec[i].link_names[0]) not in self._arm_links or
+                   str(vec[i].link_names[1]) not in self._arm_links for i in range(len(vec))):
+                return _store(True)
+            res = ContactResultMap()
+            cmgr.contactTest(res, ContactRequest(ContactTestType_ALL))
+            vec = ContactResultVector()
+            res.flattenMoveResults(vec)
+        finally:
+            if extra > 0:
+                cmgr.setCollisionMarginData(self.margin_data(getattr(self, "_cmgr_margin", margin)))
         pairs = {(str(vec[i].link_names[0]), str(vec[i].link_names[1])) for i in range(len(vec))}
         if any(a not in self._arm_links or b not in self._arm_links for a, b in pairs):
-            return True
+            return _store(True)
         # only arm-to-arm contacts: the swept hulls of two moving links; check the motion itself, finely
         qa_, qb_ = np.asarray(qa, dtype=np.float64), np.asarray(qb, dtype=np.float64)
         ea = None if ext_a is None else np.asarray(ext_a, dtype=np.float64)
@@ -603,10 +1393,138 @@ class Cell:
         for t in np.linspace(0.0, 1.0, k + 1):
             e = None if ea is None or eb is None else ea + (eb - ea) * t
             if self.in_collision(qa_ + (qb_ - qa_) * t, margin, e):
-                return True
-        return False
+                return _store(True)
+        return _store(False)
 
+    def _gpu_swept(self):
+        """The GPU swept clear (lithocam.gpu.swept) when LITHOCAM_GPU_SWEPT and LITHOCAM_GPU_CLEAR are on and usable."""
+        from .gpu import swept
+        if not swept.enabled():
+            return None
+        if self.gpu_swept is None:
+            self.gpu_swept = swept.GpuSwept(self)
+        return self.gpu_swept if self.gpu_swept.usable() else None
+
+    def _swept_self_contact(self, gs, qa, qb, margin: float, ea, eb) -> bool:
+        """Bullet's cast of the segment on what the GPU does not cover: a continuous manager with every world link
+        disabled (the arm's own pairs and the tool). True when it finds any contact."""
+        from tesseract_robotics.tesseract_collision import (ContactRequest, ContactResultMap, ContactResultVector,
+                                                            ContactTestType_FIRST)
+        from tesseract_robotics.tesseract_common import TransformMap
+        m = gs.gc.mirror
+        key = (self._mgr, float(margin))
+        if getattr(self, "_scmgr_key", None) != key:
+            env = self.env
+            cm = env.getContinuousContactManager()
+            cm.setActiveCollisionObjects(env.getActiveLinkNames())
+            cm.setCollisionMarginData(self.margin_data(margin))
+            for w in m.world_all:
+                cm.disableCollisionObject(w)
+            self._scmgr, self._scmgr_key = cm, key
+            self._scmgr_active = list(env.getActiveLinkNames())
+
+        def state(q, ext):
+            if self.ext_joints:
+                e = self.ext_values if ext is None else np.asarray(ext, dtype=np.float64).reshape(len(self.ext_joints))
+                self._solver.setState(self.joint_names + self.ext_joints,
+                                      np.concatenate([np.asarray(q, dtype=np.float64), e]))
+            else:
+                self._solver.setState(self.joint_names, np.asarray(q, dtype=np.float64))
+            return self._solver.getState()
+        sa, sb = state(qa, ea), state(qb, eb)
+        cm = self._scmgr
+        cm.setCollisionObjectsTransform(sa.link_transforms)
+        m1, m2 = TransformMap(), TransformMap()
+        for n in self._scmgr_active:
+            m1[n] = sa.link_transforms[n]
+            m2[n] = sb.link_transforms[n]
+        cm.setCollisionObjectsTransform(m1, m2)
+        res = ContactResultMap()
+        cm.contactTest(res, ContactRequest(ContactTestType_FIRST))
+        vec = ContactResultVector()
+        res.flattenMoveResults(vec)
+        return len(vec) > 0
+
+    def in_collision_swept_many(self, QA, QB, margin: float = 0.0, ext_a=None, ext_b=None,
+                                self_step: float = math.radians(0.5)) -> np.ndarray:
+        """in_collision_swept of every row pair (QA[i], QB[i]), in order, with the same answers. With the GPU swept
+        clear (LITHOCAM_GPU_SWEPT=1, lithocam.gpu.swept) a segment proven clear of every world link by conservative
+        advancement skips Bullet's cast on the world (Bullet still casts the arm's own pairs, and a share of the
+        cleared segments in full); every other segment goes to in_collision_swept unchanged. Raises
+        cellscene.SceneError while the cell has set-up errors (no GPU certificate either)."""
+        self._refuse_bad_scene()
+        from .positioner import real_check
+        A_, why = real_check(QA, "the joint rows QA", finite=False)
+        B_, why_b = (None, None) if why else real_check(QB, "the joint rows QB", finite=False)
+        if why or why_b:                         # positioner fix 7: a bool or a string is never cast: every row refused
+            self.last_refusal = why or why_b
+            return _refused_batch(QA, why or why_b)
+        nj = len(self.joint_names)
+        QA, why = _joint_rows(A_, nj, "the joint rows QA")
+        QB, why_b = (None, None) if why else _joint_rows(B_, nj, "the joint rows QB")
+        if why is None and why_b is None and len(QA) != len(QB):
+            why_b = "the joint rows QA ({}) and QB ({}) are not one pair per row".format(len(QA), len(QB))
+        if why or why_b:                         # a wrong joint count, a reshaped batch or unpaired rows: every row refused
+            self.last_refusal = why or why_b
+            return _refused_batch(A_, why or why_b)
+        n = len(QA)
+        out = np.zeros(n, bool)
+        ne = len(self.ext_joints or [])
+        why, E2 = None, []
+        for e, name in ((ext_a, "ext_a"), (ext_b, "ext_b")):
+            if e is None:
+                E2.append(None)
+                continue
+            a_, w_ = real_check(e, name, finite=False)
+            if w_ is None:
+                a_, w_ = _ext_rows(a_, n, ne, name)
+            why = why or w_
+            E2.append(None if w_ else a_)
+        EA, EB = E2
+        if why is None and n and (EA is None or EB is None):
+            why = self._stored_ext_problem()     # stored axis values with no pose: refused
+        if n and why:
+            self._refuse(why, n)
+            out[:] = True
+            return out
+        bad = _bad_rows(n, QA, QB, EA, EB)
+        if bad.any():                            # a row with a value that is not finite is refused (no pose)
+            out[bad] = True
+            ok = ~bad
+            if ok.any():
+                out[ok] = self.in_collision_swept_many(QA[ok], QB[ok], margin, None if EA is None else EA[ok],
+                                                       None if EB is None else EB[ok], self_step)
+            return out
+        gs = self._gpu_swept() if n else None
+        cert = None
+        if gs is not None:
+            if self._stale(margin):
+                self.in_collision(QA[0], margin, None if EA is None else EA[0])
+            cert = gs.certify_many(QA, QB, margin, EA, EB)
+        from .gpu import swept as gpu_swept
+        for i in range(n):
+            ea = None if EA is None else EA[i]
+            eb = None if EB is None else EB[i]
+            if cert is not None and cert[i] and not gs.off:
+                gpu_swept.COUNTS["certified"] += 1
+                gpu_swept.COUNTS["self_cast"] += 1
+                if self._swept_self_contact(gs, QA[i], QB[i], margin, ea, eb):
+                    gpu_swept.COUNTS["self_contact"] += 1
+                    out[i] = self.in_collision_swept(QA[i], QB[i], margin, ea, eb, self_step)
+                elif gs.spot(QA[i], QB[i]):
+                    gpu_swept.COUNTS["spot_checked"] += 1
+                    out[i] = self.in_collision_swept(QA[i], QB[i], margin, ea, eb, self_step)
+                    if out[i]:
+                        gs.disagree(QA[i], QB[i], ea, eb)
+                else:
+                    out[i] = False
+            else:
+                if cert is not None:
+                    gpu_swept.COUNTS["to_bullet"] += 1
+                out[i] = self.in_collision_swept(QA[i], QB[i], margin, ea, eb, self_step)
+        return out
     def collision_free(self, sols: List[np.ndarray]) -> List[np.ndarray]:
+        self._refuse_bad_scene()
         return [q for q in sols if not self.in_collision(q)] if self.obstacles else sols
 
     def fk(self, q: Sequence[float]) -> np.ndarray:

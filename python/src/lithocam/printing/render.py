@@ -88,52 +88,75 @@ def frames(result, robot, out_dir, n: int = 24, title: str = "", gif: Optional[s
 
 
 def save_run(session, program: str, out_dir, name: str, frames_n: int = 24, title: str = "") -> dict:
-    """Simulate, post (the cell's dialect) with the joint read-back gate, check E2 read-back when the extruder is an
-    axis, render the frames and write <name>.json (numbers), <name>.<ext> (program) and <name>_layers.png."""
+    """Simulate, post (the cell's dialect) through program.write_checked, check E2 read-back when the extruder is an
+    axis, render the frames and write <name>.json (numbers), <name>.<ext> (program) and <name>_layers.png. The
+    program of an earlier run is removed first; a new one is written (studio.progwrite) only when both read-backs
+    PASS; otherwise info["post"]["refused"] says why and no program file exists."""
     import json
     from .. import post
-    from ..studio import print_ops, program as prog
+    from ..studio import print_ops, progwrite, program as prog
     out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    r = session.simulate(program)
-    res = print_ops.results(r.expansion)
-    info = {"name": name, "robot": session.station.robot, "spindle": session.station.spindle,
-            "ok": r.ok, "errors": r.errors, "unreachable": r.unreachable, "samples": r.samples,
-            "max_joint_step_deg": r.max_joint_step_deg, "steps": [x.summary() for x in res],
-            "messages": r.messages}
     dialect = prog.ROBOTS[session.station.robot][2]
+    target = out / (name + post.EXTENSIONS[dialect])
+    info = {"name": name, "robot": session.station.robot, "spindle": session.station.spindle}
+    res = []
     try:
+        out.mkdir(parents=True, exist_ok=True)
+        # the program of an earlier run is this function's own output: removed first, so a refused or failed post
+        # leaves no program at all; the new one is written only after both read-backs PASS (audit 2026-12-05 round 4)
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        # the simulation too is inside: a crash is a refusal in info, never a raw exception (audit round 5)
+        r = session.simulate(program)
+        res = print_ops.results(r.expansion)
+        info.update({"ok": r.ok, "errors": r.errors, "unreachable": r.unreachable, "samples": r.samples,
+                     "max_joint_step_deg": r.max_joint_step_deg, "steps": [x.summary() for x in res],
+                     "messages": r.messages})
         if r.errors:
             raise ValueError("not posted, fix first: " + "; ".join(r.errors))
-        # the same writer and read-back gate as api.Session.post, on this simulation
-        text = post.write(r.expansion.records, dialect, **prog.post_options(session.station.robot, dialect))
-        ext = post.EXTENSIONS[dialect]
-        (out / (name + ext)).write_text(text, encoding="utf-8")
+        # the same checked write path as api.Session.post, on this simulation (audit ursim_round4_audit.md: save_run
+        # posted native URScript with post.write and a joint read-back only, no line grammar, I/O, Cartesian, motion
+        # settings or statement read-back): program.write_checked; a refusal is the refusal here
         recs = [x for x in r.expansion.records if x.kind in ("movej", "movel")]
-        back = post.joint_targets(text, dialect)
-        rb = len(back) == len(recs) and (not back or float(np.max(np.abs(
-            np.asarray(back) - np.asarray([x.data["q"] for x in recs])))) <= 1e-5)
-        info["post"] = {"dialect": dialect, "lines": len(text.splitlines()),
-                        "joint_read_back": "PASS" if rb else "FAIL", "moves": len(recs),
+        info["post"] = {"dialect": dialect, "moves": len(recs),
                         "extruder_commands": sum(1 for x in r.expansion.records if x.kind == "extruder")}
+        done = prog.write_checked(session.station, session.robot, r.expansion.records, dialect)
+        if len(done.files) > 1:      # this report writes one program file; a paged program is one program folder
+            raise ValueError("not posted: the program pages into {} files; save_run writes one file, post it with "
+                             "Session.post (one program folder)".format(len(done.files)))
+        text = done.text
+        info["post"].update({"lines": len(text.splitlines()), "joint_read_back": "PASS",
+                             "readback": list(done.readback)})
         want = [x.data.get("e2") for x in recs]
         if any(v is not None for v in want):
             got = post.external_axes(text, dialect, "E2")
             okk = len(got) == len(want) and all((g is None) == (w is None) and (g is None or abs(g - w) < 1e-3)
                                                 for g, w in zip(got, want))
             info["post"]["e2_read_back"] = "PASS" if okk else "FAIL"
-    except Exception as e:   # noqa: BLE001 - report why posting was refused
-        info["post"] = {"dialect": dialect, "refused": str(e)}
-    for k, x in enumerate(res):
-        tag = name if len(res) == 1 else "{}_step{}".format(name, x.step + 1)
-        if frames_n > 0:
-            frames(x, session.robot, out / (tag + "_frames"), frames_n, title or tag, gif=tag + ".gif")
-        layer_plot(x, out / (tag + "_layers.png"), title or tag)
-        part_plot(x, out / (tag + "_part.png"), title or tag)
-        if x.build is not None:
-            info.setdefault("buildability", {})[tag] = {"summary": x.build.summary(), "sources": x.build.sources,
-                                                        "notes": x.build.notes, "table": x.build.table()}
-    (out / (name + ".json")).write_text(json.dumps(info, indent=1, default=str), encoding="utf-8")
+        fail = [k for k in ("joint_read_back", "e2_read_back") if info["post"].get(k) == "FAIL"]
+        if fail:
+            raise ValueError("not posted: read-back FAIL ({}); no program was written".format(", ".join(fail)))
+        # the one program writer: read back from disk before the file is moved into place
+        info["post"]["file"] = progwrite.write_files([(target, text)], name)[0]
+    except Exception as e:   # noqa: BLE001 - report why posting was refused (the read-backs stay in the report)
+        why = str(e) if isinstance(e, ValueError) else "{}: {}".format(type(e).__name__, e)
+        info["post"] = dict(info.get("post") or {"dialect": dialect}, refused=why)
+    try:        # the frames and plots document the run; a failure is reported in info, never raised
+        for k, x in enumerate(res):
+            tag = name if len(res) == 1 else "{}_step{}".format(name, x.step + 1)
+            if frames_n > 0:
+                frames(x, session.robot, out / (tag + "_frames"), frames_n, title or tag, gif=tag + ".gif")
+            layer_plot(x, out / (tag + "_layers.png"), title or tag)
+            part_plot(x, out / (tag + "_part.png"), title or tag)
+            if x.build is not None:
+                info.setdefault("buildability", {})[tag] = {"summary": x.build.summary(), "sources": x.build.sources,
+                                                            "notes": x.build.notes, "table": x.build.table()}
+    except Exception as e:   # noqa: BLE001
+        info["render_failed"] = "{}: {}".format(type(e).__name__, e)
+    try:
+        (out / (name + ".json")).write_text(json.dumps(info, indent=1, default=str), encoding="utf-8")
+    except Exception as e:   # noqa: BLE001
+        info["report_failed"] = "{}: {}".format(type(e).__name__, e)
     return info
 
 

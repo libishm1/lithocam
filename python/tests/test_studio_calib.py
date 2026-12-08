@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from cable_example import EXAMPLE_CABLE, example_cable  # noqa: E402,F401
+from cable_example import FIXTURE_CABLE, FIXTURE_DATE, example_cable  # noqa: E402,F401
 
 from lithocam import post, scanpose, timelaw, urcal
 from lithocam.studio import api, catalog, program, sheet
@@ -21,7 +21,7 @@ HOME = [0.0, -1.5708, 1.5708, -1.5708, -1.5708, 0.0]
 
 
 def _session(cable=None):
-    """The test cell with the 270 deg EXAMPLE cable data (tests/cable_example.py), or the EXAMPLE data `cable`."""
+    """The test cell with the 270 deg TEST fixture cable data (tests/cable_example.py), or the fixture data `cable`."""
     s = api.Session("ur10e")
     s.set_work_frame([0.75, 0.0, 0.0])
     s.set_stock(0, 200, 0, 150, 0, 120)
@@ -31,9 +31,27 @@ def _session(cable=None):
 
 
 def _wrist_example(deg):
-    """EXAMPLE cable data, NOT a measurement of any cell: a wrist limit of `deg`, the table as in EXAMPLE_CABLE."""
-    return {"wrist": {"measured_deg": float(deg), "date": "EXAMPLE, not a measurement"},
-            "table": dict(EXAMPLE_CABLE["table"])}
+    """TEST fixture cable data entered by the test (no EXAMPLE label: these tests machine-post; owner 2026-12-06), NOT a
+    measurement of any cell: a wrist limit of `deg`, the table as in FIXTURE_CABLE."""
+    return {"wrist": {"measured_deg": float(deg), "date": FIXTURE_DATE},
+            "table": dict(FIXTURE_CABLE["table"])}
+
+
+def _pose_moves(recs, is_marker):
+    """The calibration-pose joint moves of a program, as calib_ops marks them: the movej right before its pose marker
+    (`is_marker(record)`: the capture dwell or pause of a scan view, the "TCP pose" pause of a pin pose). Every other
+    movej must be a link the link planner split within the cell's travel ("split": True), so nothing is hidden:
+    returns (pose moves, link moves) and asserts that."""
+    poses, links = [], []
+    for k, x in enumerate(recs):
+        if x.kind != "movej":
+            continue
+        if k + 1 < len(recs) and is_marker(recs[k + 1]):
+            poses.append(x)
+        else:
+            links.append(x)
+    assert all(x.data.get("split") is True for x in links), [x.data for x in links]
+    return poses, links
 
 
 def _turn_deg(Q):
@@ -114,8 +132,19 @@ def test_cal_scan_step_posts_reached_views_with_a_capture_dwell():
     reached = int(m.split("scan poses: ")[1].split(" of")[0])
     assert reached >= 4
     recs = r.expansion.records
-    assert sum(x.kind == "movej" for x in recs) == reached and sum(x.kind == "dwell" for x in recs) == reached
-    text = s.post("Main", "urscript", collisions=False, allow_no_collisions=True)
+    # the scan views by their capture dwell (every other joint move is a split link piece: _pose_moves); until
+    # 2026-12-06 the test counted every movej as a view, and the link limits' split pieces broke the count
+    poses, _ = _pose_moves(recs, lambda x: x.kind == "dwell" and x.data.get("seconds") == 0.5)
+    assert len(poses) == reached and sum(x.kind == "dwell" for x in recs) == reached
+    # tool-upright round 9 (cb667c2): a station with a spindle preset entered refuses an untooled stream at the gate
+    with pytest.raises(api.ApiError, match="no tool record with a TCP before this motion"):
+        s.post("Main", "urscript", collisions=False, allow_no_collisions=True)
+    # bare flange (calibration exemption, test_upright_fix6): machine post refuses (no spindle entered, 8456b61),
+    # SIMULATION ONLY posts every reached view with its capture dwell
+    s.station.spindle = None
+    with pytest.raises(api.ApiError, match="Spindle and end effector"):
+        s.post("Main", "urscript", collisions=False, allow_no_collisions=True)
+    text = s.post("Main", "urscript", collisions=False, allow_no_collisions=True, sim_only=True)
     assert text.count("sleep(0.500)") == reached
 
 
@@ -125,6 +154,8 @@ def test_cal_tcp_posts_pin_poses_and_solves_measured_ones():
     # allowance (studio.wrist_poses); 895be92 turned axis 6 by 421.6 deg here and was refused
     s = _session()
     p = s.program("Main")
+    # tool-upright round 9 (cb667c2): mount the tool before calibration motions on a spindle-equipped station
+    p.add("set_tool", tool="W7")
     p.add("cal_tcp", poses=4, tilt=20.0)
     r = s.simulate("Main")
     assert not r.errors, r.messages
@@ -221,7 +252,7 @@ def test_poses_whose_moves_all_leave_the_allowance_are_cable_errors_never_a_quie
     # branch gave up after 16n + 16 retries and posted 0 of 3 points with three "out of reach" messages and no error
     tab = [[-180.0, 400.0], [-70.0, 400.0], [-65.0, 20.0], [-50.0, 20.0], [-45.0, 400.0], [-35.0, 400.0],
            [-30.0, 20.0], [-10.0, 20.0], [-5.0, 400.0], [180.0, 400.0]]
-    cable = {"wrist": {"by_axis5": tab, "date": "EXAMPLE, not a measurement"}, "table": dict(EXAMPLE_CABLE["table"])}
+    cable = {"wrist": {"by_axis5": tab, "date": FIXTURE_DATE}, "table": dict(FIXTURE_CABLE["table"])}
     q0 = np.radians([0.0, -90.0, 90.0, -90.0, -40.0, 0.0])
     s = _session(cable)
     s.program("Main").add("cal_frame", nominal="0,0,120; 200,0,120; 0,150,120")
@@ -255,6 +286,11 @@ class _FakeBackend:
 
     def in_collision(self, q, e1=None):
         return bool(self.rule(np.asarray(q, float)))
+
+    def in_collision_swept(self, qa, qb, ea=None, eb=None):
+        # the rule at the motion's ends (a backend without a continuous check is refused since 2026-12-06: every
+        # motion of it counts as not proven)
+        return self.in_collision(qa) or self.in_collision(qb)
 
 
 def _expand(s, backend, name="Main"):
@@ -378,8 +414,11 @@ def test_station_wrist_turn_limit_with_a_bad_number_is_refused():
     s.program("Main").add("cal_tcp", poses=4, tilt=20.0)
     r = s.simulate("Main")
     assert not r.errors, r.errors
-    a6 = [math.degrees(x.data["q"][5]) for x in r.expansion.records if x.kind == "movej"]
-    assert len(a6) == 4 and all(abs(v) <= 15.0 + 1e-6 for v in a6)
+    # the 4 pin poses by their "TCP pose" pause; every joint move (poses and split link pieces) inside the 15 deg
+    poses, links = _pose_moves(r.expansion.records, lambda x: x.kind == "pause" and
+                               str(x.data.get("text", "")).startswith("TCP pose"))
+    a6 = [math.degrees(x.data["q"][5]) for x in poses + links]
+    assert len(poses) == 4 and all(abs(v) <= 15.0 + 1e-6 for v in a6), a6
 
 
 @needs_core
@@ -407,7 +446,9 @@ def test_the_typed_home_pose_is_refused_by_a_90_deg_limit_and_the_message_says_b
     _refused_at_the_gate(s)
     # from joints on the limit (-90 deg exactly) the same step posts, every sample inside the 90 deg
     s = _session(_wrist_example(90.0))
-    s.program("Main").add("cal_tcp", poses=4, tilt=20.0)
+    p = s.program("Main")
+    p.add("set_tool", tool="W7")
+    p.add("cal_tcp", poses=4, tilt=20.0)
     r = s.simulate("Main", q0=np.radians([0.0, -90.0, 90.0, -90.0, -90.0, 0.0]))
     assert not r.errors, r.errors
     assert _turn_deg(r.expansion.joints()).max() <= 90.0 + 1e-7
@@ -421,7 +462,7 @@ def test_a_posted_calibration_is_inside_a_table_with_narrow_dips_at_a_fine_sampl
     from lithocam.studio import cell_limits
     tab = [[-180.0, 270.0], [-62.0, 270.0], [-60.0, 1.0], [-58.0, 270.0], [-2.0, 270.0], [0.0, 1.0], [2.0, 270.0],
            [180.0, 270.0]]
-    cable = {"wrist": {"by_axis5": tab, "date": "EXAMPLE, not a measurement"}, "table": dict(EXAMPLE_CABLE["table"])}
+    cable = {"wrist": {"by_axis5": tab, "date": FIXTURE_DATE}, "table": dict(FIXTURE_CABLE["table"])}
     rule = cell_limits.cable_settings(cable, has_table=False)["wrist_rule"]
     posted = 0
     for a5 in (-40.0, -90.0, 90.0, -70.0, 20.0):
@@ -615,8 +656,13 @@ def test_calibration_with_the_real_collision_backend_posts_and_refuses_a_collidi
         assert not r.errors and r.expansion.unreachable == 0, r.errors
         assert sum(x.kind == "pause" and "TCP pose" in x.data.get("text", "") for x in r.expansion.records) == 4
         assert any("collision scene of the calibration: " + scene in m for m in r.messages)
-        text = s.post("Main", "urscript", result=r)       # through the gate, with the collision checks of the plan
-        assert text.count("movej(") >= 4 and "collision check: Tesseract" in text
+        if tool is not None:
+            text = s.post("Main", "urscript", result=r)       # through the gate, with the collision checks of the plan
+            assert text.count("movej(") >= 4 and "collision check: Tesseract" in text
+        else:
+            # tool-upright round 9 (cb667c2): a spindle-equipped station without a tool record refuses at the gate
+            with pytest.raises(api.ApiError, match="no tool record with a TCP before this motion"):
+                s.post("Main", "urscript", result=r)
     # a pin under the floor: the spindle is in the floor at every pin pose. Refused by name, nothing posted
     s, r = cell("B8", poses=4, tilt=20.0, standoff=10.0, pin="100,75,-150")
     codes = [i.code for i in r.expansion.typed_issues if i.severity == "error"]
@@ -664,6 +710,24 @@ def test_api_scan_poses():
     s = _session()
     d = s.scan_poses(per_ring=4, elevations=(30,))
     assert d["viewpoints"] == 4 and d["reached"] >= 2 and len(d["views"]) == 4
+
+
+@needs_core
+def test_scan_poses_with_collisions_keep_the_station_body_clearance():
+    """At 350 mm standoff a 400 mm spindle-table and spindle-stock clearance refuses views that are free without it,
+    as the planner's cell refuses them (stock_guard.apply_clearance). Before 2026-12-05 the scan's cell had no
+    clearance: every view read reached (a false clear)."""
+    pytest.importorskip("tesseract_robotics")
+    s = api.Session("ur10e")
+    s.set_work_frame([0.7, 0.0, 0.0])
+    s.set_stock(0, 200, 0, 150, 0, 40)
+    example_cable(s)
+    kw = dict(standoff=350.0, elevations=(25, 55), per_ring=4, collisions=True)
+    d0 = s.scan_poses(**kw)
+    s.set_body_clearance({"spindle": {"stock": 400.0, "table": 400.0}})
+    d1 = s.scan_poses(**kw)
+    assert d0["reached"] >= 4 and d0["collision"] == 0, d0
+    assert d1["collision"] > 0 and d1["reached"] < d0["reached"], (d0, d1)
 
 
 # ---------------------------------------------------------------- calibrated session, sheet time

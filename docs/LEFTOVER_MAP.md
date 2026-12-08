@@ -88,9 +88,9 @@ on screen belongs to the generated program (a new Generate clears it); the verdi
 ## Headless
 
 ```python
-r = s.simulate("Main")
-s.stock_run("Main", cell_mm=1.0)                    # the stock grid cell is the caller's; no default
-m = s.leftover_map("Main", stage="finish", sample_mm=1.0)
+r = s.simulate("Program1")
+s.stock_run("Program1", cell_mm=1.0)                    # the stock grid cell is the caller's; no default
+m = s.leftover_map("Program1", stage="finish", sample_mm=1.0)
 m["max_leftover_mm"], m["max_gouge_mm"], m["bands"], m["issues"], m["legend"]
 m["values"]                                         # (triangles, 3) signed mm at every triangle corner
 m["triangles"]                                      # (triangles, 3, 3) the sample triangles, mm, part frame

@@ -156,6 +156,35 @@ def svg(gp: wg.GantryPlan, path: Path) -> None:
                         w + 2 * pad, h + 3 * pad + 2250, pad, "".join(out)), encoding="utf-8")
 
 
+def write_program(gp, outdir: Path, stem: str):
+    """Write OUTDIR/<stem>_<n>.nc only when the plan has no refusal and its program read back equal to the plan
+    (wiresaw_gantry.write_checked). An older run's <stem>_*.nc is removed first, so a refused or failed post leaves
+    no program file (owner rule C3, audit 2026-12-05). Returns (paths written, the read-back line) or ([], why)."""
+    try:
+        for old in Path(outdir).glob(stem + "_*.nc"):
+            old.unlink()
+    except OSError as e:            # a read-only or locked older program: refused with the reason (audit round 5)
+        return [], "not posted: an older program could not be removed ({}: {})".format(type(e).__name__, e)
+    if not gp.ok:
+        return [], "not posted: the plan is refused"
+    try:
+        texts, rb = wg.write_checked(gp)
+    except Exception as e:          # a refusal, a failed read-back or any error: nothing is written
+        return [], "not posted: {}".format(e)
+    if not rb.ok:
+        return [], "not posted: " + "; ".join(rb.lines)
+    # the one program writer: every .nc file or none, read back before it is moved into place (round 4)
+    from lithocam.studio import program, progwrite
+    try:
+        paths = progwrite.write_files([(Path(outdir) / "{}_{}.nc".format(stem, k), text)
+                                       for k, text in enumerate(texts, start=1)], stem)
+    except program.PostRefused as e:
+        return [], str(e)
+    except Exception as e:          # noqa: BLE001 - no raw exception from the example's writer (audit round 5)
+        return [], "not posted: {}: {}".format(type(e).__name__, e)
+    return [Path(p) for p in paths], rb.lines[-1]
+
+
 def main(outdir: Path) -> int:
     outdir.mkdir(parents=True, exist_ok=True)
     machine, chain = wg.load(MACHINE)
@@ -180,11 +209,9 @@ def main(outdir: Path) -> int:
         print("  table candidate {:6.1f} deg: {}".format(e["table_deg"], "feasible" if e["feasible"] else
                                                           "refused: " + ", ".join(r["code"] for r in e["refusals"])))
     (outdir / "gantry_profile.json").write_text(json.dumps(gp.to_dict(), indent=1) + "\n", encoding="utf-8")
-    if gp.ok:
-        texts, rb = wg.write_checked(gp)
-        for k, text in enumerate(texts, start=1):
-            (outdir / "gantry_profile_{}.nc".format(k)).write_text(text, encoding="utf-8")
-        print("  " + rb.lines[-1])
+    paths, line = write_program(gp, outdir, "gantry_profile")
+    print("  " + line)
+    if paths:
         svg(gp, outdir / "gantry_profile.svg")
         s = gp.sweeps[0]
         print("  sag between rulings: the wire keeps {:.3f} mm from the part (needed {:.3f}); reported, not "
@@ -208,7 +235,7 @@ def main(outdir: Path) -> int:
                 c["table_deg"], "{:.2f}".format(c["max_tilt_deg"]) if c["max_tilt_deg"] is not None else "-",
                 "; ".join(r["reason"] for r in c["refusals"][:1])))
     print("\nwritten to {}".format(outdir))
-    return 0 if gp.ok else 1
+    return 0 if gp.ok and paths else 1
 
 
 if __name__ == "__main__":

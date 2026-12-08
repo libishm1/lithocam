@@ -189,6 +189,44 @@ def test_jog_check_with_the_real_cell_finds_home_free(qapp):
         w.close()
 
 
+def test_jog_check_keeps_the_station_body_clearance_as_the_planner(qapp):
+    """A pose free of every body but inside a body clearance of the station reads contact in the jog check, as the
+    planner reads it (stock_guard.apply_clearance on its cell). Before 2026-12-05 the jog cell had no clearance (a
+    false clear)."""
+    pytest.importorskip("tesseract_robotics")
+    import copy
+    from lithocam import cellscene
+    from lithocam.studio import api, app as A, program, stock_guard
+    from lithocam.studio.planner import collides, make_backend
+    s = api.Session("ur10e")
+    s.set_work_frame([0.7, 0.0, 0.0])
+    s.set_stock(0, 200, 0, 150, 0, 40)
+    q = np.asarray(program.HOME["ur10e"], dtype=float)
+    got = []
+    jc = A.JogChecker()
+    jc.result.connect(lambda seq, hit, text: got.append((seq, hit, text)))
+    jc.check((1, "plain", copy.deepcopy(s.station), q, 0.0, False))
+    # c986657: static_check enforces each pair's body clearance (base_link is 605 mm from the fixed table, so arm
+    # 500 mm clears set-up while spindle 1500 mm puts HOME inside the clearance; arm 1500 mm is a set-up error)
+    s.set_body_clearance({"spindle": 1500.0, "arm": 500.0})
+    be = make_backend(s.station, program.CELLS)                  # the planner's cell (program._expand's order)
+    stock_guard.apply_clearance(be, s.station, 0.0)
+    cellscene.prepare(be, s.station)
+    be.set_tool_mode("spindle")
+    be.place_part(s.station.work_frame(), 0.0)
+    planner_hit = bool(collides(be, q, 0.0))
+    jc.check((2, "clearance", copy.deepcopy(s.station), q, 0.0, False))
+    assert [(seq, hit) for seq, hit, _ in got] == [(1, False), (2, True)] and planner_hit, (got, planner_hit)
+    # an arm clearance wider than the base_link-to-table distance fails closed in both planner and jog check
+    s.set_body_clearance({"spindle": 1500.0, "arm": 1500.0})
+    be2 = make_backend(s.station, program.CELLS)
+    cellscene.prepare(be2, s.station)
+    with pytest.raises(cellscene.SceneError, match="at or under its clearance 1500 mm"):
+        collides(be2, q, 0.0)
+    jc.check((3, "setup_error", copy.deepcopy(s.station), q, 0.0, False))
+    assert got[-1][0] == 3 and got[-1][1] is None and "set-up has errors" in got[-1][2], got[-1]
+
+
 def test_a_late_generate_result_is_dropped(qapp, monkeypatch):
     """A reply that does not belong to the Generate in flight changes nothing: the Generate that runs stays
     busy, and its own reply ends it."""

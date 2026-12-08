@@ -1,0 +1,25 @@
+// my_spindle.commented.jsonc: the same file as my_spindle.json, with a note on every line.
+// Lithocam reads plain JSON, which has no comments. Copy my_spindle.json, not this file.
+// To use this file, delete every // note first (the test in python/tests/test_spindle_template.py shows how).
+// Lengths are in mm. Mass is in kg. Power is in W. Speed is in rpm.
+// Every value below is an EXAMPLE. Replace each one from your data sheet.
+// While "source" starts with the word EXAMPLE, lithocam blocks machine posts. Simulation posts stay allowed.
+{
+  "id": "my_spindle",                  // EXAMPLE short name, no spaces
+  "name": "EXAMPLE milling head (replace with your head)",   // the name you see in the studio
+  "plate_thickness": 15.0,             // EXAMPLE mm: adapter plate between the robot flange and the spindle body
+  "plate_diameter": 90.0,              // EXAMPLE mm: width of that plate
+  "body_diameter": 75.0,               // EXAMPLE mm: widest part of the spindle body
+  "body_length": 200.0,                // EXAMPLE mm: body length, from the plate to the start of the nose
+  "nose_diameter": 40.0,               // EXAMPLE mm: width of the collet nut at the tool end
+  "nose_length": 30.0,                 // EXAMPLE mm: length of the nose, to the collet face
+  "axis_offset": [0.0, 0.0],           // EXAMPLE mm: spindle axis from the flange axis, x then y. 0, 0 = centred
+  "collet": "ER20",                    // EXAMPLE: collet type, text only
+  "max_collet_mm": 13.0,               // EXAMPLE mm: the largest shank the collet takes
+  "max_rpm": 0.0,                      // 0 = not stated. Enter the data sheet maximum speed
+  "power_w": 0.0,                      // 0 = not stated. Enter the data sheet power in W
+  "mass_kg": 0.0,                      // 0 = not stated. Enter the mass with plate and cables, weighed or from the sheet
+  "control": "EXAMPLE: write how the robot program starts it (digital output, analog speed, URCap, VFD)",   // text only: how the robot program commands the spindle
+  "source": "EXAMPLE: every value in this file is an example. Replace each one from your spindle data sheet, then write the data sheet name, its date and who measured here."
+                                       // when you have replaced every value: remove the word EXAMPLE from "source"
+}

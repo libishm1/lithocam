@@ -26,11 +26,13 @@ def rot_z(a: float) -> np.ndarray:
     return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
 
 
-def wire_target(p0, p1, normal, wire_radius: float, roll: float, bow_depth: float) -> np.ndarray:
-    """tool0 pose (4x4) that puts the wire (tool x axis, at bow_depth along tool z) on the kerf-offset ruling.
+def wire_target(p0, p1, normal, wire_radius: float, roll: float, bow_depth: float,
+                wire_tcp: np.ndarray | None = None) -> np.ndarray:
+    """tool0 pose (4x4) that puts the wire on the kerf-offset ruling.
 
-    Units are metres. The tool z axis points against the face normal (the bow reaches over the cut), turned by
-    `roll` about the wire.
+    Units are metres. The wire runs along x and cuts along z against the face normal, turned by `roll` about the wire.
+    Without `wire_tcp`, the wire sits along tool0 x at `bow_depth` along tool0 z; when `wire_tcp` (4x4 wire TCP frame
+    in tool0, metres, from EndEffector.wire_frame_m) is given, tool0 is placed by T_wire @ inv(wire_tcp).
     """
     p0, p1, n = (np.asarray(v, dtype=np.float64) for v in (p0, p1, normal))
     x = p1 - p0
@@ -42,6 +44,9 @@ def wire_target(p0, p1, normal, wire_radius: float, roll: float, bow_depth: floa
     mid = 0.5 * (p0 + p1) + n * wire_radius
     T = np.eye(4)
     T[:3, :3] = R
+    if wire_tcp is not None:
+        T[:3, 3] = mid
+        return T @ np.linalg.inv(np.asarray(wire_tcp, dtype=np.float64))
     T[:3, 3] = mid - R[:, 2] * bow_depth          # tool0 sits bow_depth behind the wire along tool z
     return T
 

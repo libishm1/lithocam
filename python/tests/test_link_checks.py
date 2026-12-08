@@ -106,7 +106,9 @@ def test_links_post_as_their_corners(monkeypatch):
     links2 = [x for x in recs2 if x.kind == "movel" and not x.data.get("cut")]
     assert len(links2) > 3 * len(links)
     assert sum(1 for x in recs2 if x.data.get("cut")) == cuts_new
-    text = s.post(s.station.programs[0].name, collisions=False, allow_no_collisions=True)
+    # the shipped example holds EXAMPLE cell data (link limits, unwind pose, spindle sizes), which blocks a machine post
+    # (owner decision 2026-12-06): the links are counted in its SIMULATION ONLY post
+    text = s.post(s.station.programs[0].name, collisions=False, allow_no_collisions=True, sim_only=True)
     assert text.count("movel(") >= len(links)
 
 
@@ -149,9 +151,11 @@ def test_a_link_through_an_obstacle_is_caught_between_clear_samples():
     qc[0] = math.radians(-60)
     oks = [True, True]
     assert program._swept_links(be, [qc, qa], moves, oks) == 0 and oks == [True, True]
-    # feed segments are not links: the cut itself is not swept-checked here
+    # feed segments are swept-checked too (program._swept_links, 2026-12-06: links, approaches and cuts alike; a
+    # "feed" move into or along a cut was never checked before)
     oks = [True, True]
-    assert program._swept_links(be, [qa, qb], [("feed", np.zeros(3)), ("feed", np.ones(3))], oks) == 0
+    assert program._swept_links(be, [qa, qb], [("feed", np.zeros(3)), ("feed", np.ones(3))], oks) == 1
+    assert oks == [True, False]
 
 
 def test_a_link_through_the_table_is_caught():

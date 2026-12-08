@@ -601,8 +601,11 @@ def test_acceptance_planar_profile_sweep_passes_every_check_and_reads_back(job, 
     assert all(ln.startswith("G0 ") for ln in body[4:on]) and on - 4 == len(gp.transits[0].blocks)
     assert sum(ln.startswith("G1 ") for ln in body) == len(s.rows) - 1
     # the program ends where it starts: at the park position; the start is the operator's stated precondition
+    # (alpha banner at line 2 since de0267a shifts PRECONDITION to line 3)
+    from lithocam import post
     assert body[-3:] == [park, "M9", "M30"] and body[body.index("M5") + 1].startswith("G0 ")
-    head = texts[0].splitlines()[2]
+    assert post.ALPHA_BANNER in texts[0].splitlines()[2]
+    head = texts[0].splitlines()[3]
     assert head.startswith("(PRECONDITION: start with the machine at the park position X-2800.000 Y1800.000")
     assert "The first move to it is not checked" in head
     assert all(ln.endswith(" F60") for ln in body if ln.startswith("G1 "))

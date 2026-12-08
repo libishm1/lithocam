@@ -38,6 +38,7 @@ FULL = {
                                   "full_scale_volts": 10.0},
                         "ready": {"di": 12, "value": True}, "dwell_s": 2.0},
             "water": {"on": [{"do": 13, "value": True}], "off": [{"do": 13, "value": False}]},
+            "routines": {"TOOL_CHANGE": ["num"]},      # round 8: a call names a declared routine of the cell
             "tool_change": {"mode": "changer", "actions": [{"call": "TOOL_CHANGE({pocket})"}],
                             "pockets": {"W7": 4}, "ready": {"di": 14, "value": True}}},
     "rapid": {"controller": "rapid",
@@ -178,6 +179,7 @@ def test_state_speed_change_safety_net_mismatch_and_limits():
     d = copy.deepcopy(FULL["urscript"])
     d["spindle"]["speed"] = {"kind": "register", "register": 24, "per_rpm": 1.0}
     d["spindle"]["start"] = [{"call": "my_spindle_start({rpm})"}]
+    d["routines"] = {"my_spindle_start": ["num"]}               # round 8: declared routines only
     recs = [post.Rec("start", {}), post.Rec("spindle", {"rpm": 4000.0}), post.Rec("wire", {"on": True}),
             post.Rec("air", {"on": True}), post.Rec("air", {"on": False}), post.Rec("end")]
     L = post.write(recs, "urscript", io=d).splitlines()

@@ -1,0 +1,362 @@
+{
+ "schema": "lithocam.positioner/1",
+ "id": "kp2_hv2600_hw",
+ "name": "KUKA KP2-HV2600 HW (two-axis tilt-turn positioner), simplified lithocam remodel",
+ "note": "Dimensions from KUKA public data, remodelled by lithocam: own boxes and cylinders, no KUKA CAD or mesh is shipped. Numbers measured once from the maker's STEP on the owner's PC (not in this repo) and checked against the data sheet; each number carries its source.",
+ "units": {
+  "length": "mm",
+  "angle": "deg",
+  "mass": "kg"
+ },
+ "frame": "base frame: origin on the floor under the turn axis (A2) at tilt 0; STEP x shifted by -1010, y and z as the STEP (tilt axis along +y); z up.",
+ "tilt_axis": {
+  "point": [
+   0.0,
+   0.0,
+   995.0
+  ],
+  "dir": [
+   0.0,
+   1.0,
+   0.0
+  ],
+  "source": "STEP hub cylinders (radius 600 and 117 pivots) axis along y at x = 1010, z = 995"
+ },
+ "turn_axis": {
+  "point": [
+   0.0,
+   0.0,
+   0.0
+  ],
+  "dir": [
+   0.0,
+   0.0,
+   1.0
+  ],
+  "source": "in the tilt frame (origin on the tilt axis); STEP turn disc (radius 600) and bearing (radius 243) axis along z at x = 1010, y = 0, crossing the tilt axis"
+ },
+ "faceplate": {
+  "offset_mm": 150.0,
+  "diameter_mm": 1200.0,
+  "normal": [
+   0.0,
+   0.0,
+   1.0
+  ],
+  "source": "STEP turn disc top face z = 1145, 150 above the tilt axis; diameter 1200 (solid x 410..1610, y +/-600)"
+ },
+ "hollow_shaft_mm": 135,
+ "loading_height_mm": 1145.0,
+ "ranges_deg": {
+  "a1": [
+   0.0,
+   120.0
+  ],
+  "a2": [
+   -185.0,
+   185.0
+  ],
+  "source": "Spez KP2-HV HW p23, axis data with energy supply system: A1 120 deg / 0 deg, A2 +/-185 deg. Sign VERIFIED (2026-12-05): + = right-hand rotation about +y, the plate normal tips toward +x (away from the base back). Method: Fig. 4-5 draws the A1 arc with '+' at the end that moves up on the -x side as seen from +y (counterclockwise in that view), the text says + is clockwise seen from the motor side, so the motor side is -y; the STEP has the A1 drive on -y only (gear ring radius 548/596 at y=-447 and the drive housing solid at y -509..-458, cradle y -509..450)"
+ },
+ "speeds_deg_s": {
+  "a1": 25.0,
+  "a2": 50.0,
+  "source": "Spez KP2-HV HW p23, speed with rated payload"
+ },
+ "mass_kg": 2000.0,
+ "bodies": [
+  {
+   "link": "base",
+   "name": "floor",
+   "shape": "box",
+   "center": [
+    -450.0,
+    0.0,
+    12.5
+   ],
+   "size": [
+    1120.0,
+    1630.0,
+    25.0
+   ],
+   "source": "STEP base solid: bottom plane z=0 (area 1.82 m2) x 0..1120, y +/-815 and its top face z=25 (the floor of the open frame); plate thickness 25 measured"
+  },
+  {
+   "link": "base",
+   "name": "back_block",
+   "shape": "prism",
+   "polygon": [
+    [
+     -1010,
+     0
+    ],
+    [
+     -745,
+     0
+    ],
+    [
+     -745,
+     989
+    ],
+    [
+     -1010,
+     944
+    ]
+   ],
+   "y": [
+    -815.0,
+    815.0
+   ],
+   "source": "STEP base solid: back plane x=0 (y +/-815, z 0..944), inner wall plane x=265 (|y|<509, z 25..980; thickness 265 measured), top plane normal (-0.17,0,0.98) from z 944 at x=0 to 989 at x=265"
+  },
+  {
+   "link": "base",
+   "name": "cheek_left",
+   "shape": "prism",
+   "polygon": [
+    [
+     -1010,
+     25
+    ],
+    [
+     -427,
+     25
+    ],
+    [
+     101,
+     937
+    ],
+    [
+     -12,
+     1111
+    ],
+    [
+     -158,
+     1094
+    ],
+    [
+     -1010,
+     944
+    ]
+   ],
+   "y": [
+    509.0,
+    815.0
+   ],
+   "source": "STEP base solid, plane y = +/-815 (outer, area 0.91 m2) and y = +/-509 (inner, area 0.62 m2): the side cheeks are 306 mm thick (|y| 509..815); outline (x, z) from the outer face's edges, x shifted by -1010: back edge x=0 up to 944, top slope to (852, 1094), (998, 1111), (1111, 937), then the front diagonal down to (583, 25) (planes with normals (-0.87, 0, 0.5)); the cheek is the convex polygon behind the diagonal, above the floor (z>=25); the front corner (101, 937) lies on the radius-117 pivot boss around the tilt axis (the plate underside stays 122 mm from the axis, so the tilted plate clears it)."
+  },
+  {
+   "link": "base",
+   "name": "cheek_right",
+   "shape": "prism",
+   "polygon": [
+    [
+     -1010,
+     25
+    ],
+    [
+     -427,
+     25
+    ],
+    [
+     101,
+     937
+    ],
+    [
+     -12,
+     1111
+    ],
+    [
+     -158,
+     1094
+    ],
+    [
+     -1010,
+     944
+    ]
+   ],
+   "y": [
+    -815.0,
+    -509.0
+   ],
+   "source": "mirror of cheek_left (STEP planes y=-815 and y=-509)"
+  },
+  {
+   "link": "base",
+   "name": "lip",
+   "shape": "box",
+   "center": [
+    -678.0,
+    0.0,
+    982.0
+   ],
+   "size": [
+    134.0,
+    1018.0,
+    64.0
+   ],
+   "source": "STEP base solid: top plane x 265..399 at z 980..1014 between the cheeks (|y|<509); its thickness is not measurable (open shell), 64 mm down from the top is our assumption"
+  },
+  {
+   "link": "base",
+   "name": "foot_rib_left",
+   "shape": "box",
+   "center": [
+    -172.0,
+    629.0,
+    70.0
+   ],
+   "size": [
+    510.0,
+    200.0,
+    90.0
+   ],
+   "source": "STEP base solid: rib planes y=529 and y=729, x 583..1093, z 25..115 (outside the cheek outline)"
+  },
+  {
+   "link": "base",
+   "name": "foot_rib_right",
+   "shape": "box",
+   "center": [
+    -172.0,
+    -629.0,
+    70.0
+   ],
+   "size": [
+    510.0,
+    200.0,
+    90.0
+   ],
+   "source": "mirror of foot_rib_left (STEP y=-529, y=-729)"
+  },
+  {
+   "link": "tilt",
+   "name": "tilt_cradle",
+   "shape": "prism",
+   "polygon": [
+    [
+     508,
+     -319
+    ],
+    [
+     385,
+     68
+    ],
+    [
+     -384,
+     68
+    ],
+    [
+     -595,
+     -76
+    ],
+    [
+     -577,
+     -166
+    ],
+    [
+     -545,
+     -252
+    ],
+    [
+     -500,
+     -332
+    ],
+    [
+     -443,
+     -404
+    ],
+    [
+     -376,
+     -467
+    ],
+    [
+     -300,
+     -519
+    ],
+    [
+     -217,
+     -559
+    ],
+    [
+     -130,
+     -586
+    ],
+    [
+     -38,
+     -599
+    ],
+    [
+     53,
+     -598
+    ],
+    [
+     144,
+     -582
+    ],
+    [
+     231,
+     -554
+    ],
+    [
+     313,
+     -512
+    ],
+    [
+     388,
+     -458
+    ],
+    [
+     453,
+     -393
+    ]
+   ],
+   "y": [
+    -509.0,
+    450.0
+   ],
+   "source": "convex hull (19 points, x, z about the tilt axis) of the STEP tilt solid and the A1 drive housing solid (x 414..1517, y -509..450, z 396..1063 shifted); every point is within 600 mm of the tilt axis"
+  },
+  {
+   "link": "turn",
+   "name": "turn_bearing",
+   "shape": "cylinder",
+   "center": [
+    0.0,
+    0.0,
+    95.0
+   ],
+   "diameter": 486.0,
+   "length": 54.0,
+   "source": "STEP solid x 767..1253, y +/-243, z 1063..1117"
+  },
+  {
+   "link": "turn",
+   "name": "turn_plate",
+   "shape": "cylinder",
+   "center": [
+    0.0,
+    0.0,
+    136.0
+   ],
+   "diameter": 1200.0,
+   "length": 28.0,
+   "source": "STEP solid x 410..1610, y +/-600, z 1117..1145"
+  }
+ ],
+ "load": {
+  "model": "KP2-HV2600 HW",
+  "see": "lithocam.loaddiagram"
+ },
+ "ranges_deg_no_energy": {
+  "a1": [
+   0.0,
+   120.0
+  ],
+  "a2": [
+   -1800.0,
+   1800.0
+  ],
+  "source": "Spez KP2-HV HW p23, motion range without the energy supply system: A1 120 deg / 0 deg, A2 +/-1800 deg"
+ }
+}

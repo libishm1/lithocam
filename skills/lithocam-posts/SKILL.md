@@ -24,7 +24,7 @@ license: Apache-2.0
 
 1. Run `python skills/lithocam-posts/examples/post_dialects.py --set ROBOT=kr120`. It posts one plan to the native
    dialect, to `cl` and to a parsed plug-in post, prints the controller profile and writes a dry-run package.
-2. In your code: `s.simulate(name, collisions=True)`, then `s.post(name, path="Main.src")`.
+2. In your code: `s.simulate(name, collisions=True)`, then `s.post(name, path="Program1.src")`.
 3. Check: `python skills/lithocam-check/scripts/lc_check.py station STATION.lcs.json`.
 
 ## Decision table

@@ -361,6 +361,9 @@ class Pool:
             env.setdefault("LITHOCAM_CORE", str(Path(lc.__file__).resolve().parent))
         except Exception:   # noqa: BLE001 - the worker finds the core itself
             pass
+        from ..gpu import service as gpu_service
+        if gpu_service.enabled():                         # one GPU service for every worker (LITHOCAM_GPU_SERVICE=1)
+            gpu_service.export_env(env)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         low = worker_priority() == "below"
         pre = None

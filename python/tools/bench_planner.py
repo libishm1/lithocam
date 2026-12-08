@@ -113,7 +113,12 @@ def environment() -> dict:
            "cpu_logical": os.cpu_count(),
            "env": {k: os.environ.get(k) for k in ("LITHOCAM_WORKERS", "LITHOCAM_THREADS", "LITHOCAM_GUARD_THREADS",
                                                  "LITHOCAM_FORCE_CPU", "LITHOCAM_GUARD_NATIVE", "LITHOCAM_CORE",
-                                                 "LITHOCAM_MESHQUERY_CORE", "LITHOCAM_WORKER_THREADS")}}
+                                                 "LITHOCAM_MESHQUERY_CORE", "LITHOCAM_WORKER_THREADS",
+                                                 "LITHOCAM_GPU_CLEAR", "LITHOCAM_GPU_CLEAR_SPOT",
+                                                 "LITHOCAM_GPU_CLEAR_PROCS", "LITHOCAM_GPU_SELF",
+                                                 "LITHOCAM_GPU_CONTACT", "LITHOCAM_GPU_SERVICE", "LITHOCAM_GPU_CHUNK",
+                                                 "LITHOCAM_GPU_SWEPT", "LITHOCAM_GPU_STOCK", "LITHOCAM_PLAN_CACHE",
+                                                 "LITHOCAM_DECISIONS")}}
     try:
         r = subprocess.run(["git", "-C", str(HERE), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=20)
         # a copy of the sources outside a repository (a frozen copy for a long run) names its commit itself
@@ -142,6 +147,7 @@ def merge_stage_files(folder) -> dict:
     inclusive s, exclusive s]}, "processes": n, "counters": {...}, "phase_now": {pid: phase}}."""
     acc: Dict[tuple, list] = {}
     counters: Dict[str, Dict[str, float]] = {}
+    dlog: list = []                 # lithocam.decisions LOG of every process (bandit audit), process id first
     now, n = {}, 0
     for f in sorted(Path(folder).glob("stage_*.json")):
         try:
@@ -155,11 +161,12 @@ def merge_stage_files(folder) -> dict:
             a[0] += c
             a[1] += i
             a[2] += e
-        for grp in ("collfield", "robot", "guard_query"):
+        for grp in ("collfield", "robot", "guard_query", "gpu_clear", "decisions"):
             for k, v in (d.get(grp) or {}).items():
                 if isinstance(v, (int, float)):
                     counters.setdefault(grp, {})[k] = counters.setdefault(grp, {}).get(k, 0) + v
-    return {"acc": acc, "processes": n, "counters": counters, "phase_now": now}
+        dlog += [[d.get("pid")] + list(e) for e in d.get("decision_log") or []]
+    return {"acc": acc, "processes": n, "counters": counters, "phase_now": now, "decision_log": dlog}
 
 
 def ranked(acc: Dict[tuple, list], label: Optional[str] = None) -> dict:
@@ -455,7 +462,7 @@ def _plan_child(station_path, programs, out_dir, link):
                "issues": [m[:300] for m in ex.messages if "GOUGE" in m],
                "reports": {k: {kk: vv for kk, vv in v.items() if isinstance(vv, (int, float, str, dict)) and (
                    kk.startswith(("gouge", "left_", "plan_left", "posted", "lead_out", "reach_", "link_ends",
-                                  "leftover", "checks_on")) or kk in ("moves", "passes", "plan_s", "solve_s"))}
+                                  "leftover", "checks_on", "posture_")) or kk in ("moves", "passes", "plan_s", "solve_s"))}
                            for k, v in statue_ops.REPORTS.items() if isinstance(v, dict) and k.startswith("statue")},
                "result_file": Path(rf).name}
         for e in errs:
@@ -468,6 +475,23 @@ def _plan_child(station_path, programs, out_dir, link):
             prog, dt, row["samples"], row["unreachable_or_colliding"], row["errors"], row["refused_links"]),
             flush=True)
     label("done")
+
+
+def run_settings(env: dict) -> dict:
+    """The run settings this run used, frozen with the run, and the advice it was given (tools/run_advisor.py; a
+    file named by LITHOCAM_RUN_ADVICE): the advice is recorded, never applied here, and the keys where the run
+    differs from it are listed."""
+    out = {"applied": {k: v for k, v in env.items() if k != "LITHOCAM_CORE"}}
+    p = os.environ.get("LITHOCAM_RUN_ADVICE")
+    if p:
+        try:
+            adv = json.loads(Path(p).read_text())
+            out["advice"] = {k: adv.get(k) for k in ("key", "suggest", "env", "made", "machine", "rule")}
+            out["differs_from_advice"] = sorted(k for k, v in (adv.get("env") or {}).items()
+                                                if str(env.get(k) or "") != str(v))
+        except (OSError, ValueError) as e:
+            out["advice_error"] = str(e)
+    return out
 
 
 def run_full(station_path, out_dir, programs, stages=True, period=30.0, link=None) -> dict:
@@ -513,10 +537,18 @@ def run_full(station_path, out_dir, programs, stages=True, period=30.0, link=Non
            "returncode": p.returncode, "wall_s": round(time.time() - t0, 1), "environment": environment(),
            "cpu_load_percent_mean": load_between(a0, sys_times()),
            "cpu_load_percent_max": max(loads) if loads else None, "rows": rows}
+    res["run_settings"] = run_settings(res["environment"]["env"])
+    try:                                       # all devices, the chosen one and why, driver, toolkit (child process)
+        from lithocam.gpu import devices as GD
+        p = GD.probe(timeout=120.0)
+        res["gpu"] = dict(p.get("info") or {}, status=p.get("status"), report=p.get("report"))
+    except Exception as e:  # noqa: BLE001 - the benchmark never fails for the report
+        res["gpu"] = {"error": str(e)}
     if stages:
         m = merge_stage_files(stage)
         res["stage_processes"] = m["processes"]
         res["counters"] = m["counters"]
+        res["decision_log"] = m["decision_log"]
         res["ranked"] = {lb: ranked(m["acc"], lb) for lb in sorted({k[0] for k in m["acc"]})}
     (out_dir / "bench.json").write_text(json.dumps(res, indent=1, default=str))
     (out_dir / "bench.md").write_text(report_text(res))
@@ -561,11 +593,25 @@ def report_text(res: dict, micro: Optional[dict] = None) -> str:
                (env.get("env") or {}).get("LITHOCAM_THREADS"), env.get("cpu_logical"),
                res.get("cpu_load_percent_mean"), res.get("cpu_load_percent_max"),
                "on" if res.get("stages") else "off"), "",
-           "| program | planning s | samples | unreachable | refused links | errors |", "|---|---|---|---|---|---|"]
+           ]
+    g = res.get("gpu")
+    if g:
+        out += ["## GPU", "", "```text", str(g.get("report") or g.get("error") or g.get("status")).rstrip(), "```", ""]
+    out += ["| program | planning s | samples | unreachable | refused links | errors |", "|---|---|---|---|---|---|"]
     for r in (res.get("rows") or {}).get("programs", []):
         out.append("| {} | {} | {} | {} | {} | {} |".format(r["program"], r["seconds"], r["samples"],
                                                          r["unreachable_or_colliding"], r["refused_links"],
                                                          r["errors"]))
+    cf = (res.get("counters") or {}).get("collfield") or {}
+    if cf:                                   # safe-ball certificates (lithocam.collfield, docs/COLLISION.md section 7)
+        from lithocam import collfield
+        share = collfield.cert_share(cf)
+        refused = {k.split(".", 1)[1]: int(v) for k, v in sorted(cf.items()) if k.startswith("cert_refused.")}
+        out += ["", "Certificates: {} poses skipped, {} checked in certified sequences, {} issued; share skipped {}; "
+                "refused (poses, reason): {}.".format(int(cf.get("certified_skips", 0)), int(cf.get("cert_checked", 0)),
+                                                       int(cf.get("certificates", 0)),
+                                                       "n/a" if share is None else "{:.1%}".format(share),
+                                                       refused or "none")]
     for lb, rk in (res.get("ranked") or {}).items():
         out += ["", table_text(rk, "Stage timers: {}".format(lb or "(no label)"))]
     if micro is not None:

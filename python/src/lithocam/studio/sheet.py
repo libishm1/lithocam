@@ -115,6 +115,8 @@ def setup_sheet(station, expansion, program=None, tools: Optional[Dict[str, obje
     and parameters); tools: id -> Tool (tool kinds); run: a StockRun of the expansion (removed volumes)."""
     rows = step_rows(station, expansion, program, tools, run)
     out = ["# Setup sheet" + (": " + program.name if program is not None else ""), ""]
+    from . import cell_setup
+    out += ["**{}**".format(t) for t in cell_setup.banner_lines(station)]    # starter values in use (none without)
     out.append("- Robot: {}".format(station.robot))
     out.append("- Material: {}".format(station.material))
     if station.stock:
@@ -123,6 +125,8 @@ def setup_sheet(station, expansion, program=None, tools: Optional[Dict[str, obje
             s["xmax"] - s["xmin"], s["ymax"] - s["ymin"], s["zmax"] - s["zmin"]))
     out.append("- Work frame: x {:g}, y {:g}, z {:g} m in the robot base frame".format(*station.work_xyz))
     out.append("- Rapid speed for the estimate: {:g} mm/s".format(station.rapid_speed))
+    from . import enclosure
+    out += enclosure.sheet_lines(station)     # the tool-upright rule's state, the cones, the enclosure (no lines without)
     out.append("")
     with_vol = run is not None
     head = ["Step", "Operation", "Tool", "Kind", "Feed (mm/min)", "Spindle (rev/min)", "Feed path (mm)",
@@ -157,11 +161,28 @@ def setup_sheet(station, expansion, program=None, tools: Optional[Dict[str, obje
             out += ["", "Joint moves (movej): {} moves, {} with the controller's trapezoid on the leading joint "
                     "(lithocam.timelaw; posted a and v, no blends). Program with them: {}.".format(
                         n_j, _fmt_time(t_j), _fmt_time(ts + t_j))]
+    # the operator transfer between the programs of a split job (studio.config_split): which program, which home,
+    # spindle stopped
+    trans = [str(r.data.get("text", "")) for r in recs if r.kind == "comment" and
+             str(r.data.get("text", "")).startswith("TRANSFER")]
+    if trans:
+        out += ["", "Operator transfer between programs (one arm configuration per program):"] + ["- " + t for t in trans]
     if getattr(expansion, "errors", None):
         out += ["", "Errors in the program (it is not posted until they are fixed):"] + ["- " + e for e in expansion.errors]
+    # the samples not reached (round 6, spin-fix audit: the sheet did not mention them)
+    # cutting runs that turn the wrist over 360 deg in total (owner 2026-12-06, "window + warning"): run and total
+    cr = [i for i in (getattr(expansion, "typed_issues", None) or []) if getattr(i, "code", "") == "CUT_RUN_TWIST"]
+    if cr:
+        out += ["", "Cutting runs that turn the wrist over 360 deg (posted; check the dress pack):"] + \
+            ["- " + i.message for i in cr]
+    nr = [i for i in (getattr(expansion, "typed_issues", None) or []) if getattr(i, "code", "") == "NOT_REACHED"]
+    if nr:
+        out += ["", "Samples not reached or colliding (not posted unless the post allows unreachable samples):"] + \
+            ["- " + i.message for i in nr]
     out += ["", "Times are estimates: every move at its own feed, rapids at the station's rapid speed, plus dwells. "
             "No acceleration, tool changes or table turns are counted. A feed shown as - is not set by the step, "
             "the tool or the cutting data; the time is then n/a."]
     if not with_vol:
         out.append("The removed volume needs a stock simulation of the program.")
+    out += cell_setup.first_run_lines(station)        # each starter value to verify on the cell (none without)
     return "\n".join(out) + "\n"

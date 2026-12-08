@@ -35,7 +35,7 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-def _session(tmp, robot):
+def _session(tmp, robot, collisions=False):
     from test_studio_api import write_dome_stl
     stl = tmp / "dome_{}.stl".format(robot)
     write_dome_stl(stl)
@@ -50,9 +50,23 @@ def _session(tmp, robot):
     p.add("raster", tool="W7", stepover=8.0, feed=600.0)
     p.add("raster", tool="W7", stepover=12.0, feed=900.0)
     p.add("movej", target="approach")
-    r = s.simulate("Main")
+    r = s.simulate("Main", collisions=collisions)
     assert r.ok, r.summary()
     return s, r
+
+
+_CHECKED = {}
+
+
+def _checked_plan(robot):
+    """{robot: (session, result)}: the same dome program planned with collision checks (Tesseract), made once per
+    robot on first use. Its records carry the swept result of every non-cutting motion, which the post gate needs
+    (post_validator: no swept check of a non-cutting motion is refused, fail closed)."""
+    import tempfile
+    from pathlib import Path
+    if robot not in _CHECKED:
+        _CHECKED[robot] = _session(Path(tempfile.mkdtemp(prefix="lithocam_cost_checked_")), robot, collisions=True)
+    return _CHECKED[robot]
 
 
 @pytest.fixture(scope="module")
@@ -99,20 +113,19 @@ def _post_file(name):
 
 
 def _load(windows, plans, robot, monkeypatch, checked=False):
-    """The window of `robot` holding a fresh copy of its plan. checked=True marks the plan as made with collision
-    checks (the test stands in for the collision backend) so that Post has nothing to ask about it."""
+    """The window of `robot` holding a fresh copy of its plan. checked=True loads the plan made with collision
+    checks (_checked_plan), so that Post has nothing to ask about it. Until 2026-12-07 it marked the plan made
+    without collision checks as checked; the post gate now refuses that plan (no swept result of its non-cutting
+    motions), as it must."""
     from lithocam.studio import app as A
-    s, r = plans[robot]
+    s, r = _checked_plan(robot) if checked else plans[robot]
     w = windows(robot)
     w.station = copy.deepcopy(s.station)
     w.station.robot = robot
     ex = copy.deepcopy(r.expansion)
     prog = w.station.programs[0]
-    if checked:
-        ex.collisions = True
-        ex.key = program.station_key(w.station, prog, True)
-    else:
-        ex.key = program.station_key(w.station, prog, False)
+    assert bool(ex.collisions) == checked
+    ex.key = program.station_key(w.station, prog, checked)
     w.expansion, w._expanded_prog = ex, prog
     w.stock_run, w.step_feeds, w.leftover, w._posted_key = None, {}, None, None
     w._rebuild_tree()
@@ -465,7 +478,9 @@ def test_problem_rows_jump_to_the_step_and_the_place(qapp, windows, plans, monke
     card.fix_links[k].click()
     assert w.tree.currentItem() is w.tree.topLevelItem(0) and p.last_fix is not None
     assert w.focusWidget() in (p.last_fix, p.last_fix.focusProxy())
-    assert "Back to the problem" in w.statusBar().currentMessage()
+    # the status bar shows a message cut to its room (currentMessage ends in an ellipsis on a narrow window or wide
+    # fonts, as on the CI runner); the whole message is kept in full_message
+    assert "Back to the problem" in w.statusBar().full_message
     qapp.processEvents()
     w.show_problems()
     assert w.bottom_tabs.currentWidget() is p and p.current is not None and p.current.kind == "unreachable"
@@ -582,10 +597,17 @@ def test_ready_list_agrees_on_a_krl_controller_generation_that_is_not_chosen(qap
             rec.data.update(mass=7.5, cog=[0.0, 0.0, 120.0], cog_case="given")
     w.station.controller = None
     assert controller.generation_missing(controller.of_station(w.station))
+    # the generation is required cell data of the cell setup checklist (owner 2026-12-06): the gate refuses it for the
+    # machine first, and Post offers SIMULATION ONLY in its cell-data dialog (closed here without a choice)
+    from lithocam.studio import app as A
+    shown = _answer_cell_data_dialog(A, monkeypatch, "")
     rows, asked, posted = _agree(w, monkeypatch)
-    assert not posted and asked == [] and _state(rows, "controller") == PC.BLOCKED
+    assert not posted and asked == [] and shown and _state(rows, "controller") == PC.BLOCKED
     assert "generation" in w.log.toPlainText() and not any(r.key == "write" for r in rows)
-    assert ready_ui.post_reason(w).startswith("Post is off: the controller generation is not chosen.")
+    reason = ready_ui.post_reason(w)
+    assert reason.startswith("Post is off: required cell data is not entered. ") and \
+        "Controller generation: not chosen" in reason, reason
+    assert "cell output" not in reason
     assert ready_ui.step_states(w, write=False)["post"][0] == PC.BLOCKED
     probs = problems_ui.collect(w.station, _prog, ex, dialect="krl")
     assert any(p.severity == problems_ui.STOPS and "generation" in p.title for p in probs)
@@ -758,10 +780,377 @@ def test_the_preview_of_post_is_what_post_does_on_every_branch(qapp, windows, pl
     _preview_is_post(w, monkeypatch, "check")
 
 
+@pytest.mark.parametrize("generated_only", [False, True])
+def test_a_plug_in_program_that_does_not_read_back_is_refused_and_writes_nothing(qapp, windows, plans, monkeypatch,
+                                                                                 tmp_path, generated_only):
+    """Audit 2026-12-05: a paged kuka_krc4 program (over its 1400-line page) named Relief reads back FAIL. The ready
+    list shows the write row Blocked, and Post refuses: no file is written, the program is not Posted. The same for
+    the post without its parser (generated only): a paged program is FAIL without a read-back too."""
+    import dataclasses
+    from lithocam import posts_compat
+    from lithocam.post import Rec
+    from lithocam.studio import app as A
+    if generated_only:
+        info = dataclasses.replace(posts_compat.registry.get("kuka_krc4"), parser="")
+        real_get = posts_compat.registry.get
+        monkeypatch.setattr(posts_compat.registry, "get", lambda n: info if n == "kuka_krc4" else real_get(n))
+    w, ex, _prog = _load(windows, plans, "kr120", monkeypatch, checked=True)
+    q0 = [0.0, -1.5708, 1.5708, 0.0, 0.5, 0.0]
+    big = ([Rec("start", {"name": "Relief"})] + [Rec("movej", {"q": [q0[0] + 1e-4 * k] + q0[1:]})
+                                                 for k in range(1500)] + [Rec("end")])
+    real = posts_compat.post_program
+    monkeypatch.setattr(posts_compat, "post_program", lambda recs, dialect, **o: real(big, dialect))
+    out = tmp_path / "chosen"
+    out.mkdir()
+    monkeypatch.setattr(A.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out / "Relief.src"), ""))
+    before = w.post_box.currentIndex()
+    try:
+        w.post_box.setCurrentIndex(w.post_box.findData("kuka_krc4"))
+        assert w.post_box.currentData() == "kuka_krc4"
+        rows = ready_ui.rows_of(w)
+        assert _state(rows, "write") == PC.BLOCKED and "Relief1.src" in next(r.reason for r in rows if r.key == "write")
+        asked, posted = _post(w, monkeypatch)
+        assert not posted and list(out.iterdir()) == []
+        assert "Not posted (kuka_krc4): the program does not read back" in w.log.toPlainText()
+        assert w.output.toPlainText().startswith("; not posted: FAIL")
+    finally:
+        w.post_box.setCurrentIndex(before)
+
+
+def test_a_refused_post_names_the_older_program_it_leaves_in_the_studio(qapp, windows, plans, monkeypatch):
+    """Owner 2026-12-05: a refused Post deletes nothing. When the program was saved before in this session and that
+    file (or a numbered part <program>_p<k> beside it) is still there, the Log and the Posted program tab say: Nothing
+    was written. An older program from <file time> is still at <path>; it does not match this plan."""
+    from pathlib import Path
+    w, ex, prog = _load(windows, plans, "kr120", monkeypatch, checked=True)
+    asked, posted = _post(w, monkeypatch)
+    assert posted
+    fn = Path(w._post_files[prog.name])
+    before = fn.read_text()
+    part = fn.with_name(fn.stem + "_p1" + fn.suffix)
+    part.write_text("older part\n")
+    monkeypatch.setattr(program, "write_checked", lambda *a, **k: (_ for _ in ()).throw(
+        program.PostRefused("not posted: TEST refusal")))
+    w.log.clear()
+    asked, posted = _post(w, monkeypatch)
+    assert not posted and fn.read_text() == before and part.exists()
+    for text in (w.log.toPlainText(), w.output.toPlainText()):
+        assert "Nothing was written. An older program from " in text, text
+        assert "is still at {}; it does not match this plan.".format(fn) in text and str(part) in text
+    part.unlink()
+
+
+@pytest.mark.parametrize("exc", [IndexError("list index out of range"), PermissionError(32, "file in use"),
+                                 KeyError("k"), TypeError("t"), RuntimeError("r")])
+def test_any_exception_from_a_plug_in_post_is_a_refusal_in_the_studio(qapp, windows, plans, monkeypatch, tmp_path,
+                                                                       exc):
+    """Audit 2026-12-05 round 3: an exception from a plug-in post other than ValueError or PostSandboxError (gsk's
+    IndexError, staubli_s6's PermissionError) escaped Studio._post and postchecks. Any exception is a refusal with
+    the reason: the ready list shows the write row Blocked, Post writes no file and the program is not Posted."""
+    from lithocam import posts_compat
+    from lithocam.studio import app as A
+    w, ex, _prog = _load(windows, plans, "kr120", monkeypatch, checked=True)
+
+    def crashes(*a, **k):
+        raise exc
+    monkeypatch.setattr(posts_compat, "post_program", crashes)
+    out = tmp_path / "chosen"
+    out.mkdir()
+    monkeypatch.setattr(A.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out / "Relief.src"), ""))
+    before = w.post_box.currentIndex()
+    try:
+        w.post_box.setCurrentIndex(w.post_box.findData("kuka_krc4"))
+        w._gate_cache = None
+        rows = ready_ui.rows_of(w)
+        assert _state(rows, "write") == PC.BLOCKED
+        assert "not posted (kuka_krc4)" in next(r.reason for r in rows if r.key == "write")
+        asked, posted = _post(w, monkeypatch)
+        assert not posted and list(out.iterdir()) == []
+        assert "Not posted (kuka_krc4): " in w.log.toPlainText()
+        assert w.output.toPlainText().startswith("; not posted: ")
+    finally:
+        w.post_box.setCurrentIndex(before)
+
+
+def test_a_locked_or_full_target_and_a_writer_crash_are_refusals_in_the_studio(qapp, windows, plans, monkeypatch,
+                                                                                 tmp_path):
+    """Audit 2026-12-05 round 4: a read-only target raised a raw PermissionError from Studio._post, a full disk on a
+    multi-file post raised a raw OSError and left a partial file, and a crash of our own writer or a missing G-code
+    machine file escaped raw. Each is "Not posted" with the reason and the older program named; no file changes."""
+    import os
+    import stat
+    from pathlib import Path
+    from lithocam import post
+    from lithocam.studio import app as A, progwrite
+    w, ex, prog = _load(windows, plans, "kr120", monkeypatch, checked=True)
+    out = tmp_path / "chosen"
+    out.mkdir()
+    main = out / "Main.src"
+    for n in ("Main.src", "Main.dat"):
+        (out / n).write_bytes(b"older " + n.encode())
+    old = {p.name: p.read_bytes() for p in out.iterdir()}
+    monkeypatch.setattr(A.QFileDialog, "getSaveFileName", lambda *a, **k: (str(main), ""))
+
+    def refused(*words):
+        log = w.log.toPlainText()
+        assert {p.name: p.read_bytes() for p in out.iterdir()} == old
+        for x in ("Not posted",) + words:
+            assert x in log, (x, log)
+    before, mach = w.post_box.currentIndex(), w.gcode_machine
+    try:
+        os.chmod(main, stat.S_IREAD)                    # lithocam's own KRL writer, the target read-only
+        try:
+            if getattr(os, "geteuid", lambda: 1)() == 0:
+                # POSIX root ignores 0o400 in os.access(W_OK): assert that root behaviour explicitly, then honour
+                # main's real write bit so Studio._post -> progwrite still exercises the read-only refusal path
+                assert os.access(main, os.W_OK)
+                real_access, main_abs = os.access, os.path.abspath(os.fspath(main))
+                with pytest.MonkeyPatch.context() as mp:
+                    mp.setattr(progwrite.os, "access", lambda p, mode: (
+                        bool(os.stat(p).st_mode & stat.S_IWUSR)
+                        if mode == os.W_OK and os.path.abspath(os.fspath(p)) == main_abs
+                        else real_access(p, mode)))
+                    asked, posted = _post(w, monkeypatch)
+            else:
+                asked, posted = _post(w, monkeypatch)
+        finally:
+            os.chmod(main, stat.S_IWRITE | stat.S_IREAD)
+        assert not posted
+        refused("Not posted (krl): the program could not be saved (", "Main.src is read-only", "An older program from ")
+        w.log.clear()
+        w.post_box.setCurrentIndex(w.post_box.findData("kuka_krc4_dat"))
+        assert w.post_box.currentData() == "kuka_krc4_dat"
+        with pytest.MonkeyPatch.context() as mp:        # a plug-in post's two files, the disk full on the second
+            real, n = progwrite._put, [0]
+
+            def put(path, data):
+                n[0] += 1
+                if n[0] == 2:
+                    raise OSError(28, "No space left on device")
+                return real(path, data)
+            mp.setattr(progwrite, "_put", put)
+            asked, posted = _post(w, monkeypatch)
+        assert not posted and n[0] == 2
+        refused("No space left on device", "An older program from ")
+        w.log.clear()
+        w.post_box.setCurrentIndex(before)
+        with pytest.MonkeyPatch.context() as mp:        # our own writer crashes
+            mp.setattr(post, "write_files", lambda *a, **k: [][1])
+            asked, posted = _post(w, monkeypatch)
+        assert not posted
+        refused("IndexError")
+        w.log.clear()
+        with pytest.MonkeyPatch.context() as mp:        # anything else on the way: Post's own boundary
+            mp.setattr(program, "gate_records", lambda *a, **k: 1 / 0)
+            asked, posted = _post(w, monkeypatch)
+        assert not posted
+        refused("ZeroDivisionError")
+        w.log.clear()
+        w.post_box.setCurrentIndex(w.post_box.findData("gcode"))
+        assert w.post_box.currentData() == "gcode"
+        w.gcode_machine = str(tmp_path / "no_such_machine.json")
+        asked, posted = _post(w, monkeypatch)
+        assert not posted
+        refused("Not posted (G-code, no_such_machine.json)")
+        rows = ready_ui.rows_of(w)
+        assert _state(rows, "write") == PC.BLOCKED
+        assert "FileNotFoundError" in next(r.reason for r in rows if r.key == "write")
+    finally:
+        w.post_box.setCurrentIndex(before)
+        w.gcode_machine = mach
+        w._gate_cache = None
+    w.log.clear()
+    asked, posted = _post(w, monkeypatch)               # nothing in the way: posted, the file replaced
+    assert posted and main.read_bytes() != old["Main.src"] and Path(w._post_files[prog.name]) == main
+
+
+def _answer_cell_data_dialog(A, monkeypatch, button):
+    """The Studio's dialog for required cell data not entered: answered with the button whose text starts with
+    `button` ("" = closed without a choice). Returns the list of dialog titles shown."""
+    shown = []
+
+    def exec_(box):
+        shown.append(box.windowTitle())
+    monkeypatch.setattr(A.QMessageBox, "exec", exec_)
+    monkeypatch.setattr(A.QMessageBox, "clickedButton", lambda box: next(
+        (b for b in box.buttons() if button and b.text().startswith(button)), None))
+    return shown
+
+
+def _without_cell_data(w, ex, prog, what):
+    """The window's station without the body clearance or the turntable E1 data; the plan keyed to it (as a plan
+    made on it). Returns the banner a simulation-only post carries."""
+    if what == "body_clearance":
+        w.station.body_clearance = None
+        banner = program.CLEARANCE_SIM_BANNER
+    else:
+        w.station.turntable = {"diameter": 0.8, "height": 0.04, "driven": "e1"}
+        banner = program.E1_SIM_BANNER
+    ex.key = program.station_key(w.station, prog, True)
+    w._gate_cache = None
+    return banner
+
+
+@pytest.mark.parametrize("robot,what", [("ur10e", "body_clearance"), ("kr120", "e1")])
+def test_missing_cell_data_is_offered_as_simulation_only_in_the_studio(qapp, windows, plans, monkeypatch, robot,
+                                                                     what):
+    """Audit 2026-12-05, unstubbed: the Studio reads PostRefused.sim_only, not a cable_ field name. With the body
+    clearance or the turntable E1 data not entered, the preview says Post asks, Post shows the dialog, refuses for
+    the machine (no file), and with Post SIMULATION ONLY writes a _SIMONLY program with the banner, not Posted."""
+    from lithocam.studio import app as A
+    w, ex, prog = _load(windows, plans, robot, monkeypatch, checked=True)
+    for rec in ex.records:
+        if rec.kind == "tool":
+            rec.data.update(mass=7.5, cog=[0.0, 0.0, 120.0], cog_case="given")
+    banner = _without_cell_data(w, ex, prog, what)
+    assert program.cell_data_missing(w.station) and [m[0] for m in program.cell_data_missing(w.station)] == [what]
+    g = w.post_gate()
+    assert g["state"] == "check" and any("SIMULATION ONLY" in a for a in g["asks"]), g
+    written = []
+    monkeypatch.setattr(A.QFileDialog, "getSaveFileName",
+                        lambda _p, _t, name, *a, **k: (written.append(name) or _post_file(name), ""))
+    shown = _answer_cell_data_dialog(A, monkeypatch, "")
+    asked, posted = _post(w, monkeypatch)
+    assert shown and not posted and written == [] and "Not posted" in w.log.toPlainText()
+    shown = _answer_cell_data_dialog(A, monkeypatch, "Post SIMULATION ONLY")
+    asked, posted = _post(w, monkeypatch)
+    assert shown and not posted and written and written[-1].startswith(prog.name + "_SIMONLY")
+    out = w.output.toPlainText()
+    assert banner in out and "SIMULATION ONLY: required cell data is not entered" in w.log.toPlainText()
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), "5 mm"])
+def test_a_body_clearance_that_is_not_a_finite_number_keeps_the_studio_post_blocked(qapp, windows, plans, monkeypatch,
+                                                                                    bad):
+    """Audit 2026-12-05: an entered body clearance that is not a finite number is a refused value, not data not
+    entered: gate_records raises PostRefused (not sim_only, also for a simulation-only post) and the Studio's post
+    gate stays Blocked, never downgraded to Check."""
+    w, ex, prog = _load(windows, plans, "ur10e", monkeypatch, checked=True)
+    w.station.body_clearance = {"shank": bad, "holder": 2.0, "spindle": 5.0, "arm": 10.0}    # EXAMPLE values
+    ex.key = program.station_key(w.station, prog, True)                  # as a plan made on it
+    w._gate_cache = None
+    for kw in ({}, {"cable_sim_only": True}):
+        with pytest.raises(program.PostRefused, match="body_clearance shank") as e:
+            program.gate_records(w.station, ex, True, True, **kw)
+        assert not e.value.sim_only and e.value.place == ("station", {"name": "body_clearance"})
+    g = w.post_gate()
+    assert g["state"] == "blocked" and "body_clearance shank" in g["why"], g
+
+
+def _pocket_machine(tmp_path, ex):
+    """The Studio's default G-code machine (generic_3axis.json, no pocket numbers: a placeholder) with a pocket
+    number for each tool the plan changes to (TEST values). Round 6b (e41471b): a tool change whose length
+    compensation needs a pocket that is not entered refuses the machine post, so these tests give their tools pockets
+    as the G-code tests do."""
+    import json
+    from pathlib import Path
+    src = Path(__file__).resolve().parents[2] / "examples" / "gcode_machines" / "generic_3axis.json"
+    m = json.loads(src.read_text(encoding="utf-8"))
+    ids = sorted({str(r.data.get("id")) for r in ex.records if r.kind == "tool_change"})
+    assert ids, "the plan changes no tool"
+    m["io"]["tool_change"]["pockets"] = {t: k + 1 for k, t in enumerate(ids)}
+    path = tmp_path / "generic_3axis_pockets.json"
+    path.write_text(json.dumps(m), encoding="utf-8")
+    return str(path), ids
+
+
+def test_a_gcode_post_goes_through_the_post_gate(qapp, windows, plans, monkeypatch, tmp_path):
+    """Audit 2026-12-05: the Studio's G-code post runs program.gate_records like every dialect: its header names the
+    plan, and required cell data not entered refuses it for the machine. Round 8: on the default machine, whose tool
+    change has no pocket number, the post is refused naming the field; with the pockets entered it posts."""
+    from lithocam.studio import app as A
+    w, ex, prog = _load(windows, plans, "ur10e", monkeypatch, checked=True)
+    before = w.post_box.currentIndex()
+    try:
+        w.post_box.setCurrentIndex(w.post_box.findData("gcode"))
+        assert w.post_box.currentData() == "gcode"
+        mfile, ids = _pocket_machine(tmp_path, ex)
+        monkeypatch.setattr(w, "gcode_machine", "")              # the default machine: no pocket numbers
+        asked, posted = _post(w, monkeypatch)
+        assert not posted and "Enter tool_change.pockets.{} in the cell I/O".format(ids[0]) in w.log.toPlainText()
+        monkeypatch.setattr(w, "gcode_machine", mfile)
+        w.log.clear()
+        rows, asked, posted = _agree(w, monkeypatch)
+        assert posted and _state(rows, "gate") == PC.READY, w.log.toPlainText()[-600:]
+        assert "lithocam post gate: station key {}".format(ex.key) in w.output.toPlainText()
+        _without_cell_data(w, ex, prog, "body_clearance")
+        assert w.post_gate()["state"] == "check"
+        assert _state(ready_ui.rows_of(w), "gate") == PC.BLOCKED
+        _answer_cell_data_dialog(A, monkeypatch, "")
+        asked, posted = _post(w, monkeypatch)
+        assert not posted and "no body clearance is entered" in w.log.toPlainText()
+    finally:
+        w.post_box.setCurrentIndex(before)
+
+
+def test_a_gcode_program_that_does_not_read_back_is_refused_and_writes_nothing(qapp, windows, plans, monkeypatch,
+                                                                              tmp_path):
+    """Claim C3 (audit 2026-12-05): a G-code program whose read-back fails (one motion block lost after the writer)
+    is refused with the reason; no file is written at the chosen path; the ready list says Blocked. The machine has
+    pocket numbers for the plan's tools (_pocket_machine), so the writer itself does not refuse first."""
+    import re
+    from lithocam import post as P
+    from lithocam.studio import app as A
+    w, ex, _prog = _load(windows, plans, "ur10e", monkeypatch, checked=True)
+    monkeypatch.setattr(w, "gcode_machine", _pocket_machine(tmp_path, ex)[0])
+    real = P.write_files
+
+    def lossy(recs, dialect, **o):
+        texts = real(recs, dialect, **o)
+        lines = texts[0].split("\n")
+        k = max(i for i, ln in enumerate(lines) if re.search(r"\bG0?1\b", ln) and re.search(r"\b[XYZ]-?\d", ln))
+        return ["\n".join(lines[:k] + lines[k + 1:])] + list(texts[1:])
+    monkeypatch.setattr(P, "write_files", lossy)
+    out = tmp_path / "chosen"
+    out.mkdir()
+    monkeypatch.setattr(A.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out / "Main.nc"), ""))
+    before = w.post_box.currentIndex()
+    try:
+        w.post_box.setCurrentIndex(w.post_box.findData("gcode"))
+        rows = ready_ui.rows_of(w)
+        assert _state(rows, "write") == PC.BLOCKED and "FAIL" in next(r.reason for r in rows if r.key == "write")
+        asked, posted = _post(w, monkeypatch)
+        assert not posted and list(out.iterdir()) == []
+        assert "the program does not read back equal to the plan: read-back FAIL" in w.log.toPlainText()
+        assert w.output.toPlainText().startswith("; not posted: read-back FAIL")
+    finally:
+        w.post_box.setCurrentIndex(before)
+
+
+@pytest.mark.parametrize("crash", [IndexError("reader index"), KeyError("reader key"), ValueError("reader value")])
+def test_a_gcode_read_back_that_crashes_is_a_refusal_and_writes_nothing(qapp, windows, plans, monkeypatch, tmp_path,
+                                                                       crash):
+    """Task 021 N21 (studio/app.py, G-code read-back): any exception of the reader, not only a ValueError, is a
+    read-back FAIL with its reason; nothing is written and no raw exception leaves Post."""
+    from lithocam import post as P
+    from lithocam.studio import app as A
+    w, ex, _prog = _load(windows, plans, "ur10e", monkeypatch, checked=True)
+    monkeypatch.setattr(w, "gcode_machine", _pocket_machine(tmp_path, ex)[0])
+
+    def crashes(*a, **k):
+        raise crash
+    monkeypatch.setattr(P, "compare_gcode", crashes)
+    out = tmp_path / "chosen"
+    out.mkdir()
+    monkeypatch.setattr(A.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out / "Main.nc"), ""))
+    before = w.post_box.currentIndex()
+    try:
+        w.post_box.setCurrentIndex(w.post_box.findData("gcode"))
+        asked, posted = _post(w, monkeypatch)
+        assert not posted and list(out.iterdir()) == []
+        assert "the program does not read back equal to the plan: read-back FAIL" in w.log.toPlainText()
+        assert str(crash.args[0]) in w.log.toPlainText()
+        assert w.output.toPlainText().startswith("; not posted: read-back FAIL")
+    finally:
+        w.post_box.setCurrentIndex(before)
+
+
 @pytest.mark.generation_unset
 def test_the_preview_of_post_is_blocked_when_the_krl_generation_is_not_chosen(qapp, windows, plans, monkeypatch):
     """The KRL writer refuses a program whose controller generation is not chosen. The preview says Blocked with
     the writer's reason, and keeps the questions Post asks before it refuses."""
+    from lithocam.studio import app as A
+    _answer_cell_data_dialog(A, monkeypatch, "")     # the modal cell-data box waited for ever offscreen
     w, ex, _prog = _load(windows, plans, "kr120", monkeypatch, checked=True)
     for rec in ex.records:
         if rec.kind == "tool":
@@ -862,13 +1251,25 @@ def test_a_refused_post_shows_its_problem_and_the_interface_can_be_walked(qapp, 
     def has_focus(x):
         f = w.focusWidget()
         return f is not None and (f is x or x.isAncestorOf(f) or f is x.focusProxy())
+    # the generation not chosen is required cell data (cell setup checklist, owner 2026-12-06): Post's cell-data dialog
+    # (a modal box that waited for ever offscreen) is closed without a choice
+    from lithocam.studio import app as A
+    shown = _answer_cell_data_dialog(A, monkeypatch, "")
     asked, posted = _post(w, monkeypatch)
-    assert not posted and asked == ["Unreachable samples", "No collision check"]
+    assert not posted and asked == ["Unreachable samples", "No collision check"] and shown
     first = next(q for q in p.shown if q.severity == problems_ui.STOPS)
-    card = p.card_of(first)
-    assert w.bottom_tabs.currentWidget() is p and first.title == "The controller generation is not chosen"
-    assert card.selected and card.expanded and has_focus(card)
+    # a refusal for missing cell data (orchestrator decision 2026-12-07, kept): the cell-data dialog, then the Output
+    # tabs stay on the Log with the refusal, and the Station field the refusal names is open with the keyboard focus.
+    # The Problems tab does not take the front; it still lists the row (checked below and by show_problems). A
+    # refusal that is not about cell data brings the Problems tab to the front (test_a_refused_post_not_about_cell_
+    # data_brings_the_problems_tab_to_the_front)
+    assert first.title == "The controller generation is not chosen"
+    assert w.bottom_tabs.currentWidget() is w.log and "Not posted" in w.log.toPlainText()
+    assert w.focusWidget() is not None and w.focusWidget().objectName().endswith("controller_generation")
     assert w.why_label.text().startswith("✘ Not posted") and w.why_label.styleSheet() == ""
+    w.show_problems()
+    card = p.card_of(first)
+    assert w.bottom_tabs.currentWidget() is p and card.selected and card.expanded and has_focus(card)
     walk = []
     # checklist row 3 (Work frame) -> the Station page, the focus on Work frame x
     w._checklist_go(w.checklist.item(2))
@@ -925,4 +1326,76 @@ def test_a_refused_post_shows_its_problem_and_the_interface_can_be_walked(qapp, 
     for row in walk:
         print(" | ".join(str(c) for c in row))
     assert all(r[3] for r in walk), [r for r in walk if not r[3]]
+    w.hide()
+
+
+def test_a_refused_post_not_about_cell_data_brings_the_problems_tab_to_the_front(qapp, windows, plans, monkeypatch):
+    """A refusal that is not about cell data and names no field (a link refused in the result): the Problems tab
+    comes to the front with its first Blocked row selected, open and focused, and the reason stands beside Post. No
+    cell-data dialog. (The cell-data refusal opens its field instead: the test above.)"""
+    from lithocam.studio import app as A
+    w, ex, _prog = _load(windows, plans, "ur10e", monkeypatch, checked=True)
+    ex.errors.append("step 3: raster: link 12 -> 20: link refused (not posted): tier 3: no path found")
+    w.resize(1366, 768)
+    w.show()
+    qapp.processEvents()
+    p = w.problems_panel
+    w.bottom_tabs.setCurrentWidget(w.log)
+    shown = _answer_cell_data_dialog(A, monkeypatch, "")
+    asked, posted = _post(w, monkeypatch)
+    assert not posted and asked == [] and shown == []
+    assert "error(s) must be fixed first" in w.log.toPlainText()
+    first = next(q for q in p.shown if q.severity == problems_ui.STOPS)
+    card = p.card_of(first)
+    f = w.focusWidget()
+    assert w.bottom_tabs.currentWidget() is p and "refused" in (first.title + " " + first.fact).lower()
+    assert card.selected and card.expanded and f is not None and (f is card or card.isAncestorOf(f))
+    assert w.why_label.text().startswith("✘ Not posted")
+    w.hide()
+
+
+@pytest.mark.generation_unset
+def test_refused_post_for_cell_data_refreshes_stale_problems_panel(qapp, windows, plans, monkeypatch):
+    """A Post refused for missing cell data keeps the Log tab in front and opens the named field, yet must still
+    refresh the Problems panel so it never keeps stale rows (e.g. a synthetic 'Post refuses the result on screen'
+    row from an earlier state or cached post_gate). Also verifies post_gate invalidates when robot default_generation
+    changes."""
+    from lithocam.studio import app as A
+    w, ex, _prog = _load(windows, plans, "kr120", monkeypatch)
+    for rec in ex.records:
+        if rec.kind == "tool":
+            rec.data.update(mass=7.5, cog=[0.0, 0.0, 120.0], cog_case="given")
+    w.station.controller = None
+    # populate post_gate cache with generation unset, then flip robot default_generation (like a non-generation_unset
+    # test running on the shared module window) and confirm post_gate does not serve a stale blocked entry
+    g_unset = w.post_gate()
+    assert g_unset["state"] == "blocked" and "controller generation is not stated" in g_unset["why"]
+    row = controller.table()["robots"]["kr120"]
+    had_def = "default_generation" in row
+    old_def = row.get("default_generation")
+    try:
+        row["default_generation"] = "KR C4"
+        g_set = w.post_gate()
+        assert g_set["state"] != "blocked", g_set
+    finally:
+        if had_def:
+            row["default_generation"] = old_def
+        else:
+            row.pop("default_generation", None)
+    # seed stale rows on the Problems panel and restart the watch timer so only _post() can refresh it
+    p = w.problems_panel
+    p.show_problems([problems_ui.Problem("refusal", problems_ui.STOPS, None, "Post refuses the result on screen",
+                                         "stale", "", {"code": "post_gate"}, detail="stale")], True)
+    w._cost_watch.timer.start()
+    w.resize(1366, 768)
+    w.show()
+    qapp.processEvents()
+    w.bottom_tabs.setCurrentWidget(w.log)
+    shown = _answer_cell_data_dialog(A, monkeypatch, "")
+    asked, posted = _post(w, monkeypatch)
+    assert not posted and asked == ["No collision check"] and shown
+    first = next(q for q in p.shown if q.severity == problems_ui.STOPS)
+    assert first.title == "The controller generation is not chosen"
+    assert w.bottom_tabs.currentWidget() is w.log
+    assert w.focusWidget() is not None and w.focusWidget().objectName().endswith("controller_generation")
     w.hide()

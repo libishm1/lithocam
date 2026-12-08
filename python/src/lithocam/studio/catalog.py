@@ -85,6 +85,10 @@ STEPS: List[StepSpec] = [
                      ("rolls", "Wire rolls tried", "text", ",".join(str(a) for a in range(-90, 91, 10)), "deg"),
                      ("max_step_deg", "Largest joint step between rulings", "float", 30.0, "deg"),
                      ("lead", "Lead-in and lead-out rulings", "bool", True, ""),
+                     ("lead_clearance_mm", "Lead-in/out outside the stock", "float", 0.0,
+                      "mm; a wire_saw end-effector station only (0 = not set: the step is refused, no default)"),
+                     ("retract_mm", "Approach and retract distance", "float", 0.0,
+                      "mm; a wire_saw end-effector station only (0 = not set: the step is refused, no default)"),
                      ("auto_table", "Turn the table to face each face", "bool", True, ""),
                      ("table_window_deg", "Table window (E1)", "float", 30.0,
                       "deg either side of the facing angle; the table driven as E1 only"),
@@ -148,7 +152,10 @@ STEPS: List[StepSpec] = [
     StepSpec("calibrate", "Calibrate slab", "Stone", "Ca", "planned", "calibrate", _CUT + _LINK),
     # ---------------------------------------------------------------- 2.5-axis
     StepSpec("face", "Face", "2.5-axis", "Fa", "done", "face",
-             (("depth", "Depth", "float", 1.0, "mm"),) + _CUT + _ENTRY + _LINK,
+             # stepover 0 is cam.face's automatic value (0.7 x the tool diameter; the example stations use it)
+             (("depth", "Depth", "float", 1.0, "mm"),) + tuple(
+                 ("stepover", "Stepover", "float", 4.0, "mm, 0 = 0.7 x the tool diameter") if p[0] == "stepover" else p
+                 for p in _CUT) + _ENTRY + _LINK,
              doc="Zig-zag at the stock top minus the depth. The entry is a plunge, a ramp or a helix."),
     StepSpec("profile", "Profile (2D contour)", "2.5-axis", "Pr", "partial", "profile", _CUT + _LINK),
     StepSpec("pocket", "Pocket", "2.5-axis", "Pk", "partial", "pocket", _CUT + _LINK),
@@ -243,7 +250,7 @@ STEPS: List[StepSpec] = [
               ("adaptive", "Adapt to curvature", "bool", True, ""),
               ("stepover", "Constant stepover", "float", 0.0, "mm, 0 = from the scallop"),
               ("window", "Rim window", "float", 0.0, "mm, 0 = the tool radius"),
-              ("min_stepover", "Smallest stepover", "float", 0.0, "mm"),
+              ("min_stepover", "Smallest stepover", "float", 0.0, "mm, 0 = the tool radius / 20"),
               ("allowance", "Stock to leave", "float", 0.0, "mm"),
               ("cell", "Grid cell", "float", 0.0, "mm, 0 = from the tool"),
               ("feed", "Feed", "float", 0.0, "mm/min (0 = tool / cutting data)"),
@@ -289,6 +296,33 @@ STEPS: List[StepSpec] = [
                  "it left; undercuts of the setup stay; the collet and spindle body must clear the standing stock, "
                  "else the position is refused and the stickout that would reach it is reported. Put a setup step "
                  "with the setup's table angle before it."),
+    StepSpec("statue_rest_rough", "Statue: rest roughing with a long-reach tool", "5-axis", "SRR", "done", "raster",
+             (("rough_tool", "Roughing tool", "text", "", "id of the roughing chain's tool whose stone beyond reach is cut"),
+              ("setups", "Setups", "text", "", "the roughing chain's setups (table,tilt; ...)"),
+              ("index", "This setup", "int", 0, "0-based index into the setups (the axis cut along)"),
+              ("rest_order", "Rest setups", "text", "", "setup indexes in rest order (empty = all, in order)"),
+              ("rest_setups", "Rest floors", "text", "",
+               "the same setups as the roughing chain's, each with the long tool's own floor=<file>#<sha256> (empty = "
+               "no floor; the roughing chain's floors are not read)"),
+              ("rest_stepdown", "Rest step-down", "float", 0.0,
+               "mm per pass of the long tool, from job data (0 = not set: refused)"),
+              ("blank", "Blank after the wire", "text", "", "the roughing chain's blank"),
+              ("stepdown", "Roughing step-down", "float", 10.0, "mm, the roughing chain's"),
+              ("stepover", "Stepover", "float", 8.0, "mm"), ("allowance", "Stock to leave", "float", 2.0, "mm"),
+              ("stock_cell", "Stock voxel", "float", 0.0, "mm, the roughing chain's"),
+              ("facing_deg", "Robot direction", "float", 180.0, "deg"),
+              ("facing_offset", "Facing offset", "float", 0.0, "deg"),
+              ("spindle", "Spindle preset", "text", "", ""),
+              ("table_radius", "Table radius", "float", 0.0, "mm"),
+              ("table_height", "Table thickness", "float", 40.0, "mm"),
+              ("spins", "Spindle spins tried", "int", 8, "per point (planner)"),
+              ("feed", "Feed", "float", 0.0, "mm/min"), ("rpm", "Spindle", "float", 0.0, "rev/min")) + _LINK,
+             doc="After the roughing chain: cuts only the stone its tool left beyond reach (beyond_tool_reach), with a "
+                 "long-reach tool, from the stone the model holds after the chain; the long tool's bodies get the "
+                 "same reach check, and the stone it cannot reach either is reported. Floors belong to a tool: the "
+                 "roughing chain keeps its own (they define the stone after it) and this step takes its own from "
+                 "rest_setups (default none). Put a set_tool for the long tool "
+                 "and a setup step with the setup's table angle before it."),
     StepSpec("statue_finish5", "Statue: 5-axis ball finishing on the mesh", "5-axis", "SF", "done", "raster",
              (("stepover", "Stepover", "float", 4.0, "mm between slices"), ("scallop", "Cusp target", "float", 0.0,
                "mm; > 0 spaces the slices from the scallop formula of the ball and each face's slope "
@@ -502,6 +536,41 @@ BY_ID: Dict[str, StepSpec] = {s.id: s for s in STEPS}
 # generator steps whose tool needs no drop-cutter model (drills, taps, pads): any library tool of the family fits
 NO_CUTTER_MODEL = {"drill", "core_drill", "tap", "polish", "slice_passes"} | set(_DRAW_IDS)
 CATEGORY_COLOUR: Dict[str, str] = dict(CATEGORIES)
+
+
+# Step parameters: the distance or angle between passes, levels, points or candidates. Zero or negative never ends
+# the passes (verify campaign 2026-12-06: irb6700, relief, surfacing5 at stepover 0 did not return in 600 s), so each
+# must be finite and over 0. Zero stays accepted only where the parameter's text states what 0 means ("0 = ...") and
+# that is not a refusal ("0 = not set: refused"); a default of 0 alone is not enough (tap pitch "required").
+STEP_PARAMS = frozenset({"stepover", "stepdown", "step", "pitch", "helix_pitch", "spacing", "hatch_spacing",
+                         "infill_spacing", "min_stepover", "rest_stepdown", "psi_step", "shift_step",
+                         "table_step_deg", "max_step_deg"})
+
+
+def step_zero_ok(unit) -> bool:
+    """True where a step parameter's unit text states its value at 0 (an automatic or off value)."""
+    u = str(unit or "")
+    return "0 =" in u and "refused" not in u.split("0 =", 1)[1]
+
+
+def step_param_error(spec: StepSpec, name: str, value) -> str:
+    """'' for a sound value of a step parameter (STEP_PARAMS) of this step, else the refusal naming the step and the
+    field. Names that are not step parameters of the step pass ('')."""
+    import math
+    import numbers
+    if name not in STEP_PARAMS:
+        return ""
+    unit = next((u for k, _, kind, _, u in spec.params if k == name and kind in ("float", "int")), None)
+    if unit is None:
+        return ""
+    zero = step_zero_ok(unit)
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return "step '{}': {} must be a number (got {!r})".format(spec.id, name, value)
+    v = float(value)
+    if math.isfinite(v) and (v > 0 or (v == 0 and zero)):
+        return ""
+    return "step '{}': {} must be finite and greater than 0{} (got {!r}): a step of {} never ends the passes".format(
+        spec.id, name, " (or 0: {})".format(unit) if zero else "", value, value)
 
 
 def default_params(spec: StepSpec) -> Dict[str, object]:

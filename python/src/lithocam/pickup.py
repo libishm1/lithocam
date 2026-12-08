@@ -252,7 +252,8 @@ def records(plans: Sequence[RemovalPlan], tcp: np.ndarray, gripper_mass_kg: Opti
     recs = [post.Rec("start", {"name": name}),
             post.Rec("comment", {"text": "SIMULATION ONLY (URSim): freed-piece removal with the RG6; hardware dormant"}),
             post.Rec("comment", {"text": "gripper commands are cell I/O placeholders; the URCap call is a comment"}),
-            post.Rec("tool", {"id": "RG6", "tcp": np.asarray(tcp, float).tolist(), "mass": gripper_mass_kg or 0.0}),
+            post.Rec("tool", {"id": "RG6", "tcp": np.asarray(tcp, float).tolist(), "mass": gripper_mass_kg or 0.0,
+                                  "upright": False}),        # a gripper: not a milling tool (studio.upright)
             post.Rec("speed", {"linear": float(linear_mm_s), "joint": float(joint_fraction)})]
     for k, p in enumerate(plans):
         g = p.grasp

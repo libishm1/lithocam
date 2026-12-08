@@ -1516,9 +1516,15 @@ def _modal_line(mc: MachineDef) -> str:
     return " ".join(w)
 
 
+def _post_alpha() -> str:
+    from .post import ALPHA_BANNER
+    return ALPHA_BANNER
+
+
 def _header(mc: MachineDef, name: str, k: int, n: int, notes: Sequence[str] = ()) -> List[str]:
     h = [_comment(f"{name} file {k}/{n}"),
-         _comment(f"machine {mc.name} layout {mc.layout} kerf {mc.kerf_mode} wire diameter {_fnum(mc.wire_diameter, 3)}")]
+         _comment(f"machine {mc.name} layout {mc.layout} kerf {mc.kerf_mode} wire diameter {_fnum(mc.wire_diameter, 3)}"),
+         _comment(_post_alpha())]            # every file (owner decision 2026-12-07; readback requires it)
     h.extend(_comment(t) for t in notes)
     if mc.kerf_mode == "g41":
         h.append(_comment(f"D{mc.d_register} must hold the wire radius {_fnum(mc.wire_radius, 4)}"))
@@ -1616,6 +1622,47 @@ def gcode_files(plan: Plan) -> List[str]:
 def write_gcode(job: WireJob, machine: MachineDef) -> List[str]:
     """ISO G-code of a job, one text per file (see `MachineDef.max_lines`)."""
     return gcode_files(plan_job(job, machine))
+
+
+def readback(plan: Plan, texts: Sequence[str]) -> Tuple[bool, List[str]]:
+    """Read the program files back against the plan: every file is read by `gcode_positions` (an unmodelled word is
+    refused), the files are joined (a continuation file's first block, the rapid to where the last file ended, is
+    left out) and the motion blocks must be the plan's moves one for one and in order: the same kind, every axis
+    position within half a unit of the last written decimal, an arc's centre within one unit and its direction.
+    Returns (ok, lines)."""
+    mc = plan.machine
+    tol = 0.5 * 10.0 ** (-mc.decimals) + 1e-9
+    from .post import carries_alpha
+    for k, t in enumerate(texts, start=1):      # owner decision 2026-12-07: the alpha banner in every file's header
+        if not carries_alpha(t):
+            return False, ["FAIL file {} lacks the alpha banner in its header ({!r})".format(k, _post_alpha())]
+    per = [gcode_positions(t, mc) for t in texts]
+    for k in range(1, len(per)):
+        if not per[k] or per[k][0].kind != "rapid" or not per[k - 1] or per[k][0].pos != per[k - 1][-1].pos:
+            return False, ["FAIL file {} does not start with a rapid to where file {} ended".format(k + 1, k)]
+    got = (per[0] if per else []) + [r for p in per[1:] for r in p[1:]]
+    want, moves = plan.modal_positions(), plan.moves()
+    if len(got) != len(want):
+        return False, ["FAIL {} motion blocks read back, the plan has {} moves".format(len(got), len(want))]
+    for k, (r, p, m) in enumerate(zip(got, want, moves)):
+        bad = set(r.pos) != set(p) or any(abs(r.pos[a] - p[a]) > tol for a in p) or r.kind != m.kind
+        if not bad and m.kind == "arc":
+            bad = r.ccw != m.ccw or r.center is None or any(abs(r.center[j] - m.center[j]) > 2 * tol for j in (0, 1))
+        if bad:
+            return False, ["FAIL move {} ({}): read back {} {}, planned {} {}".format(k + 1, m.kind, r.kind, r.pos,
+                                                                                       m.kind, p)]
+    return True, ["PASS {} of {} moves read back in {} file(s) within {:.3g} mm".format(len(got), len(want), len(per),
+                                                                                       tol)]
+
+
+def write_checked(plan: Plan) -> List[str]:
+    """The program files of a plan, read back against it (`readback`). A program that does not read back equal to
+    the plan is not handed out (ProgramError): owner rule C3, no runnable file after a failed read-back."""
+    texts = gcode_files(plan)
+    ok, lines = readback(plan, texts)
+    if not ok:
+        raise ProgramError("the program does not read back equal to the plan: " + "; ".join(lines))
+    return texts
 
 
 # =====================================================================================================================

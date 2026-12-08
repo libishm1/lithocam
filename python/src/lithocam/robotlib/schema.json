@@ -100,7 +100,7 @@
    "properties": {
     "family": {"type": "string"},
     "posts": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9_]+$"}},
-    "native": {"enum": ["urscript", "krl", "rapid", null]},
+    "native": {"enum": ["urscript", "krl", "rapid", "fanuc", null]},
     "default_post": {"type": "string"},
     "generation": {"type": "string", "pattern": "^KR C[0-9]$"}
    }

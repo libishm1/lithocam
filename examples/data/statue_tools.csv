@@ -23,3 +23,4 @@ TB1,diamond tapered ball tip D1 5 deg side (example size),tapered_ball_mill,diam
 TB2L,diamond tapered ball tip D2 5 deg side long reach (example size),tapered_ball_mill,diamond,electroplated,,example,6,50,6,90,1,5,0,0,yes,external
 TB1L,diamond tapered ball tip D1 5 deg side long reach (example size),tapered_ball_mill,diamond,electroplated,,example,4,35,4,70,0.5,5,0,0,yes,external
 B6W,Nicolai Diamant electroplated round head D6 for marble (AFE00025; useful 15 total 60; reseller page),ball_end_mill,diamond,electroplated,,Amastone product page (statue_tooling.csv S3); stickout = 60 - 18 mm ER 11 insertion (accepted by the owner 2026-11-16),6,15,6,42,0,0,0,0,yes,external
+L25,EXAMPLE what-if not a product: D25 stickout 150 neck 25 flute 140 (replace with the measured tool),flat_end_mill,diamond,electroplated,,EXAMPLE what-if 2026-12-02 (outputs/2026-12-02/long_reach_tools/whatif_table.md); not a product,25,140,25,150,0,0,0,0,yes,external

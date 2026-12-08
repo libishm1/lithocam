@@ -212,6 +212,16 @@ def _check_value(field: str, v):
         except ValueError as e:
             raise ControllerError("module_naming: {}".format(e)) from None
         return str(v)
+    if field == "source":      # round 8: a page limit source the user enters is a citation (pagebundle.citation)
+        v = v if isinstance(v, dict) else str(v or "").strip()      # round 9: a mapping citation stays a mapping
+        if v:
+            from .studio import pagebundle
+            try:
+                v = pagebundle.citation(v)
+            except ValueError as e:
+                raise ControllerError("source: " + str(e).replace("not posted: limit_source", "the source", 1)) \
+                    from None
+        return v
     return str(v or "")
 
 
@@ -219,6 +229,18 @@ def signature(p: Dict[str, object]) -> str:
     """What a dry run tests: the limits, the naming and (KRL) the controller generation, as text."""
     s = "max_lines={};max_bytes={};naming={}".format(p.get("max_lines"), p.get("max_bytes"), p.get("module_naming"))
     return s + ";generation={}".format(p["generation"]) if p.get("generation") else s
+
+
+def shipped_limits(p: Dict[str, object]) -> Tuple[Optional[int], Optional[int]]:
+    """(max_lines, max_bytes) of the shipped suggestion the profile's suggestion_source names."""
+    d = default_profile(str(p["robot"]), str(p["dialect"]), p.get("generation"), "x")
+    return d.get("max_lines"), d.get("max_bytes")
+
+
+def _above_shipped(p: Dict[str, object], lim: Dict[str, object]) -> bool:
+    sml, smb = shipped_limits(p)
+    ml, mb = lim.get("max_lines"), lim.get("max_bytes")
+    return (not ml) or sml is None or int(ml) > int(sml) or (bool(mb) and (smb is None or int(mb) > int(smb)))
 
 
 def change(p: Dict[str, object], changes: Dict[str, object], *, allow_change_limits: bool, note: str = "",
@@ -234,6 +256,14 @@ def change(p: Dict[str, object], changes: Dict[str, object], *, allow_change_lim
     q = copy.deepcopy(p)
     date = date or today()
     diffs = []
+    changes = dict(changes)
+    if "source" not in changes and str(q.get("source") or "") == str(q.get("suggestion_source") or "") and \
+            q.get("source") and _above_shipped(q, {k: _check_value(k, changes.get(k, q.get(k)))
+                                                   for k in ("max_lines", "max_bytes")}):
+        # round 9 (audit paged_round8_audit.md: max_lines 5000 kept the shipped "MAX_LINES_X_PROG = 1400" source): a
+        # limit above the shipped one, without a new citation, has no source; paging refuses until one is entered.
+        # A smaller limit stays within the shipped source (pagebundle.limit_source says so)
+        changes = dict({"source": ""}, **changes)
     for k, v in changes.items():
         v = _check_value(k, v)
         if v != q.get(k):
@@ -326,6 +356,9 @@ def options(p: Dict[str, object], dialect: str) -> Dict[str, object]:
         return {}
     o: Dict[str, object] = {"part_name": p.get("module_naming") or DEFAULT_NAMING,
                             "limit_note": "controller profile: " + confidence(p)}
+    src = str(p.get("source") or "").strip()
+    if src and src != str(p.get("suggestion_source") or "").strip():      # round 9: every paged text says so,
+        o["limit_note"] += "; USER-CITED PAGE LIMIT: {}, verify on the controller".format(src)  # with or without a path
     if dialect == "krl" and p.get("generation"):
         o["krl_generation"] = p["generation"]
     ml = p.get("max_lines")
@@ -407,6 +440,8 @@ def load_file(path) -> Dict[str, object]:
     d.setdefault("note", "")
     d.setdefault("source", "")
     d.setdefault("suggestion_source", "")
+    if d["source"] and d["source"] != d["suggestion_source"]:      # round 9: an imported user source is a citation
+        d["source"] = _check_value("source", d["source"])
     if d["dialect"] == "krl":
         g = d.get("generation")
         d["generation"] = normalise_generation(g, str(d["robot"]), "krl") if g else None
@@ -502,7 +537,19 @@ def resolve(station, dialect: str, user_options: Dict[str, object], production: 
     """(post.write options from the profile, header lines) for a post. Options the caller passed (max_lines,
     max_bytes, part_name) override the profile for this post and the header says so; the profile state is then
     not stated. A production post of an edited profile without a recorded dry run raises ControllerError unless
-    allow_unverified. production=False (the dry run itself): no header, no acknowledgement."""
+    allow_unverified. production=False (the dry run itself): no header, no acknowledgement. FANUC TP posts one file:
+    a station profile with max_lines, max_bytes or a part naming (module_naming other than the default, part_name)
+    set is refused, never ignored (audit 2026-12-06)."""
+    if dialect == "fanuc":
+        p = of_station(station)
+        lim = ["{} {}".format(k, p[k]) for k in ("max_lines", "max_bytes", "part_name") if p.get(k)]
+        if p.get("module_naming") and p["module_naming"] != DEFAULT_NAMING:
+            lim.append("module_naming {}".format(p["module_naming"]))
+        if lim:
+            raise ControllerError("the station's controller profile sets {} and lithocam posts a FANUC TP program as "
+                                  "one file (paging is refused: no FANUC line limit is published). Clear the limit "
+                                  "and the naming (Session.restore_controller(), or set_controller with max_lines=None, "
+                                  "max_bytes=None and the default module_naming)".format(", ".join(lim)))
     if not uses_limits(dialect):
         return {}, []
     over = [k for k in ("max_lines", "max_bytes", "part_name") if k in user_options]

@@ -101,11 +101,78 @@ class TableChain:
         return np.linalg.inv(self.part_frame(e1)) @ np.asarray(T_base, dtype=float)
 
 
+def ext_axes(backend):
+    """(the number of external axes of the scene `backend` checks, None), or (None, the reason its checks are refused).
+    Positioner fix 10: the cell that runs the check decides (backend.cell.ext_joints, a list): a TesseractBackend around
+    a cell with a table, or a cell given an axis after its backend was made, has axes whatever cached wrapper flags say.
+    The flags (table_axis, positioner_axes) count only when there is no such cell. They are refused when they are not a
+    flag and a count, when they disagree with each other (a table axis and positioner axes), or when they disagree with
+    the cell: the backend's own dispatch would then check another scene than the cell holds.
+    Positioner fix 12: a backend with no cell that states its scene itself (scene_axes(), e.g.
+    planning.checkers.CheckerBackend from the checker it wraps) answers for itself."""
+    sa = getattr(backend, "scene_axes", None)
+    if callable(sa):
+        n, why = sa()
+        if why:
+            return None, why
+        if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 0:
+            return None, "the backend states {!r} axes, not a count: refused".format(n)
+        return int(n), None
+    flags = None
+    if hasattr(backend, "table_axis") or hasattr(backend, "positioner_axes"):
+        t, p = getattr(backend, "table_axis", False), getattr(backend, "positioner_axes", 0)
+        if (not isinstance(t, (bool, np.bool_)) or isinstance(p, (bool, np.bool_))
+                or not isinstance(p, (int, np.integer)) or p < 0):
+            return None, "the backend's axis flags (table_axis {!r}, positioner_axes {!r}) are not a flag and a " \
+                         "count: refused".format(t, p)
+        if t and p:
+            return None, "the backend's flags state a table axis and {} positioner axes: refused".format(int(p))
+        flags = int(p) if p else int(bool(t))
+    cell = getattr(backend, "cell", None)
+    joints = getattr(cell, "ext_joints", None) if cell is not None else None
+    if isinstance(joints, (list, tuple)):
+        if flags is not None and flags != len(joints):
+            return None, "the cell has {} external joints {} but the backend's flags (table_axis, positioner_axes) " \
+                         "state {}: its checks would answer for another scene, refused".format(len(joints), list(joints),
+                                                                                              flags)
+        return len(joints), None
+    return (0 if flags is None else flags), None
+
+
+def _axes_refused(backend, why: str, n: Optional[int] = None):
+    """A check refused by ext_axes: the reason in the cell's last_refusal (else the backend's), every answer True."""
+    f = getattr(getattr(backend, "cell", None), "_refuse", None)
+    if callable(f):
+        f(why, 1 if n is None else n)
+    else:
+        try:
+            backend.last_refusal = why
+        except (AttributeError, TypeError):
+            pass
+    return True if n is None else np.ones(n, bool)
+
+
 def collides(backend, q, e1=None) -> bool:
-    """backend.in_collision with the table angle when the backend models the table as a joint."""
-    if e1 is not None and getattr(backend, "table_axis", False):
+    """backend.in_collision with the axis values when the cell that runs the check has external axes (ext_axes); a
+    backend with none is asked without them (the present scene counts)."""
+    n, why = ext_axes(backend)
+    if why:
+        return _axes_refused(backend, why)
+    if e1 is not None and n:
         return bool(backend.in_collision(q, e1))
     return bool(backend.in_collision(q))
+
+
+def collides_swept(backend, qa, qb, ea=None, eb=None) -> bool:
+    """backend.in_collision_swept with the axis values when the cell that runs the check has external axes (a table
+    joint or a positioner's E1/E2; ext_axes), as collides(). A backend with no external axis refuses any axis value
+    (positioner fix 9), so it is asked without them: its part stays where place_part put it."""
+    n, why = ext_axes(backend)
+    if why:
+        return _axes_refused(backend, why)
+    if n:
+        return bool(backend.in_collision_swept(qa, qb, ea, eb))
+    return bool(backend.in_collision_swept(qa, qb))
 
 
 def collides_many(backend, Q, E=None) -> np.ndarray:
@@ -114,11 +181,15 @@ def collides_many(backend, Q, E=None) -> np.ndarray:
     chunks; a GPU backend can implement it, SP4) with the same answers per row, else collides() row by row. The
     angles are passed exactly where collides() passes them (a backend with the table as a joint)."""
     Q = np.ascontiguousarray(Q, dtype=float)
-    if E is not None and not getattr(backend, "table_axis", False):
+    ne, why = ext_axes(backend)                         # the cell that runs the check decides (positioner fix 10)
+    if why:
+        return _axes_refused(backend, why, len(Q) if Q.ndim else 1)
+    if E is not None and not ne:
         E = None                                        # collides() ignores the angle there: the present one counts
     many = getattr(backend, "in_collision_many", None)
-    if many is None or not len(Q):
-        return np.array([collides(backend, q, None if E is None else float(E[k])) for k, q in enumerate(Q)], bool)
+    if many is None or not len(Q):                      # one angle per row, or one (E1, E2) pair per row
+        return np.array([collides(backend, q, None if E is None else (float(E[k]) if ne == 1 else E[k]))
+                         for k, q in enumerate(Q)], bool)
     # no safe-ball certificates (certify=False): each row is in_collision's own logic (pose cache, field proof,
     # Tesseract), with the field proofs of all rows in one call. Measured on the relief ladder (DESIGN.md of
     # speed3b): certificates cost a nearest-distance query per proven pose and saved less than that on ladder paths
@@ -255,13 +326,31 @@ class TesseractBackend:
             return Q[keep], I[keep]
         return layer
 
+    def _ext_of(self, e):
+        """Positioner fix 12: (the cell's axis values for e, None) or (None, reason): one value per external joint
+        (linkplan.cell_ext: an (E1, E2) pair on a two-axis positioner, never wrapped as [pair]); on a cell with no
+        external joint a value is passed as [e] and the cell refuses it (positioner fix 9)."""
+        if e is None:
+            return None, None
+        if not list(getattr(self.cell, "ext_joints", None) or []):
+            return [e], None
+        from ..linkplan import cell_ext
+        return cell_ext(self.cell, e)
+
     def in_collision(self, q, e1=None) -> bool:
-        return self.cell.in_collision(q) if e1 is None else self.cell.in_collision(q, ext=[e1])
+        ext, why = self._ext_of(e1)
+        if why:
+            self.cell._refuse(why)
+            return True
+        return self.cell.in_collision(q) if e1 is None else self.cell.in_collision(q, ext=ext)
 
     def in_collision_swept(self, qa, qb, ea=None, eb=None) -> bool:
         """Contact anywhere on the motion qa -> qb (continuous collision check of the cell, robot.Cell)."""
-        return self.cell.in_collision_swept(qa, qb, ext_a=None if ea is None else [ea],
-                                            ext_b=None if eb is None else [eb])
+        (ext_a, why), (ext_b, why_b) = self._ext_of(ea), self._ext_of(eb)
+        if why or why_b:
+            self.cell._refuse(why or why_b)
+            return True
+        return self.cell.in_collision_swept(qa, qb, ext_a=ext_a, ext_b=ext_b)
 
 
 CUTTER_LINKS = ("cutter_body", "cutter_tip")   # CellBackend.set_cutter: rigid bodies, cutting part
@@ -309,6 +398,25 @@ def _attach_solids(cell, link: str, B_mm: np.ndarray, solids) -> None:
     cell._mgr = None
 
 
+class PartFileMissing(FileNotFoundError, RuntimeError):     # RuntimeError: the certs side's type (merge)
+    """The station's part cannot be loaded as collision geometry (file missing, empty, or a format the backend does not
+    read). Tesseract would build the cell without the part and every check would pass it by, so no plan is made.
+    code PART_FILE_MISSING; place = the station field to fix (a problems_ui.Fix place)."""
+    code = "PART_FILE_MISSING"
+    place = ("station", {"name": "part_path"})
+
+    def __init__(self, path, why: str = "is missing"):
+        super().__init__("not planned: the part file {} {} (no collision geometry); the collision check needs the part".format(
+            path, why))
+        self.path = str(path)
+
+
+class PartFormatRefused(PartFileMissing, ValueError):
+    """PartFileMissing for a part file in a format the collision backend does not read (not an STL or a relief .npz):
+    the cell would hold no part and answer clear through the stone (certs audit of 2026-12-06 round 8). Also a
+    ValueError, as the certs side raised it."""
+
+
 class CellBackend(TesseractBackend):
     """A Tesseract cell set up for one station: the spindle stack on tool0 (collision geometry; the cutter itself is
     not, it is meant to touch the stone), the part from its STL, and the turntable. Needs tesseract-robotics.
@@ -321,12 +429,18 @@ class CellBackend(TesseractBackend):
     table_axis = False
 
     def __init__(self, robot_name: str, cells_dir, spindle=None, part_stl: str = "", work=None,
-                 turntable=None, part_convex: bool = False, prefilter: bool = True):
-        """part_convex: part_stl is a file of convex pieces (one hull per mesh in it, e.g. relief_collision_tiles
+                 turntable=None, part_convex: bool = False, prefilter: bool = True, positioner=None):
+        """positioner: the station's two-axis positioner {"model", "pose", "driven": "e1e2"} (lithocam.positioner): E1
+        tilt and E2 turn are two revolute joints (robot.Cell.add_positioner) and the part hangs on the turn link, its
+        frame origin at the faceplate centre, z along the plate normal (`positioner_axes` is 2, in_collision takes
+        (e1, e2) in radians). None = the one-axis paths below, unchanged. part_convex: part_stl is a file of convex pieces (one hull per mesh in it, e.g. relief_collision_tiles
         written as OBJ objects), not one triangle mesh. prefilter: use the distance-field prefilter for such a part
         (lithocam.collfield; station setting collision_part.prefilter, default on; LITHOCAM_COLLISION_FIELD=0 turns
         it off everywhere)."""
+        import os
         from lithocam.robot import Cell
+        if part_stl and not os.path.isfile(str(part_stl)):
+            raise PartFileMissing(part_stl)
         cell = Cell(robot_name, cells_dir=cells_dir)
         add_part = cell.add_convex_obstacle if part_convex else cell.add_mesh_obstacle
         super().__init__(cell)
@@ -352,6 +466,25 @@ class CellBackend(TesseractBackend):
             # (lithocam.collfield, docs/COLLISION.md; LITHOCAM_COLLISION_FIELD=0 turns it off)
             from .. import collfield
             collfield.attach(cell, "part")
+        self.positioner_axes = 0
+        self.e12 = (0.0, 0.0)
+        if positioner:
+            from lithocam import positioner as pz
+            desc = pz.load(positioner["model"])
+            fixed = positioner.get("fixed_tilt_deg")      # set by positioner_plan.effective_station: E1 fixed, E2 is the table axis
+            # positioner fix 7: energy_supply true or false only (0 never picks the wider range), never bool()-cast
+            info = cell.add_positioner(desc, positioner.get("pose"),
+                                       energy_supply=pz.energy_supply_flag(positioner.get("energy_supply", True)),
+                                       fixed_tilt_deg=fixed)
+            if part_stl:
+                add_part("part", part_stl, 1e-3, tuple(info["faceplate_m"][:3, 3]), 0.0, parent=info["turn_link"])
+                cell.allow_collision("part", info["turn_link"], "stands on the faceplate")
+            self.positioner_info = info
+            if fixed is not None:                   # a turntable-like E2: the one-axis paths below drive it
+                self.table_axis = True
+                return
+            self.positioner_axes = 2
+            return
         if turntable and str(turntable.get("driven", "operator")) == "e1":
             from .program import table_settings
             ts = table_settings(turntable)
@@ -373,24 +506,175 @@ class CellBackend(TesseractBackend):
             o = self.work[:3, 3]
             cell.add_box_obstacle("turntable", (d, d, h), (o[0], o[1], o[2] - h / 2 - 0.002))
 
+    def _ext(self, e):
+        """(values, None) of a check's external axes: the positioner's (E1, E2) pair (e None = the pair held, e12), or the
+        table angle; (None, reason) when the pair is not two finite real numbers (positioner.real_check, never cast)."""
+        if self.positioner_axes:
+            from .. import positioner as pz
+            a, why = pz.real_check(self.e12 if e is None else e,
+                                   "the held E1/E2 pair (e12)" if e is None else "the E1/E2 pair", (2,))
+            return (None, why) if why else (list(a), None)
+        return [self.e1 if e is None else e], None
+
+    @staticmethod
+    def _no_axes(*named, batch: bool = False) -> Optional[str]:
+        """Positioner fix 9: on a backend with no external axis (no table joint, no positioner) every axis value must be
+        None or an empty array of real numbers; the reason a value is refused, else None. A value given anyway is
+        refused, never dropped: a missing table or positioner joint would otherwise answer for a stationary scene.
+        Positioner fix 10: the empty array has at most one axis for a single check and two for a batch (rows), as the
+        cell takes (robot.Cell._single_problem, robot._ext_rows)."""
+        from .. import positioner as pz
+        most = 2 if batch else 1
+        for e, name in named:
+            if e is None:
+                continue
+            a, why = pz.real_check(e, name, finite=False)
+            if why:
+                return why
+            if a.size:
+                return "{} {} is given, but the cell has no external axis: refused, never dropped".format(name, a.tolist())
+            if a.ndim > most:
+                return "{} has shape {}, more than {} axis for {}: refused".format(
+                    name, a.shape, most, "a batch" if batch else "one check")
+        return None
+
+    def _refused(self, why: str, n: Optional[int] = None):
+        """A check refused before the cell sees it: the reason in cell.last_refusal, every answer True (never clear)."""
+        self.cell._refuse(why, 1 if n is None else n)
+        return True if n is None else np.ones(n, bool)
+
+    def _scene_problem(self) -> Optional[str]:
+        """Positioner fix 11: this backend dispatches on its own flags (table_axis, positioner_axes); when they no
+        longer match the cell's external joints (an axis added to the cell later, a flag set by hand) every check is
+        refused with the reason (ext_axes), never answered for another scene."""
+        return ext_axes(self)[1]
+
     def in_collision(self, q, e1=None) -> bool:
+        why = self._scene_problem()
+        if why:
+            return self._refused(why)
+        if self.positioner_axes:
+            ext, why = self._ext(e1)
+            return self._refused(why) if why else self.cell.in_collision(q, ext=ext)
         if self.table_axis:
             return self.cell.in_collision(q, ext=[self.e1 if e1 is None else e1])
-        return self.cell.in_collision(q)
+        why = self._no_axes((e1, "e1"))
+        return self._refused(why) if why else self.cell.in_collision(q)
 
     def in_collision_swept(self, qa, qb, ea=None, eb=None) -> bool:
+        why = self._scene_problem()
+        if why:
+            return self._refused(why)
+        if self.positioner_axes:
+            ext_a, why = self._ext(ea)
+            ext_b, why_b = self._ext(eb)
+            if why or why_b:
+                return self._refused(why or why_b)
+            return self.cell.in_collision_swept(qa, qb, ext_a=ext_a, ext_b=ext_b)
         if self.table_axis:
             return self.cell.in_collision_swept(qa, qb, ext_a=[self.e1 if ea is None else ea],
                                                 ext_b=[self.e1 if eb is None else eb])
-        return self.cell.in_collision_swept(qa, qb)
+        why = self._no_axes((ea, "ea"), (eb, "eb"))
+        return self._refused(why) if why else self.cell.in_collision_swept(qa, qb)
+
+    @property
+    def in_collision_swept_many(self):
+        """Batched swept check, only with LITHOCAM_GPU_SWEPT=1 (lithocam.gpu.swept): without it the attribute does not
+        exist, so callers keep their serial path unchanged."""
+        from ..gpu import swept
+        if not swept.enabled():
+            raise AttributeError("in_collision_swept_many")
+        return self._swept_many
+
+    def _rows2(self, e, n):
+        """((n, 2) E1/E2 rows, None): None = the pair held (e12), one (E1, E2) pair = that pair on every row, else one pair
+        per row, shape (n, 2) exactly. (None, reason) for values that are not finite real numbers (positioner.real_check,
+        never cast) or another shape (never reshaped)."""
+        from .. import positioner as pz
+        if e is None:
+            a, why = pz.real_check(self.e12, "the held E1/E2 pair (e12)", (2,))
+            return (None, why) if why else (np.tile(a, (n, 1)), None)
+        E, why = pz.real_check(e, "the E1/E2 rows", finite=False)
+        if why:
+            return None, why
+        if E.shape == (2,):
+            return np.tile(E, (n, 1)), None
+        if E.shape != (n, 2):
+            return None, "the E1/E2 rows have shape {}, not one (E1, E2) pair or ({}, 2)".format(E.shape, n)
+        return E, None
+
+    def _rows1(self, e, n):
+        """((n, 1) table-angle rows, None): None = the angle held (e1), one angle = that angle on every row, else one per
+        row ((n,) or (n, 1)). (None, reason) as _rows2."""
+        from .. import positioner as pz
+        if e is None:
+            a, why = pz.real_check(self.e1, "the held table angle (e1)", ())
+            return (None, why) if why else (np.full((n, 1), float(a)), None)
+        E, why = pz.real_check(e, "the table-angle rows", finite=False)
+        if why:
+            return None, why
+        if E.shape in ((), (1,)):
+            return np.full((n, 1), float(E.reshape(-1)[0])), None
+        if E.shape not in ((n,), (n, 1)):
+            return None, "the table-angle rows have shape {}, not one angle or {} angles".format(E.shape, n)
+        return E.reshape(n, 1), None
+
+    def _batch(self, Q, name):
+        """(checked joint array, row count, None) or (None, None, reason): positioner.real_check before any cast, then the
+        shape (robot._joint_rows: rows of one value per arm joint, never reshaped), both before any axis value is looked
+        at (positioner fix 9: a scalar Q has no rows whatever the axis values; the caller's _refused_rows raises)."""
+        from .. import positioner as pz
+        from ..robot import _joint_rows
+        Qa, why = pz.real_check(Q, name, finite=False)
+        if why:
+            return None, None, why
+        rows, why = _joint_rows(Qa, len(self.cell.joint_names), name)
+        if why:
+            return None, None, why
+        return Qa, len(rows), None
+
+    def _refused_rows(self, Q, why):
+        from ..robot import _refused_batch
+        self.cell.last_refusal = why
+        return _refused_batch(Q, why)
+
+    def _swept_many(self, A, B, ea=None, eb=None):
+        A_, n, why = self._batch(A, "the joint rows A")
+        if why:
+            return self._refused_rows(A, why)
+        why = self._scene_problem()
+        if why:
+            return self._refused(why, n)
+        if self.positioner_axes:                        # two external axes: E1, E2 per row (n, 2), default = the pair held
+            EA, why = self._rows2(ea, n)
+            EB, why_b = self._rows2(eb, n)
+        elif not self.table_axis:
+            why = self._no_axes((ea, "ea"), (eb, "eb"), batch=True)
+            return self._refused(why, n) if why else self.cell.in_collision_swept_many(A_, B)
+        else:
+            EA, why = self._rows1(ea, n)
+            EB, why_b = self._rows1(eb, n)
+        if why or why_b:
+            return self._refused(why or why_b, n)
+        return self.cell.in_collision_swept_many(A_, B, ext_a=EA, ext_b=EB)
 
     def in_collision_many(self, Q, e1=None, certify: bool = True):
-        """in_collision of every row of Q (bool array, same answers), batched (robot.Cell.in_collision_many)."""
-        Q = np.asarray(Q, dtype=float)
-        if self.table_axis:
-            e = np.full(len(Q), self.e1) if e1 is None else np.broadcast_to(np.asarray(e1, float), (len(Q),))
-            return self.cell.in_collision_many(Q, ext=e.reshape(-1, 1), certify=certify)
-        return self.cell.in_collision_many(Q, certify=certify)
+        """in_collision of every row of Q (bool array, same answers), batched (robot.Cell.in_collision_many). Joint and
+        axis values that are not finite real numbers (positioner.real_check, never cast) or not one per row refuse every
+        row (True), the reason in cell.last_refusal."""
+        Q_, n, why = self._batch(Q, "the joint rows")
+        if why:
+            return self._refused_rows(Q, why)
+        why = self._scene_problem()
+        if why:
+            return self._refused(why, n)
+        if self.positioner_axes or self.table_axis:
+            E, why = self._rows2(e1, n) if self.positioner_axes else self._rows1(e1, n)
+            if why:
+                return self._refused(why, n)
+            return self.cell.in_collision_many(Q_, ext=E, certify=certify)
+        why = self._no_axes((e1, "e1"), batch=True)
+        return self._refused(why, n) if why else self.cell.in_collision_many(Q_, certify=certify)
 
     def set_tool_mode(self, mode: str):
         """'wire': the bow collides, the spindle does not; 'spindle': the other way round. Setting the mode it
@@ -416,6 +700,10 @@ class CellBackend(TesseractBackend):
         data cannot give (missing lengths are never invented)."""
         from . import spindles
         self._cutter_state = cutter_state_of(tool, extension_mm, extension, tool_length_override)
+        self._cutter_args = (tool, float(extension_mm or 0.0), list(extension or ()), bool(tool_length_override))
+        if tool is not None:
+            self._mounted_cutters().setdefault(str(getattr(tool, "id", "")), {})[self._cutter_state] = \
+                self._cutter_args
         if tool is None or self.spindle is None:
             body = spindles.CutterBodies()
         elif tool_length_override:
@@ -461,6 +749,51 @@ class CellBackend(TesseractBackend):
         self.cell._mgr = None
         return list(body.notes)
 
+    # ------------------------------------------------ the scene each tool was planned with (studio.enclosure checks)
+    def _mounted_cutters(self) -> dict:
+        if getattr(self, "_cutters_by_tool", None) is None:
+            self._cutters_by_tool = {}
+        return self._cutters_by_tool
+
+    def note_tool_mode(self, tool_id, mode: str):
+        """Record the collision mode ("wire" or "spindle") the expansion set for tool `tool_id` (program.mount)."""
+        if getattr(self, "_modes_by_tool", None) is None:
+            self._modes_by_tool = {}
+        self._modes_by_tool.setdefault(str(tool_id), set()).add(str(mode))
+
+    def tool_scene(self, tool_id):
+        """(mode or None, set_cutter arguments or None) the expansion planned tool `tool_id` with (the mode from
+        note_tool_mode, the cutter from set_cutter, each recorded on its own); None when it recorded neither for it;
+        False when it recorded more than one mode or cutter for the same id (the later checks cannot tell which;
+        they refuse, never guess). Until 2026-12-07 a cutter without a noted mode gave None."""
+        modes = (getattr(self, "_modes_by_tool", None) or {}).get(str(tool_id)) or set()
+        cut = self._mounted_cutters().get(str(tool_id)) or {}
+        if not modes and not cut:
+            return None
+        if len(modes) > 1 or len(cut) > 1:
+            return False
+        return (next(iter(modes)) if modes else None), (next(iter(cut.values())) if cut else None)
+
+    def reset_tool_scenes(self):
+        """Forget the recorded scenes (program._expand at its start: a backend reused by a later expansion records
+        that expansion's tools only)."""
+        self._modes_by_tool = {}
+        self._cutters_by_tool = {}
+
+    def scene_now(self):
+        """(mode, set_cutter arguments or None) of the cell now (to restore it after a check)."""
+        return getattr(self, "_tool_mode", None), getattr(self, "_cutter_args", None)
+
+    def set_scene(self, scene):
+        """Put a scene_now back: the collision mode (None: as it is), then the cutter (None: no cutter)."""
+        mode, args = scene
+        if mode is not None:
+            self.set_tool_mode(mode)
+        if args is not None:
+            self.set_cutter(*args)
+        else:
+            self.set_cutter(None)
+
     def holds_cutter_body(self) -> bool:
         """True when the cell holds the mounted cutter's rigid bodies (shank above the flutes, holder, extension):
         they are then checked here against everything, the part included (statue_ops.CutterGuard leaves them to
@@ -494,7 +827,15 @@ class CellBackend(TesseractBackend):
                 "only".format(part))
 
     def place_part(self, work, yaw: float):
-        """Turn the part obstacle with the turntable (with the table as a joint: set its angle)."""
+        """Turn the part obstacle with the turntable (with the table as a joint: set its angle). Positioner fix 11: on a
+        two-axis positioner the part rides on the turn link and its pose is the (E1, E2) pair, never a table yaw: refused
+        (ValueError), as on a backend whose flags no longer match its cell (_scene_problem); moving part_joint there
+        would put the part off the faceplate."""
+        why = self._scene_problem()
+        if why is None and self.positioner_axes:
+            why = "place_part on a two-axis positioner: the part rides on the turn link, its pose is the (E1, E2) pair"
+        if why:
+            raise ValueError("place_part refused: " + why)
         if self.table_axis:
             self.e1 = float(yaw)
             return
@@ -512,6 +853,9 @@ class CellBackend(TesseractBackend):
         self._placed = T
         self.cell.env.applyCommand(ChangeJointOriginCommand("part_joint", _iso(T)))
         self.cell._mgr = None
+        # a fixture riding on the part turned with it: the base is checked against it at this angle (fail closed)
+        from .. import cellscene
+        cellscene.recheck(self)
 
 
 RELIEF_TILE_MM = 10.0     # a height-field part is cut into convex tiles about this wide (collision geometry)
@@ -682,12 +1026,13 @@ _PIECES_MEMO: dict = {}
 
 def part_collision_pieces(stl_path, cell_mm: float = MESH_PIECE_MM, max_pieces: int = MESH_PIECES_MAX,
                           max_points: int = MESH_PIECE_POINTS_MAX):
-    """mesh_collision_pieces of an STL part (welded), memoised per file (path, size, mtime) and budget."""
+    """mesh_collision_pieces of an STL part (welded), memoised per file (path and bytes, SHA-256) and budget."""
     import os
     from pathlib import Path
+    from .statue_ops import file_sha256
     p = Path(stl_path)
-    st = os.stat(p)
-    k = (str(p.resolve()), st.st_size, st.st_mtime_ns, float(cell_mm), int(max_pieces), int(max_points))
+    os.stat(p)                                                  # a missing file raises here, as before
+    k = (str(p.resolve()), file_sha256(str(p)), float(cell_mm), int(max_pieces), int(max_points))
     if k not in _PIECES_MEMO:
         from .. import statue as S
         from . import cam
@@ -753,8 +1098,10 @@ def resolve_backend(backend):
     return backend.get() if isinstance(backend, DeferredBackend) else backend
 
 
-def make_backend(station, cells_dir):
-    """CellBackend when tesseract-robotics imports, else None (the caller falls back to NumpyBackend). The part is
+def make_backend(station, cells_dir, two_axis: bool = False):
+    """CellBackend when tesseract-robotics imports, else None (the caller falls back to NumpyBackend). two_axis: on a
+    positioner station, both E1 and E2 are joints of the cell and the part hangs on the turn link (the reorientation
+    moves between setups, positioner_plan.expand_per_setup); otherwise E1 is held at the station's tilt. The part is
     a collision obstacle: an STL as it is, a height-field .npz (a relief) as the convex tiles of
     relief_collision_tiles, an STL with station.collision_part {"mode": "pieces"} (keys cell_mm, max_pieces,
     max_points) as the conservative voxel-cell hulls of mesh_collision_pieces (backend.part_pieces reports them).
@@ -765,16 +1112,32 @@ def make_backend(station, cells_dir):
         import tesseract_robotics  # noqa: F401
     except ImportError:
         return None
-    be = _make_cell_backend(station, cells_dir)
+    be = _make_cell_backend(station, cells_dir, two_axis)
     if getattr(station, "end_effector", ""):
         from lithocam import endeffector
         endeffector.apply_to_backend(be, endeffector.load(station.end_effector))
     return be
 
 
-def _make_cell_backend(station, cells_dir):
+def _make_cell_backend(station, cells_dir, two_axis: bool = False):
     """make_backend's CellBackend for the station's part (see there)."""
+    if getattr(station, "positioner", None):
+        if two_axis:                     # E1 and E2 free: no fixed tilt, no turntable derived from it
+            import dataclasses
+            station = dataclasses.replace(station, positioner={
+                k: v for k, v in station.positioner.items() if k not in ("fixed_tilt_deg", "setup_tilts")})
+        else:
+            from .positioner_plan import effective_station
+            station = effective_station(station)
+    import os
     path = str(station.part_path or "")
+    if path and not os.path.isfile(path):              # Tesseract would load an empty part: refused, never planned bare
+        raise PartFileMissing(path)
+    if path and not path.lower().endswith((".stl", ".npz")):
+        # any other file was dropped here: a cell with no part, which answers clear through the stone (audit of
+        # 2026-12-06 round 8)
+        raise PartFormatRefused(path, "is not an STL or a relief .npz height field, so the collision backend cannot "
+                                      "load it")
     cp = dict(getattr(station, "collision_part", None) or {})
     pre = prefilter_setting(station)
     if path.lower().endswith(".npz"):
@@ -784,7 +1147,8 @@ def _make_cell_backend(station, cells_dir):
             obj = str(Path(d) / "relief_tiles.obj")
             _write_pieces_obj(obj, relief_collision_tiles(path))
             return CellBackend(station.robot, cells_dir, station.spindle_model(), obj, station.work_frame(),
-                               station.turntable, part_convex=True, prefilter=pre)
+                               station.turntable, part_convex=True, prefilter=pre,
+                               positioner=getattr(station, "positioner", None))
     stl = path if path.lower().endswith(".stl") else ""
     if stl and str(cp.get("mode", "mesh")) == "pieces":
         import tempfile
@@ -796,11 +1160,12 @@ def _make_cell_backend(station, cells_dir):
             obj = str(Path(d) / "part_pieces.obj")
             _write_pieces_obj(obj, pieces)
             be = CellBackend(station.robot, cells_dir, station.spindle_model(), obj, station.work_frame(),
-                             station.turntable, part_convex=True, prefilter=pre)
+                             station.turntable, part_convex=True, prefilter=pre,
+                               positioner=getattr(station, "positioner", None))
         be.part_pieces = info
         return be
     return CellBackend(station.robot, cells_dir, station.spindle_model(), stl, station.work_frame(),
-                       station.turntable, prefilter=pre)
+                       station.turntable, prefilter=pre, positioner=getattr(station, "positioner", None))
 
 
 def prefilter_setting(station) -> bool:
@@ -835,6 +1200,17 @@ def ladder(rungs: Sequence[Sequence[np.ndarray]], backend, seed: Optional[Sequen
            max_step: float = math.radians(25), check_collision: bool = True, ext=None, ext_seed=None,
            ext_max_step: float = math.inf, ext_weight: float = 1.0, node_cost=None, _resume: bool = True,
            branches=None) -> LadderResult:
+    """_ladder_solve through the piece store (studio.reuse, W4) when reuse is on and the piece has a complete key."""
+    from . import reuse
+    return reuse.ladder_call(lambda: _ladder_solve(rungs, backend, seed, max_step, check_collision, ext, ext_seed,
+                                                   ext_max_step, ext_weight, node_cost, _resume, branches),
+                             rungs, backend, seed, max_step, check_collision, ext, ext_seed, ext_max_step,
+                             ext_weight, node_cost, branches)
+
+
+def _ladder_solve(rungs, backend, seed=None, max_step=math.radians(25), check_collision=True, ext=None,
+                  ext_seed=None, ext_max_step=math.inf, ext_weight=1.0, node_cost=None, _resume=True,
+                  branches=None) -> LadderResult:
     """rungs[k] = candidate tool0 poses (4x4) of path point k. Returns the least-motion joint path.
 
     `branches`: only nodes of these closed-form IK branch codes (studio.analytic_ik, 0..7); None = every branch.

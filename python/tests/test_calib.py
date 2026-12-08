@@ -196,11 +196,39 @@ def test_work_frame_from_probed_stock_corners_pairs_icp_and_three():
     W = np.eye(4)
     W[:3, :3], W[:3, 3] = rot(-12, 1, -0.5), [720.0, -60.0, 15.0]
     probed = corners @ W[:3, :3].T + W[:3, 3] + noise(rng, 8, 0.05)
-    for method, nominal, meas in (("pairs", corners, probed), ("icp", corners, probed[::-1])):
-        f = calib.work_frame_from_points(nominal, meas, method)
-        assert np.allclose(f.T[:3, 3], W[:3, 3], atol=0.2), method
-        assert np.degrees(np.arccos((np.trace(f.T[:3, :3].T @ W[:3, :3]) - 1) / 2)) < 0.05
-        assert f.rigid.rmse < 0.1 and abs(f.scale - 1) < 1e-3
+
+    def _angle_deg(R1, R2):
+        return float(np.degrees(np.arccos(np.clip((np.trace(R1.T @ R2) - 1) / 2, -1.0, 1.0))))
+
+    # known correspondences ("pairs"): uniquely recovers W
+    fp = calib.work_frame_from_points(corners, probed, "pairs")
+    assert np.allclose(fp.T[:3, 3], W[:3, 3], atol=0.2)
+    assert _angle_deg(fp.T[:3, :3], W[:3, :3]) < 0.05
+    assert fp.rigid.rmse < 0.1 and abs(fp.scale - 1) < 1e-3
+
+    # unlabelled 8-corner cuboid ("icp"): invariant under the 4 proper 180-deg box symmetries (V4) about its center,
+    # so ICP recovers one of those 4 exact box frames depending on floating-point tie-breaking
+    c = corners.mean(axis=0)
+    syms = []
+    for diag in ((1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1)):
+        S = np.eye(4)
+        S[:3, :3] = np.diag(diag)
+        S[:3, 3] = c - S[:3, :3] @ c
+        syms.append(W @ S)
+    fi = calib.work_frame_from_points(corners, probed[::-1], "icp")
+    best = min(syms, key=lambda M: np.linalg.norm(fi.T[:3, 3] - M[:3, 3]))
+    assert np.allclose(fi.T[:3, 3], best[:3, 3], atol=0.2)
+    assert _angle_deg(fi.T[:3, :3], best[:3, :3]) < 0.05
+    assert fi.rigid.rmse < 0.1 and abs(fi.scale - 1) < 1e-3
+
+    # with an asymmetric 9th fiducial point breaking the box symmetries, unlabelled ICP uniquely recovers W itself
+    asym = np.vstack([corners, [[100.0, 0.0, 0.0]]])
+    probed_asym = np.vstack([probed, asym[-1:] @ W[:3, :3].T + W[:3, 3] + noise(rng, 1, 0.05)])
+    fa = calib.work_frame_from_points(asym, probed_asym[::-1], "icp")
+    assert np.allclose(fa.T[:3, 3], W[:3, 3], atol=0.2)
+    assert _angle_deg(fa.T[:3, :3], W[:3, :3]) < 0.05
+    assert fa.rigid.rmse < 0.1 and abs(fa.scale - 1) < 1e-3
+
     three = probed[[0, 4, 2]]                   # origin corner, a +x corner, a +y corner (all on z = 0)
     f3 = calib.work_frame_from_points(None, three, "three")
     assert np.allclose(f3.T[:3, 3], three[0])

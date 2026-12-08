@@ -17,7 +17,7 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-from lithocam import bridgesaw as bs, discsaw as ds, slabplan as sp  # noqa: E402
+from lithocam import bridgesaw as bs, discsaw as ds, post, slabplan as sp  # noqa: E402
 from lithocam.machine import CODES, REUSED_CODES, Chain, MachineError, MachineRefused  # noqa: E402
 from test_bridgesaw import BLADE, RULES, SAW  # noqa: E402
 
@@ -624,7 +624,9 @@ def test_acceptance_the_example_slab_plans_posts_and_reads_back_twice(example):
     out = sp.post_checked(p, j["machine"])
     assert len(out.texts) == 1
     lines = out.texts[0].splitlines()
-    assert len(lines) == 438 and "PLACEHOLDER" in out.texts[0] and "Simulation only" in out.texts[0]
+    # 438 measured lines plus the alpha banner line every posted file carries (post.ALPHA_BANNER, owner 2026-12-07)
+    assert len(lines) == 439 and post.ALPHA_BANNER in lines[2]
+    assert "PLACEHOLDER" in out.texts[0] and "Simulation only" in out.texts[0]
     assert out.first.ok and out.first.matched == out.first.n == 342 and out.first.rotary_mismatch == 0
     assert out.first.max_tip_err <= 2e-3
     assert out.second.ok and out.second.lines[-1].startswith(
@@ -684,6 +686,41 @@ def test_the_picture_is_drawn_for_a_plan_and_for_a_refused_plan(example, tmp_pat
     assert data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) > 20000
     bad = plan(lay((part("top", rect(1200, 700), cutouts=(sink(300, 150, 500, 250),)), 600, 500)))
     assert not bad.ok and sp.picture(bad, tmp_path / "refused.png").stat().st_size > 5000
+
+
+def test_the_example_script_writes_no_program_after_a_failed_read_back(tmp_path, monkeypatch):
+    """Audit 2026-12-05: examples/bridge_saw_slab.py writes slab_plan.nc only when both read-backs pass. A failed
+    read-back 1 (or 2) leaves no program file, also none from an earlier run, and the exit code is 1."""
+    pytest.importorskip("manifold3d", reason=NO_MANIFOLD)
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("bridge_saw_slab_example", ROOT / "examples" / "bridge_saw_slab.py")
+    ex = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ex)
+    real = sp.post_checked
+
+    class Failed:                              # a read-back verdict that failed, the rest as measured
+        ok = False
+
+        def __init__(self, check):
+            self._check = check
+
+        def __getattr__(self, name):
+            return getattr(self._check, name)
+
+    for which in ("first", "second"):
+        def failing(*a, _which=which, **k):
+            p = real(*a, **k)
+            setattr(p, _which, Failed(getattr(p, _which)))
+            return p
+        monkeypatch.setattr(sp, "post_checked", failing)
+        out = tmp_path / which
+        out.mkdir()
+        (out / "slab_plan.nc").write_text("G0 X0 (an earlier run)\n", encoding="utf-8")
+        assert ex.main(out) == 1
+        assert not (out / "slab_plan.nc").exists(), which
+        assert "no program file is written" in (out / "slab_plan_summary.txt").read_text(encoding="utf-8")
+    monkeypatch.setattr(sp, "post_checked", real)
+    assert ex.main(tmp_path / "pass") == 0 and (tmp_path / "pass" / "slab_plan.nc").stat().st_size > 0
 
 
 # ---------------------------------------------------------------- the job file

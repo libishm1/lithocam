@@ -1,0 +1,135 @@
+{
+ "title": "Hypar saddle on a turntable, ABB IRB 6700 + v3 truss bow (wire saw)",
+ "robot": "irb6700",
+ "work_xyz": [
+  1.85,
+  0.0,
+  0.2
+ ],
+ "work_rpy": [
+  0.0,
+  0.0,
+  0.0
+ ],
+ "part_path": "../data/wire_pipeline/hypar_block.stl",
+ "stock": {
+  "xmin": -200.0,
+  "xmax": 200.0,
+  "ymin": -150.0,
+  "ymax": 150.0,
+  "zmin": 0.0,
+  "zmax": 290.0
+ },
+ "tool_library": "../data/statue_tools.csv",
+ "tool_length": 0.0,
+ "spindle": null,
+ "end_effector": "../../python/src/lithocam/endeffector/library/bow_saw_truss_v3.json",
+ "body_clearance": {
+  "wire": 25.0
+ },
+ "material": "granite",
+ "turntable": {
+  "diameter": 0.9565,
+  "height": 0.04
+ },
+ "cell_io": "default",
+ "cable_allowance": null,
+ "ruled_path": "../data/wire_pipeline/hypar_block_ruled.json",
+ "targets": [
+  {
+   "name": "park",
+   "joints": [
+    0.0,
+    -50.0,
+    25.0,
+    0.0,
+    25.0,
+    0.0
+   ],
+   "pose": [
+    [
+     1.519106491926011e-17,
+     0.0,
+     0.9999999999999999,
+     0.6091329958323826
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     -0.9999999999999999,
+     0.0,
+     1.4522751359592838e-18,
+     2.167238982343436
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "tool": ""
+  }
+ ],
+ "programs": [
+  {
+   "name": "WireCut",
+   "steps": [
+    {
+     "kind": "comment",
+     "params": {
+      "text": "EXAMPLE values: 400 x 300 x 290 mm pre-squared granite blank, 60 mm/min wire feed, v3 1210 mm truss bow | EXAMPLE wire saw values (task 3b): wire-and-bow to stock clearance 25 mm (body_clearance.wire), lead-in/out 30 mm outside the stock, approach/retract 60 mm"
+     },
+     "label": ""
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "WIRE7"
+     },
+     "label": ""
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "target": "park",
+      "speed": 40.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0
+     },
+     "label": "Turntable setup"
+    },
+    {
+     "kind": "wire_ruled",
+     "params": {
+      "tool": "WIRE7",
+      "faces": "2",
+      "feed": 60.0,
+      "max_step_deg": 30.0,
+      "lead_clearance_mm": 30.0,
+      "retract_mm": 60.0
+     },
+     "label": "Wire: hypar saddle (face 2, EXAMPLE feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "target": "park",
+      "speed": 40.0
+     },
+     "label": "Home"
+    }
+   ]
+  }
+ ]
+}

@@ -32,6 +32,10 @@ PARAMS = {
 # five dressing measurements (docs/STATUE_MILLING.md, studio.cell_limits).
 EXAMPLE_CABLE = {"wrist": {"measured_deg": 270.0, "date": "EXAMPLE, not a measurement"},
                  "table": {"measured_deg": 360.0, "date": "EXAMPLE, not a measurement"}}
+# The body clearance per rigid body class (owner's ruling of 2026-12-05: without it nothing is posted for the
+# machine). EXAMPLE values: 0 mm = contact only, the gap the planner keeps when none is entered; enter the
+# least gaps of your cell (mm per class: shank, holder, spindle, arm).
+EXAMPLE_BODY_CLEARANCE = {"shank": 0.0, "holder": 0.0, "spindle": 0.0, "arm": 0.0}
 
 
 def _bootstrap():
@@ -84,6 +88,14 @@ def main():
     try:
         s = api.Session(P["ROBOT"], material="granite", tool_library=str(repo / "examples" / "data" / "saw_tools.csv"))
         s.set_cable_allowance(EXAMPLE_CABLE)            # EXAMPLE values, see EXAMPLE_CABLE
+        # EXAMPLE link-move limits (studio.link_limits: no default; without them a machine post is refused)
+        s.station.link_limits = {"joint_speed_pct": 25.0, "max_travel_deg": 90.0,
+                                 "note": "EXAMPLE values, set for your cell"}
+        s.set_body_clearance(EXAMPLE_BODY_CLEARANCE)     # EXAMPLE values, see EXAMPLE_BODY_CLEARANCE
+        # EXAMPLE unwind pose and run-down, safe height, approach and the EXAMPLE statement of no enclosure body: the cell
+        # setup checklist gates every machine post (studio.cell_setup, owner 2026-12-06); the post says EXAMPLE VALUES
+        from lithocam.studio.link_limits import set_example_link_data
+        set_example_link_data(s.station)
         if P["ROBOT"].startswith("kr"):
             s.set_generation(P["KUKA_GENERATION"], note="ops_disc_saw PARAMS")
         s.station.spindle = "{}_saw_head".format(P["ROBOT"])       # right-angle saw head preset (example sizes)
@@ -110,7 +122,7 @@ def main():
         codes = sorted({getattr(i, "code", "") for i in r.issues if getattr(i, "severity", "") == "error"})
         if codes == ["CABLE_ALLOWANCE"]:
             try:
-                s.post("Saw")
+                s.post("Saw", sim_only=True)
             except api.ApiError as e:
                 why = str(e).splitlines()
                 if not any("cable allowance" in ln for ln in why):
@@ -123,10 +135,15 @@ def main():
             raise SystemExit("FIX: the plan breaks the cable allowance but was posted")
         if not r.ok:
             raise SystemExit("FIX: plan not OK ({}); run lc_check.py station {}".format(", ".join(codes), station))
-        text = s.post("Saw")
+        text = s.post("Saw", sim_only=True)
     except api.ApiError as e:
         raise SystemExit("FIX: " + str(e).splitlines()[0])
-    (out / "Saw.txt").write_text(text, encoding="utf-8")
+    # the one program writer: read back from disk before it is moved into place (round 7, decision 3)
+    from lithocam.studio import program as _program, progwrite
+    try:
+        progwrite.write_files([(out / "Saw.txt", text)], (out / "Saw.txt").stem)
+    except _program.PostRefused as e:
+        raise SystemExit("FIX: " + str(e).splitlines()[0])
     print("PASS ops_disc_saw: disc_cut + disc_comb on {}, {} samples, {} posted lines, {:.1f} s. Station {}".format(
         P["ROBOT"], r.samples, len(text.splitlines()), time.perf_counter() - t0, station))
 

@@ -12,6 +12,7 @@ falls back to the CPU reference when Warp or a CUDA device is missing.
 | `gpu.stock` | the LITHOCAM_GPU_STOCK switch for the stock simulations, the dispatch per tool model, the stated bounds | `studio/process.py` `cut_step` |
 | `gpu.meshdist` | point-to-mesh distance of the statue's posted coverage | `statue.MeshQuery.closest` |
 | `gpu.lscm` | the LSCM least-squares solve by float32 conjugate gradients | `conformal.py` `lscm_numpy` (the algorithm of `src/lscm.cpp`) |
+| `gpu.convexdist`, `gpu.clear` | GJK lower bound between convex shapes; the clear pre-filter of the batched contact checks (`LITHOCAM_GPU_CLEAR=1`, see below) | `robot.Cell.in_collision_many` (Tesseract, Bullet), `convexdist.gjk_cpu` (float64 twin) |
 
 Install: the `gpu` extra (`warp-lang>=1.19`). The studio environment already has Warp 1.19.0.
 
@@ -246,6 +247,249 @@ after (median, 3.0x); head resample 12.7 s to 1.8 s, occupancy 11.5 s to 1.1 s; 
 figure equal. The GPU cutting was not touched (Warp memory high 135 MB, peak draw 36.2 W, peak 52 C). Why not on the
 GPU: the CPU route keeps the bits, and the host setup left (about 3 s) is below the GPU cutting and binning (about
 4.5 s). Tests: `tests/test_speed4_host.py`.
+
+## GPU clear pre-filter for the batched contact checks (2026-12-03, dev/planner10; off by default)
+
+`gpu.convexdist` (float32 GJK with a rigorous lower and upper bound, pair-local frames, a broadphase, a float64 CPU
+twin `gjk_cpu`) and `gpu.clear` (the scene mirror and the filter) sit in front of `robot.Cell.in_collision_many`, the
+batched contact test of the lazy ladder (`planner.collides_many`). Switch `LITHOCAM_GPU_CLEAR=1` (default off;
+`LITHOCAM_FORCE_CPU=1` still forces the CPU). The safe-ball certificate path (`certify=True`), `in_collision` for one
+pose, the swept test, the stone guard and the cutter guard are untouched.
+
+**Rule (owner).** Bullet decides every contact. The GPU only clears. A sample is cleared when, for every checked
+robot or tool body against every world link, the GJK lower bound minus that pair's clearance is over
+`PREFILTER_MARGIN_MM` = 1.0 mm. That 1 mm is a numerical safety margin, not a clearance: it covers Bullet's observed
+0.26 mm distance overestimate (study 2026-12-03) and float32 rounding (stated bound `ROUNDING_M` 5e-7 m; measured LB
+over a converged float64 twin: 4.4e-8 m on 300 random pairs, 1.0e-7 m on the study's 8,721). The pair clearance is
+`cell.margin_data(margin).getCollisionMargin(a, b)`, Tesseract's own value for the pair. Everything else goes to Bullet
+unchanged: a pair not proven, a stalled GJK, a non-finite pose or value, a full candidate buffer (4 M pairs), a scene
+the mirror refuses, an error, a batch under `LITHOCAM_GPU_CLEAR_MIN_BATCH` (16). By default the GPU never reports a
+contact; `LITHOCAM_GPU_CONTACT=1` changes that (Bullet-free steps 1 and 2, below).
+
+**Touch tolerance (`robot.TOUCH_TOL_MM` = 0.26 mm) and what it rests on.** Every contact margin of the cell is the
+pair clearance plus 0.26 mm, so a pair whose exact distance is at or under its clearance is never read clear by
+Bullet's distance. The value comes from one measurement, the discrete distance study of 2026-12-03 (statue setup 9,
+one station, one tool, R20): 3,000 samples (750 posted cut samples, joint noise 0, 0.03, 0.08 and 0.2 rad); on the
+2,049 samples without penetration and a Bullet distance under 0.15 m, the least distance of Bullet's discrete contact
+manager against a float64 GJK on the same geometry (robot link hulls, analytic tool cylinders, 5,073 convex part
+pieces, the turntable cylinder). Bullet was over the exact distance by up to 0.255 mm (the largest below 10 mm; p99
+0.13 mm) and never under it by more than 2e-6 m. 0.26 mm is that largest value rounded up. It is the largest
+overestimate seen, not a bound. The study did not cover: Bullet's continuous (swept) cast, triangle-mesh (not convex)
+geometry such as an STL fixture or part, other or larger hulls and discs, self pairs, the wire saw, other robots,
+tools and tables. Nothing here proves 0.26 mm for those.
+
+**What a cleared sample still gets from Bullet.** Self collision and every pair between two robot links or between the
+tool bodies and the robot: a contact manager of the same cell with the world links disabled (`gpu.clear.SceneMirror
+.self_manager`), about 0.12 ms. The stone guard is not in the cell and does not change.
+
+**Scene mirror.** Built from the cell's own environment, so it takes the same pieces, poses, cutter state and allowed
+pairs the cell uses: convex hulls, boxes (eight corners) and cylinders of every enabled link with a collision element;
+link transforms from a numpy tree of the scene graph (checked against Tesseract's own transforms at four random poses
+to 1e-8 m before use; the table angle is the E1 joint); the allowed-collision matrix; per-pair clearances. A pair is
+checked when one link is active and the pair is not allowed, as Bullet does. Rebuilt when the cell's contact manager,
+the environment revision, the margin, the body clearances or the external joints change (`set_cutter`,
+`set_tool_mode`, `allow_collision`, `set_body_clearance`, `add_*` all do). It refuses, and every sample goes to Bullet,
+for a geometry that is not a hull, box or cylinder (a triangle-mesh part, a sphere), a joint it cannot drive, a pair of
+two world links that Bullet would check (the GPU would miss it), a transform that differs from Tesseract's, or too
+little GPU memory. The reason is in `GpuClear.info["refused"]` and the counter `mirror_refused`.
+
+**Spot check.** A deterministic share (`SPOT_SHARE` 1 %, `LITHOCAM_GPU_CLEAR_SPOT`; a hash of the pose, so the same
+poses give the same samples in every run) of the cleared samples is also checked by Bullet on the full scene. One
+contact the GPU cleared switches the filter off for the rest of the run and records `GPU_CLEAR_DISAGREE`
+(docs/ERRORS.md, `lithocam.gpu.clear.ISSUES`). Counters (`gpu.clear.COUNTS`, in the stage timers' `gpu_clear` group and
+bench.json): `cleared`, `to_bullet`, `spot_checked`, `disagree`, `gpu_rows`, `gpu_ms`, `self_checks`, `refused`,
+`small_batches`, `errors`, `no_slot`, `mirror_builds`. Stage timers `gpu.clear` and `gpu.self`.
+
+**Worker processes (`LITHOCAM_WORKERS` > 1).** Every process that runs `Cell.in_collision_many` is a separate CUDA
+context, about 0.4 GB with Warp, plus this module's tables and candidate buffer (`ClearProblem.device_bytes`, 31 MB on
+a 4,096-piece part). On an 8 GB card eight contexts do not fit beside the desktop, so a process may use the GPU only
+while (a) it holds one of `LITHOCAM_GPU_CLEAR_PROCS` slots (default 4; a locked file in the temp folder, freed by the
+OS when the process ends or crashes) and (b) the free GPU memory after its tables stays over
+`LITHOCAM_GPU_CLEAR_RESERVE_MB` (default 1500). A process with no slot, no memory, no mirror or a CUDA error runs
+Bullet alone: same answers, no crash. The first processes to start take the slots. Every process compiles or loads
+the kernels once (about 5 s compiled, under 1 s from Warp's cache; run one process first on a cold cache). One
+GPU-serving process for all workers (Q5) is not built: the GPU needs 15 us per sample against a Bullet check of
+0.8 to 1.5 ms, so one process could serve all eight; the cost would be moving poses between processes.
+
+**Precision.** Local frame: the centre of each world piece (pair-local), robot poses in each world link's frame built
+in float64 and cast once. Only LB can cause a false clear, and its error is the rounding of coordinates up to 1.5 m,
+about 5e-7 m, against a 1e-3 m margin. UB, the GJK gap (2e-6 m tolerance) and stalls only widen the band sent to
+Bullet.
+
+**Measured, 2026-12-03** (Quadro RTX 4000, hull-part fixture of `tools/bench_stages.py` with a 4,096-piece relief, UR10e,
+1,000 poses of IK solutions plus joint noise of 0 to 0.2 rad, 18.6 % in contact, 1 process, warm): Bullet with the
+part field 873 us per pose, Bullet alone 1,130 us, GPU clear with the field 529 us (810 cleared, 190 to Bullet, 14
+spot-checked, 0 disagreements, verdicts equal on all 1,000). The GPU share of that is 43 us per pose (host float64
+transforms 28, kernels 15). The rest is Bullet: state 69 us, self check 118 us on each cleared pose, the full check on
+the 19 % it keeps. That is 1.65x over the default path on this fixture, below the 3x rule. At the statue's Bullet cost
+(1.49 ms per contact call, 5,073 pieces) the same mix would be about 3.4x (modelled from these parts, not measured).
+`tools/bench_stages.py replay` fills the GPU column (`gpu_clear_contact`) and the false-clear gate from the real
+filter; a replay function may return None when there is no GPU.
+
+### Bullet-free steps 1 and 2 (owner decision 2026-12-03; off by default, each verified against Bullet)
+
+Switches, both need `LITHOCAM_GPU_CLEAR=1`: `LITHOCAM_GPU_SELF=1` (step 1) and `LITHOCAM_GPU_CONTACT=1` (step 2). The
+entry point is `GpuClear.verdicts` (verdict codes `V_BULLET`, `V_WORLD`, `V_CLEAR`, `V_CONTACT`); `Cell.in_collision_many`
+runs it first, then makes solver states and part-field proofs only for the poses Bullet still decides.
+
+**Step 1, GPU self collision.** `SceneMirror._build_self` mirrors the checked robot-robot pairs: two robot links with
+collision geometry, one of them active, the pair not allowed in the cell's matrix (the rule of `self_manager`), one
+`SelfProblem` pair per two collision elements, each with the pair's clearance `getCollisionMargin(a, b)` and the same
+`threshold = clearance + PREFILTER_MARGIN_MM`. The pose of the second body in the frame of the first is built in
+float64 (`SceneMirror.self_poses`); the kernel `self_pairs` skips a pair whose boxes are separated by more than the
+threshold and otherwise runs the same GJK and the same rule (LB - threshold > 0, that is LB - clearance >
+`PREFILTER_MARGIN_MM`). A sample cleared on the world and the self pairs needs no Bullet call (`self_gpu`); one not
+cleared on its self pairs goes to Bullet as before (the self manager for a world-cleared sample, the full check
+otherwise). A self mirror the code cannot build (a sphere on a robot link) leaves the world side working and the self
+pairs with Bullet (`SceneMirror.self_why`).
+
+**Step 2, GPU contact verdicts.** A sample is a GPU contact when some checked pair (world or self) is certainly under
+its clearance c by more than the margin m = `PREFILTER_MARGIN_MM`: `UB - c < -m`. For a separated pair UB is the GJK
+upper bound (the simplex distance; GJK also reports a pair whose simplex reaches the origin with UB = |v| < 1e-8 m).
+For an overlapping pair GJK ends with a tetrahedron of points of A - B around the origin, and UB is `-depth_LB`, the
+lower bound of the penetration depth from EPA (`_convexdist_kernels.epa`, float64 twin `convexdist.epa_cpu`). Contact
+iff `depth_LB > m - c`. When c is over m (every pair of the statue cells but one) the tetrahedron alone decides: the
+origin is inside it, so the depth is positive (`tetra_depth`). When c is 0 (cutter tip against the turntable) EPA
+expands the polytope until `depth_LB > m` or it converges.
+
+The depth bracket. EPA keeps a polytope P of points of M = A - B around the origin (P is in M). `depth_LB` is the least
+distance from the origin to a face plane of P (the ball of that radius is in P, so in M). `depth_UB` is the least
+support value `n.w` along a face normal n (the ray from the origin along n leaves M by then). Before an LB is used the
+final polytope is verified: every directed edge has exactly one reverse edge and one copy, the faces number 2 V - 4,
+and every vertex lies on the inner side of every face plane to 1e-5 m. The reported LB is lowered by `EPA_SLACK_M` =
+1.5e-5 m (that check plus float32 rounding of the planes). A sliver face, a polytope over 64 vertices or 128 faces
+(handled: the bracket just stays wide), a non-finite value or a failed check gives no bracket and no claim: the sample
+goes to Bullet. Overlapping pairs are queued (`OV_CAP` = 8,192 per 512-sample chunk, more are dropped: Bullet) and EPA
+runs one thread per queued pair (`epa_slots`).
+
+Everything else goes to Bullet: the band `|d - c| <= m`, a stalled GJK, a non-finite value, an EPA without a bracket,
+a full queue or candidate buffer. A pair proven clear and a pair proven in contact for the same sample cannot both be
+true: if the kernels return that, the batch goes to Bullet and every GPU verdict is off (`GPU_VERDICT_INCONSISTENT`).
+
+**Spot check.** The same deterministic 1 % now covers the GPU's contact verdicts as well: Bullet checks the full scene
+on a hashed share of the contact samples, and one sample Bullet finds free switches every GPU verdict off for the run
+and records `GPU_CLEAR_DISAGREE` (message "reported a contact that Bullet does not find"). New counters: `self_gpu`,
+`gpu_contacts`, `contact_spot_checked`, `disagree_contact`, `inconsistent`.
+
+**Float32 EPA against the float64 twin** (`tests/test_gpu_contact.py`, 500 random overlapping pairs of hulls and
+cylinders): 98.5 % of the overlapping pairs get a bracket; where both have one, LB32 <= depth64 and UB32 >= depth64 to
+1e-6 m, the bracket is 1.6e-5 m wide, the LB differs by 3e-7 m. The pairs without a bracket all involve a cylinder (its
+rim gives sliver faces in float32) and go to Bullet. Exact on aligned boxes (depth known in closed form).
+
+**Verification gate** (`D:/code_ws/outputs/2026-12-03/bullet_free_steps/`: `verify_statue.py`, `verify_fixtures.py`,
+`statue_setup09_verify.json`, `fixtures_verify.json`; `tools/bench_stages.py replay` fills the same table through
+`GPU_FUNCS["contact"]`: code 0 clear, 1 contact, 2 borderline; false clears and false contacts both fail the gate).
+Reference: `Cell.in_collision_many(Q, 0.0, ext=E, certify=False)` with every GPU switch off (Bullet with the part
+field), on the 3,000 statue setup-9 samples (tool R20, the station's cell and clearances), Quadro RTX 4000, warm:
+
+| step | GPU clear, Bullet clear | GPU clear, Bullet contact (false clear) | GPU contact, Bullet contact | GPU contact, Bullet clear (false contact) | to Bullet (band) |
+|---|---|---|---|---|---|
+| 1 (clear + self) | 2,482 | 0 | n/a | n/a | 518 (17.3 %: 512 contacts, 6 clear) |
+| 2 (+ contact) | 2,482 | 0 | 507 | 0 | 11 (0.37 %: 5 contacts, 6 clear) |
+
+Speed on the same 3,000 samples: Bullet alone 2.8 s (1,070 poses/s). Step 1: GPU verdicts 0.40 s (7,500 poses/s),
+Bullet on the band 1.03 s, 1.9x; the call through `in_collision_many` 1.44 s warm. Step 2: GPU verdicts 0.44 s (6,900
+poses/s), Bullet on the band 0.014 s, 6.2x for the two stages; the call through `in_collision_many` (spot check,
+pose keys, state per spot sample) 0.92 s warm, 3.0x. First call 3.7 s (mirror build 2.3 to 2.6 s, kernels loaded).
+
+### One GPU service for all workers (FINAL_WORKFLOW step 4, 2026-12-04; off by default)
+
+`LITHOCAM_GPU_SERVICE=1` (with `LITHOCAM_GPU_CLEAR=1`) moves the kernels of the clear pre-filter into one service
+process (`lithocam.gpu.service`): one CUDA context, one device copy of each scene, every worker served. Measured
+before it (statue Rough): 8 workers with 1 GPU slot 18.7 min (165 k rows to Bullet, counter `no_slot`), 2 workers each
+with the GPU 10.5 min, 4 workers 12.1 min (contention), CPU only 17.7 min.
+
+- Workers stay CPU processes. Each keeps the scene mirror (built from its own cell, checked against Tesseract), the
+  float64 poses, the verdict codes, the borderline-to-Bullet rule, the spot check and `GPU_CLEAR_DISAGREE`. It sends
+  the poses; the service runs `ClearProblem.verdicts` and `SelfProblem.verdicts` on them unchanged, so the verdicts
+  equal the per-process path's (tests/test_gpu_service.py compares them on random problems and station fixtures).
+- A scene is keyed by a digest of its tables: workers with the same scene share one device build. The service keeps
+  `LITHOCAM_GPU_SERVICE_SCENES` (default 8) and checks `LITHOCAM_GPU_CLEAR_RESERVE_MB` before a build; a refused
+  scene goes to Bullet. Requests of the same scene that arrive together run as one call
+  (`LITHOCAM_GPU_SERVICE_COALESCE_MS`, default 0: no added wait).
+- Failures: no GPU path in the service, a device error, a dead service, no reply within
+  `LITHOCAM_GPU_SERVICE_TIMEOUT_S` (default 120): the batch goes to Bullet and the worker's GPU verdicts stay off for
+  the run, as a GPU error does in the per-process path. Never a clear.
+- Start and stop: the pool's parent (or a serial run) starts the service on first need and passes its address to the
+  workers in `_LITHOCAM_GPUSVC_ADDR` and `_LITHOCAM_GPUSVC_KEY`; a worker never starts one. The service exits when
+  its starter closes its standard input (exit or `service.stop()`), and writes its counters then.
+- Counters (group `gpu_clear`, summed over processes): worker side `svc_requests`, `svc_rows`, `svc_wait_ms`,
+  `svc_scene_sends`, `svc_fallbacks`, `svc_fallback_rows`; service side `svc_launches`, `svc_served`,
+  `svc_served_rows`, `svc_merged`, `svc_gpu_ms`, `svc_scene_builds`, `svc_scene_build_ms`, `svc_refused`,
+  `svc_errors`. In service mode `gpu_ms` of a worker includes the wait for the service.
+
+## GPU swept clear by conservative advancement (2026-12-03, off by default)
+
+`gpu.swept` (kernels in `gpu._swept_kernels`) clears a whole motion segment qa -> qb (straight line in joint space, the
+E1 table included) so that Bullet's cast on the world is skipped. Switch `LITHOCAM_GPU_SWEPT=1`; it needs
+`LITHOCAM_GPU_CLEAR=1` (same scene mirror, process slots and memory reserve); `LITHOCAM_FORCE_CPU=1` forces it off.
+Entry: `robot.Cell.in_collision_swept_many(QA, QB, margin, ext_a, ext_b)` (same answers as a loop of
+`in_collision_swept`); `planner.CellBackend.in_collision_swept_many` exists only with the switch on, and the pool
+wrapper's local chunk (`studio.parallel`) uses it. The wrappers that add a guard (stock guard, tool change, statue
+ops) do not forward it yet, so they keep the serial path.
+
+**Rule (owner).** Bullet decides every contact. The GPU only clears. A segment is cleared only when every world pair is
+proven clear for the whole segment (below). Everything else goes to `Cell.in_collision_swept` unchanged. A cleared
+segment still gets Bullet's cast of the arm's own pairs and the tool (a continuous manager with the world links
+disabled; any contact there sends the segment to the full cast), and the spot-check share (`LITHOCAM_GPU_CLEAR_SPOT`)
+of cleared segments is also cast in full; one disagreement switches the filter off and records `GPU_CLEAR_DISAGREE`
+(`gpu.swept.ISSUES`).
+
+**Displacement bound.** For a point p fixed in link X, one unit of the segment parameter moves it by at most
+B_X = sum over the moving joints j above X of |dq_j| rho(j, X), with rho = e_C for a revolute joint (C the joint's child
+frame, the axis passes through its origin, e_C bounds |p| there, walking up the tree
+e_parent = e_child + |joint origin translation| + larger end |q| of a prismatic joint) and rho = 1 for a prismatic
+joint; e_X is the largest |p| of the link's collision geometry in its own frame (hull vertices, a cylinder by its
+bounding sphere, a world piece by its box corners). The speed of p is |sum_j dq_j a_j x (p - o_j)| <= sum_j |dq_j| rho,
+so a path of length 1 moves it at most B_X. A pair (body b, world link w) moves relatively by at most B_b + B_w: the
+part and the turntable hang on the E1 axis and move, the base does not. Tested on dense samples of random segments
+with the table moving (`test_gpu_displacement_bound_holds_on_dense_motions`: worst measured move over the bound times
+dt is under 1 and above 0.01, so it is not vacuous).
+
+**Certificate.** At time t with lower bound LB, threshold thr = pair clearance + `PREFILTER_MARGIN_MM`, the span
+[t, t + tau] is clear for the pair when LB - thr - off > tau (B_b + B_w). The kernel returns the largest tau for every
+checked pair, capped by `REACH_M` (0.15 m: the broadphase boxes grow by at most that much per advance); the next time
+is t + 0.999 tau; the segment is proven when t reaches 1. Not proven, so Bullet's: non-positive slack, more than
+`MAX_ITERS` (24) advances, a stall under 1e-5, a non-finite pose, a full candidate buffer, a batch under
+`LITHOCAM_GPU_SWEPT_MIN_BATCH` (8; each advance is one launch for the whole batch).
+
+**Allowance for Bullet's cast.** Bullet casts each moving link's hull between its two end poses, not the joint-linear
+path, and the two differ by a second order term in the segment length. `off` = `DEV_FACTOR` (0.5,
+`LITHOCAM_GPU_SWEPT_DEV`) x (S^2 rho) of body plus world link, S the sum of |dq| of the revolute joints above, rho their
+largest lever. 0.5 comes from bounding both paths' accelerations; it is a numerical safety allowance like the 1 mm
+margin. Measured need: on 9,000 random fixture segments with the table turning, 1 (dev 0) or 0 (0.05) segments were
+cleared that Bullet's cast finds in contact, and one of those was checked: 400 dense discrete samples are all clear, so
+the contact is the cast hull's. The price of the allowance is certified share on large steps (table below).
+
+**Measured, 2026-12-03** (Quadro RTX 4000, 1 process, margin 0, Bullet reference = `in_collision_swept` with the GPU
+switch off; scripts and data in outputs/2026-12-03/gpu_swept):
+
+Statue setup 9 (station of the cuRobo/GJK studies, R20 cutter, clearance table, margin 0). A1: consecutive rows of the study's samples.npz inside each noise group (thinned posted samples, joints plus noise: large steps, dq up to 1.3 rad). A2: consecutive posted feed samples of the record (full resolution). A3: the A2 motions shifted by a common joint offset (near the stone). Share certified and false clears (certified but Bullet's cast finds contact) at dev 0.5 (default), 0.15 and 0; speed-up of the whole batch against the serial cast at dev 0.5:
+
+| set | segments | Bullet contacts | certified 0.5 | false clears 0.5 | certified 0.15 | false clears 0.15 | certified 0 | false clears 0 | speed-up 0.5 |
+|---|---|---|---|---|---|---|---|---|---|
+| A1_sigma_0 | 749 | 46 | 71.7% | 0 | 79.6% | 0 | 84.6% | 0 | 3.0x |
+| A1_sigma_0.03 | 749 | 291 | 12.4% | 0 | 33.5% | 0 | 53.0% | 0 | 1.2x |
+| A1_sigma_0.08 | 749 | 372 | 0.0% | 0 | 6.1% | 0 | 40.5% | 0 | 0.9x |
+| A1_sigma_0.2 | 749 | 424 | 0.1% | 0 | 0.4% | 0 | 29.1% | 2 | 1.3x |
+| A2_posted_consecutive | 1530 | 0 | 98.0% | 0 | 99.7% | 0 | 99.7% | 0 | 6.4x |
+| A3_shifted_0.02 | 1530 | 199 | 84.0% | 0 | 85.1% | 0 | 85.8% | 0 | 1.9x |
+| A3_shifted_0.05 | 1530 | 391 | 71.8% | 0 | 73.0% | 0 | 73.5% | 0 | 2.1x |
+| A3_shifted_0.1 | 1530 | 433 | 69.6% | 0 | 70.3% | 0 | 70.6% | 0 | 1.3x |
+
+Every row at dev 0.5: the batch verdicts equal the serial Bullet verdicts (verdict_equal true on all eight sets). Segments not certified go to Bullet: A2 2.0 %, A3 16 to 30 %, A1 28 to 100 %. The two false clears at dev 0 are on the noisiest A1 set, where a segment moves the wrist about 1 rad.
+
+Fixture (ur10e, block part on an E1 table, 3,000 random segments per seed: IK poses plus 0.03 rad noise, a 2 to 40 % step toward the next pose, table moving up to 0.4 rad; 13 to 16 % of the segments are in contact by Bullet's cast), certified share and false clears by allowance factor; the default batch has 0 false clears and equals Bullet's verdicts on every seed:
+
+| seed | contacts | certified 0.5 | certified 0.15 | certified 0.05 | certified 0 | false clears (0.5 / 0.15 / 0.05 / 0) | Bullet s | batch s |
+|---|---|---|---|---|---|---|---|---|
+| 5 | 464 | 48.1% | 60.1% | 70.2% | 82.8% | 0 / 0 / 0 / 0 | 8.0 | 3.7 |
+| 6 | 431 | 48.3% | 61.2% | 71.0% | 83.5% | 0 / 0 / 0 / 1 | 6.0 | 3.8 |
+| 7 | 461 | 45.8% | 59.4% | 68.9% | 82.3% | 0 / 0 / 0 / 0 | 7.3 | 4.6 |
+
+Timing is the wall clock of the whole `in_collision_swept_many` (GPU advances, host transforms and poses, Bullet self
+casts, Bullet on the rest) against the serial loop, measured while other jobs used the machine. A cleared segment costs
+about 0.4 ms of GPU and host work plus about 1.1 ms of Bullet self cast, against 10 ms for the full cast on the A2 set (2.5 ms on the fixture).
 
 ## Incident 2026-11-16: D: NVMe controller fault
 

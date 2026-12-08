@@ -210,6 +210,10 @@ def test_a_limit_passed_in_the_options_overrides_the_profile_and_the_header_says
 
 def test_urscript_does_not_use_the_profile():
     s = api.Session("ur10e")
+    # the robot data a URScript machine post needs, entered as a user would (joint and tool acceleration: no physical
+    # default, rc 2b75b27; tests/cable_example.fixture_robot labels them a TEST fixture)
+    from cable_example import fixture_robot
+    fixture_robot(s)
     recs = _short_records(s, 20)
     d = program.write_checked(s.station, s.robot, recs, "urscript")
     assert d.controller == [] and "controller limits" not in d.text
@@ -242,6 +246,10 @@ def test_dry_run_package_is_safe_split_and_read_back(tmp_path, robot, dialect, l
     d = s.dry_run(path=tmp_path / ("dry" + post.EXTENSIONS[dialect]))
     assert d.parts >= 3 and len(d.files) == d.parts + 1
     assert all(f.count("\n") <= limit for f in d.files)
+    # saved as one program folder with the bundle header, every file within the limit (owner decision 2026-12-06)
+    saved = sorted((tmp_path / "dry").iterdir())
+    assert len(saved) == len(d.files) and all(p.read_bytes().count(b"\n") <= limit for p in saved)
+    assert s.last_bundle.message().startswith("Posted: {} pages + wrapper".format(d.parts))
     assert any("Cartesian targets: PASS" in r for r in d.readback) and any("joint targets: PASS" in r for r in d.readback)
     text = "\n".join(d.files)
     assert "DRY RUN" in d.files[0] and "DRY RUN: controller limit test package" in text and d.name == "DRY_RUN_" + robot + ("_KRC4" if dialect == "krl" else "")
@@ -260,9 +268,9 @@ def test_dry_run_package_is_safe_split_and_read_back(tmp_path, robot, dialect, l
     home = np.asarray(program.HOME[robot])
     qs = np.array([r.data["q"] for r in recs if r.kind in ("movej", "movel")])
     assert float(np.max(np.abs(qs - home))) <= np.radians(dryrun.WAYPOINT_DEG) + 1e-9
-    names = sorted(p.name for p in tmp_path.iterdir())
-    assert len(names) == d.parts + 1 and all(n.startswith("dry") or "DRY_RUN" in n for n in names)
-    assert sum("DRY_RUN" in n for n in names) >= d.parts            # the part files are named after their routines
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dry"]  # one program folder, nothing loose beside it
+    names = sorted(p.name for p in (tmp_path / "dry").iterdir())
+    assert len(names) == d.parts + 1 and all("DRY_RUN" in n for n in names)   # every file named after its routine
     assert s.controller["package"]["parts"] == d.parts
 
 
@@ -276,7 +284,7 @@ def test_dry_run_needs_a_limit_to_test(monkeypatch):
 # ---------------------------------------------------------------- export and import
 def test_export_import_round_trip_keeps_state_and_history(tmp_path):
     a = api.Session("kr120")
-    a.set_controller(max_lines=500, note="shop A", source="KUKA manual p. 12 (user)", allow_change_limits=True)
+    a.set_controller(max_lines=500, note="shop A", source="KUKA manual (user), page 12", allow_change_limits=True)
     a.dry_run()
     a.record_dry_run("loaded and ran", "OfficeLite")
     f = tmp_path / "shop.json"
@@ -287,7 +295,7 @@ def test_export_import_round_trip_keeps_state_and_history(tmp_path):
     with pytest.raises(api.ApiError, match="allow_change_limits"):
         b.import_controller(f)
     p = b.import_controller(f, allow_change_limits=True)
-    assert (p["max_lines"], p["note"], p["source"], p["state"]) == (500, "shop A", "KUKA manual p. 12 (user)",
+    assert (p["max_lines"], p["note"], p["source"], p["state"]) == (500, "shop A", "KUKA manual (user), page 12",
                                                                    "dry-run passed")
     assert [h["kind"] for h in p["history"]][-1] == "import" and p["dry_run"]["where"] == "OfficeLite"
 
@@ -342,8 +350,11 @@ def test_session_post_uses_the_profile_and_the_header(tmp_path):
     out = tmp_path / "prog" / "Main.src"
     out.parent.mkdir()
     text = s.post("Main", "krl", path=out, allow_no_collisions=True, allow_unverified_controller=True)
-    assert len(list(out.parent.iterdir())) >= 3 and "controller limits edited on" in text
-    assert all(len(p.read_text().splitlines()) <= 300 for p in out.parent.iterdir())
+    # a paged program is one program folder prog/Main/ (owner decision 2026-12-06)
+    assert [p.name for p in out.parent.iterdir()] == ["Main"]
+    files = list((out.parent / "Main").iterdir())
+    assert len(files) >= 3 and "controller limits edited on" in text
+    assert all(len(p.read_text().splitlines()) <= 300 for p in files)
 
 
 def test_cli_loads_a_profile_and_overrides_max_lines(tmp_path, capsys):
@@ -357,6 +368,7 @@ def test_cli_loads_a_profile_and_overrides_max_lines(tmp_path, capsys):
     rc = api.main(["post", str(st), "Main", "krl", str(out), "--no-collisions", "--controller-profile=" + str(prof),
                    "--max-lines=350", "--allow-unverified-controller"])
     assert rc in (0, None)
-    files = list(out.parent.iterdir())
+    assert [p.name for p in out.parent.iterdir()] == ["Main"]       # one program folder (owner decision 2026-12-06)
+    files = list((out.parent / "Main").iterdir())
     assert len(files) >= 3 and "controller limits edited on" in "\n".join(p.read_text() for p in files)
     assert all(len(p.read_text().splitlines()) <= 350 for p in files)

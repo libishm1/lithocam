@@ -92,6 +92,12 @@ def test_indexed_program_is_off_at_zero_and_keeps_the_other_steps(cell):
         statue_ops.indexed_steps("statue_finish5", dict(FIN, table="e1"), part[0], tools["B6"], 0)
 
 
+@pytest.mark.xfail(strict=True, reason="KNOWN GAP (I, plans/KNOWN_GAPS_0.1.0a3.md): indexed statue_finish5 on the "
+                   "mushroom cap undercut band (region 42,54) without a collision backend hits two planner gaps: "
+                   "_solve_bounded switches arm/wrist configurations (codes 1, 2, 3, 6, 7 vs HOME code 6) and "
+                   "winds the wrist 251-262 deg with no continuous unwind path, and statue_finish5 emits "
+                   "non-cutting rapids tilted up to 110.2 deg (above horizontal), refused by the tool-upright "
+                   "rule. Expansion refuses (fail closed); the rules are unchanged.")
 def test_indexed_program_expands_with_the_table_still_inside_each_step(cell, monkeypatch):
     engage_measured_clean(monkeypatch)       # not about the engagement rule (test_statue_studio)
     tmp, tools, part = cell

@@ -178,7 +178,12 @@ def _joint_move(i, label, q, target, add, recs, vj=None, hit=None):
     sample of the move is checked with it and a colliding one is marked, so it is shown and never posted."""
     n = max(2, int(np.max(np.abs(target - q)) / math.radians(2)) + 1)
     qs = [q + (target - q) * t for t in np.linspace(0, 1, n)]
-    add(i, label, qs, [False] * n, [hit is None or not hit(x) for x in qs])
+    oks = [hit is None or not hit(x) for x in qs]
+    sw = getattr(hit, "swept", None)
+    if sw is not None:                  # the motion between the samples too (swept; until 2026-12-05 the samples only)
+        for k, h in enumerate(sw(np.asarray(qs, float)), start=1):
+            oks[k] = oks[k] and not bool(h)
+    add(i, label, qs, [False] * n, oks)
     recs.append(post.Rec("movej", {"q": np.asarray(target).tolist(), "vj": vj}))
     return np.asarray(target, dtype=float)
 
@@ -193,7 +198,15 @@ def _free(backend):
     """The collision check of a candidate pose (None without a collision backend)."""
     if backend is None or not getattr(backend, "checks_collision", False):
         return None
-    return lambda x: bool(backend.in_collision(x))
+
+    def free(x):
+        return bool(backend.in_collision(x))
+
+    def swept(Q):                       # the motion between consecutive samples (program._swept_hits)
+        from .program import _swept_hits
+        return _swept_hits(backend, Q, None, True)    # no continuous check: not proven, marked (fail closed)
+    free.swept = swept
+    return free
 
 
 def _error(i, code, text, errors, issues, value=None, limit=None) -> None:

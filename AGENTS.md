@@ -36,6 +36,9 @@ Small or local models: paste [skills/CONTEXT_SMALL.md](skills/CONTEXT_SMALL.md) 
    Never fill them in.
 6. Run one timed or heavy job at a time.
 
+Humans and agents follow the same contribution rules: `CONTRIBUTING.md` (safety rules, the planted-fault proof for
+every fix, commit rules).
+
 ## Build and test
 
 ```text

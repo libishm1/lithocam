@@ -24,7 +24,10 @@ from . import process, program
 def signature(station: "program.Station", prog: "program.Program") -> List[str]:
     """Per-step fingerprints of a program plus one of the station without its programs: the first entry. Two
     signatures agree up to step i when [:i + 1] of them are equal."""
-    base = dataclasses.replace(station, programs=[]).to_json()
+    st0 = dataclasses.replace(station, programs=[])
+    # with the bytes of every file the station references (program.referenced_files): a result made before a file was
+    # edited on disk opens as stale (until 2026-12-07 the station text alone was compared)
+    base = st0.to_json() + "\nfiles=" + json.dumps(program.referenced_files(st0), sort_keys=True)
     return [base] + [json.dumps([s.kind, s.params, s.label], sort_keys=True, default=str) for s in prog.steps]
 
 
@@ -54,7 +57,8 @@ def stock_before_step(run, expansion, tools: Dict[str, object], station, robot, 
             break
         if seg.tool not in models:
             try:
-                models[seg.tool] = process.tool_model(tools[seg.tool], station.robot, robot)
+                models[seg.tool] = process.tool_model(tools[seg.tool], station.robot, robot,
+                                                      getattr(station, "end_effector", ""))
             except (KeyError, ValueError):
                 models[seg.tool] = None
         m = models[seg.tool]

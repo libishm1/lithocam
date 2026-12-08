@@ -34,6 +34,27 @@ RATE_MIN_S = 2.0           # a rate estimate needs this long in the counted stag
 RATE_MIN_COUNT = 5         # ... and this many items done since the first count
 
 
+def fit_words(fm, text: str, width: int) -> str:
+    """The words of `text` that fit `width` px: the whole text, else the longest run of whole sentences or clauses,
+    else of whole words. Never a word cut in two and no "..." (the label's tooltip holds the whole text; UI journeys
+    D9, 2026-12-05: "Failed after 2 s. Nothing ch...")."""
+    import re
+    if width <= 20 or fm.horizontalAdvance(text) <= width:
+        return text
+    for sep in (". ", "; ", ": ", ", ", " ("):
+        for m in reversed(list(re.finditer(re.escape(sep), text))):
+            t = text[:m.start() + (1 if sep == ". " else 0)].rstrip()
+            if t and fm.horizontalAdvance(t) <= width:
+                return t
+    words = text.split(" ")
+    out = words[0]
+    for wd in words[1:]:
+        if fm.horizontalAdvance(out + " " + wd) > width:
+            break
+        out += " " + wd
+    return out
+
+
 def fmt_duration(seconds: float) -> str:
     """12 s, 2 min 05 s, 1 h 04 min."""
     s = int(max(0.0, float(seconds)) + 0.5)
@@ -340,10 +361,22 @@ class ProgressPanel(QFrame):
         # the title is cut to ITS width whenever that changes (the words beside it change, the display scale
         # rounds): cut once to a stale width it stayed "Generat..." at 125 percent
         self.lbl_op.installEventFilter(self)
+        # a low window (compact) shows a running operation on this one line: its step and stage words after the
+        # name (whole words, the tooltip has all), this bar for the stage (UI journeys F2: the two rows held the
+        # window at 768 px during a Simulate at 1366 x 768)
+        self.bar_line = QProgressBar()
+        self.bar_line.setMaximumHeight(12)
+        self.bar_line.setMinimumWidth(24)           # never widens the window: it takes the room there is, to 90 px
+        self.bar_line.setMaximumWidth(90)
+        self.bar_line.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.bar_line.setTextVisible(False)
+        self.bar_line.setAccessibleName("Progress of the current stage")
+        self.bar_line.setVisible(False)
         top.addWidget(self.lbl_op, 1)
         top.addWidget(self.lbl_state)
         top.addWidget(self.lbl_time)
         top.addWidget(self.lbl_eta)
+        top.addWidget(self.bar_line)
         top.addWidget(self.btn_cancel)
         top.addWidget(self.btn_show)
         top.addWidget(self.btn_dismiss)
@@ -431,6 +464,7 @@ class ProgressPanel(QFrame):
         elif how == "cancel":
             m.cancelled(note)
         else:
+            m.check, m.on_show = check, on_show       # a failure that lists what is missing: "Show problems"
             m.fail(note)
         self._ended = getattr(self, "_ended", 0) + 1
         m.ended_order = self._ended                    # the summary shown is of the operation that ended last
@@ -496,10 +530,14 @@ class ProgressPanel(QFrame):
         self.btn_cancel.setToolTip("Stop this operation (Esc)" if m.on_cancel is not None
                                    else "This operation cannot be stopped; it ends by itself")
         self.btn_dismiss.setVisible(not running)
-        self.btn_show.setVisible(m.state == m.FINISHED and m.check > 0 and m.on_show is not None)
-        self.row_steps.setVisible(running and m.steps > 0)
-        self.row_stage.setVisible(running)
-        self.lbl_summary.setVisible(not running)
+        self.btn_show.setVisible(m.state in (m.FINISHED, m.FAILED) and m.check > 0 and m.on_show is not None)
+        one = self.compact and running              # a low window: the running operation on one line
+        self.row_steps.setVisible(running and m.steps > 0 and not one)
+        self.row_stage.setVisible(running and not one)
+        self.bar_line.setVisible(one)
+        # an ended operation in a low window: its summary on the name's line (below). Set once: shown and hidden
+        # again in one pass, the summary row's height stayed in the window's minimum (749 px at 1366 x 768)
+        self.lbl_summary.setVisible(not running and not (self.compact and bool(m.summary)))
         if running:
             if m.steps > 0:
                 self.lbl_step.setText(m.step_text())
@@ -516,16 +554,23 @@ class ProgressPanel(QFrame):
             else:
                 self.bar_stage.setRange(0, 0)          # busy bar: no count is known, no percentage is invented
             self.bar_stage.setAccessibleDescription(st)
+            self.bar_line.setRange(self.bar_stage.minimum(), self.bar_stage.maximum())
+            self.bar_line.setValue(self.bar_stage.value())
+            self.bar_line.setAccessibleDescription(st)
+            if one:
+                words = [m.step_text()] if m.steps > 0 else []
+                self._op_full = "{}: {}".format(m.operation, "; ".join(t for t in words + [st] if t))
+                self.lbl_op.setToolTip(self._op_full)
         else:
             self.lbl_summary.setText(m.summary)
             if self.compact and m.summary:
                 # a low window (1366 x 768): the ended operation on one line, its summary beside the name, cut
                 # with "..." where the line ends; the whole text is the tooltip
-                self.lbl_summary.setVisible(False)
                 self._op_full = "{}: {}".format(m.operation, m.summary)
                 self.lbl_op.setToolTip(self._op_full)
-        self._op_full = self._op_full if (self.compact and not running and m.summary) else m.operation
+        self._op_full = self._op_full if (self.compact and (running or m.summary)) else m.operation
         self._elide_op()
+        self.updateGeometry()                       # the window's layout reads this panel's new height
         if not self.quiet:
             self.setVisible(True)
 
@@ -538,9 +583,10 @@ class ProgressPanel(QFrame):
             self.refresh(force=True)
 
     def _elide_op(self) -> None:
+        """The operation line in the room it has, in whole words (fit_words); the tooltip has all of it."""
         w = self.lbl_op.width()
         text = self._op_full or ""
-        self.lbl_op.setText(self.lbl_op.fontMetrics().elidedText(text, Qt.ElideRight, w) if w > 20 else text)
+        self.lbl_op.setText(fit_words(self.lbl_op.fontMetrics(), text, w))
 
     def resizeEvent(self, e):
         super().resizeEvent(e)

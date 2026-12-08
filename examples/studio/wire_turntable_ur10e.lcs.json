@@ -9,6 +9,8 @@
  "spindle": null,
  "ruled_path": "../../python/tests/data/ruled_json/twisted_column.json",
  "turntable": {"diameter": 0.8, "height": 0.04},
+ "link_limits": {"joint_speed_pct": 25.0, "max_travel_deg": 90.0, "note": "EXAMPLE values, set for your cell"},
+ "unwind": {"pose_deg": [0.0, -90.0, 90.0, -90.0, -90.0, 0.0], "spindle_rundown_s": 10.0, "note": "EXAMPLE values: teach the unwind pose and measure the run-down on your cell"},
  "programs": [
   {
    "name": "WireColumn",

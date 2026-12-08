@@ -192,17 +192,17 @@ def test_program_simulates_posts_rapid_and_reads_back(tmp_path):
     s.set_work_frame([1.6, 0.0, 0.3])
     home = np.degrees(program.HOME["irb6700"]).tolist()
     s.add_target("approach", joints=home)
-    p = s.program("Main")
+    p = s.program("Program1")
     p.add("set_tool", tool="W7")
     p.add("movej", target="approach", speed=20.0)
     p.add("raster", tool="W7", stepover=8.0, feed=600.0)
     p.add("movej", target="approach")
-    r = s.simulate("Main")
+    r = s.simulate("Program1")
     assert r.ok, r.summary() + "\n" + "\n".join(r.messages)
-    text = s.post("Main", "rapid", collisions=False, allow_no_collisions=True, allow_unknown_payload=True)
+    text = s.post("Program1", "rapid", collisions=False, allow_no_collisions=True, allow_unknown_payload=True)
     assert "MODULE" in text and "MoveAbsJ" in text and "MoveL" in text
     with pytest.raises(api.ApiError, match="another controller"):
-        s.post("Main", "krl", collisions=False, allow_no_collisions=True)
+        s.post("Program1", "krl", collisions=False, allow_no_collisions=True)
     # read-back: the joints in the RAPID text are the joints of the simulated expansion
     qs = [rec.data["q"] for rec in r.expansion.records if rec.kind in ("movej", "movel")]
     back = post.joint_targets(text, "rapid")
@@ -210,7 +210,7 @@ def test_program_simulates_posts_rapid_and_reads_back(tmp_path):
     f = s.save(tmp_path / "st.lcs.json")
     s2 = api.Session.open(f)
     example_cable(s2)        # EXAMPLE cable data (tests/cable_example.py)
-    assert s2.station.robot == "irb6700" and s2.simulate("Main").samples == r.samples
+    assert s2.station.robot == "irb6700" and s2.simulate("Program1").samples == r.samples
 
 
 def _e1_station():

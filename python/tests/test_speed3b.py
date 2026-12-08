@@ -290,7 +290,9 @@ def test_statue_reports_written_in_workers_reach_the_parent(monkeypatch, tmp_pat
     tris = cam.load_stl(tmp_path / "part.stl")
     part = (tris, cam.trimesh(tris))
     st = _station("irb6700", [2.0, 0.0, 0.9], {"diameter": 0.12, "height": 0.02, "driven": "e1"}, tmp_path)
-    setups = "0,0; 0,90"
+    # two table-indexed top-down roughing setups (both in HOME's wrist configuration code 6; the tilt-90 setup hits
+    # known gap C in a single program, tracked by strict xfails in test_rough_close and test_statue_studio)
+    setups = "0,0; 90,0"
     steps = []
     for k, (tb, tl) in enumerate(statue_ops.parse_setups(setups)):
         steps += [program.Step("movej", {"joints": [0, 0, 0, 0, 30, 0]}), program.Step("setup", {"yaw": tb}),

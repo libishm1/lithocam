@@ -54,7 +54,7 @@ A `planned` step only posts as a comment. Do not build a program on one.
 
 ## Session: posting
 
-`s.post(name="Main", dialect="", path=None, ..., result=None, collisions=None, options=None)` takes the plan from
+`s.post(name="Program1", dialect="", path=None, ..., result=None, collisions=None, options=None)` takes the plan from
 one of three places, in this order:
 
 1. `result=` when given;

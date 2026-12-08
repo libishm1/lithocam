@@ -677,9 +677,12 @@ class RobotModel:
             if caps:
                 self.links[link.get("name")] = caps
         self.wire = None
-        if wire is not None:                                    # (half span mm, bow depth mm, wire radius mm)
-            h, d, r = (float(v) for v in wire)
-            self.wire = (np.array([-h, 0.0, d]), np.array([h, 0.0, d]), r)
+        if wire is not None:                                    # (half, depth, r) or (guide_a, guide_b, r) in mm
+            if isinstance(wire[0], (list, tuple, np.ndarray)):
+                self.wire = (np.asarray(wire[0], dtype=float), np.asarray(wire[1], dtype=float), float(wire[2]))
+            else:
+                h, d, r = (float(v) for v in wire)
+                self.wire = (np.array([-h, 0.0, d]), np.array([h, 0.0, d]), r)
 
     def capsules(self, q) -> List[Tuple[str, np.ndarray, np.ndarray, float]]:
         tf = self.robot.link_transforms(q)

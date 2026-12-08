@@ -16,12 +16,17 @@ Robots
   the KUKA axis data of the KR 120 R2500 pro (KR_LIMITS below).
 - ABB IRB 6700-200/2.60: joint origins, axes, limits and meshes from ROS-Industrial abb
   (abb_irb6700_support/urdf/irb6700_200_260_macro.xacro, Apache-2.0).
+- UR20 and UR30: joint origins and limits from Universal_Robots_ROS2_Description (config/<robot>/
+  default_kinematics.yaml, joint_limits.yaml, urdf/ur_macro.xacro; BSD-3-Clause). See UR_E_KIN. No UR mesh is in
+  this repository (UR's meshes of these two robots are under UR's Graphical Documentation terms, not open source):
+  the collision and display shapes are lithocam's own cylinders and boxes (ur_e_shapes, Apache-2.0). A user may
+  fetch UR's meshes for display (tools/fetch_ur_meshes.py); they never enter the cell files.
 
 Collision geometry is primitive (cylinders and boxes) sized to enclose each link roughly. It is for reachability
 and gross collision checks, not for clearance work near the robot; swap in the vendor meshes for that.
 
 Cells (each arm on a fixed base, with its diamond-wire bow on tool0)
-- ur10e, kr120, kr480_r3330_mt, kr500_r2830_mt, irb6700
+- ur10e, kr120, kr480_r3330_mt, kr500_r2830_mt, irb6700, ur20, ur30
 
 cells/maker_data.json (MAKER_DATA below) names the maker document behind each cell's ranges and speeds. A cell file
 is for one robot variant only.
@@ -144,6 +149,164 @@ def ur10e_body(prefix=""):
 
 UR_LINKS = ["base_link", "shoulder_link", "upper_arm_link", "forearm_link", "wrist_1_link", "wrist_2_link",
             "wrist_3_link"]
+
+# ---------------------------------------------------------------- UR20 and UR30
+# Every number below is copied from Universal_Robots_ROS2_Description, commit
+# 0eb1a861f7772fceb38510d90fa2f98ec668070c (2026-11-03; the URDF, xacro and config are BSD-3-Clause; no UR mesh is
+# used here, see ur_e_shapes). The joint chain is the one urdf/ur_macro.xacro
+# builds (lines 300-474): base_link -> base_link_inertia (rpy 0 0 pi, line 315) -> shoulder_pan_joint ... wrist_3_joint,
+# each joint origin the kinematics yaml entry of its child link (lines 320, 332, 344, 356, 368, 380). Here the
+# base_link_inertia turn is folded into shoulder_pan_joint (as for the UR10e above; exact because the shoulder
+# origin is on the z axis with no rotation, checked in ur_e_body), and tool0 is wrist_3_link (the upstream
+# wrist_3 -> flange (rpy 0 -pi/2 -pi/2, line 423) -> tool0 (rpy pi/2 0 pi/2, line 472) turns compose to identity;
+# tests/test_ur20_ur30.py checks the whole chain against the upstream one).
+UR_E_SOURCE = "Universal_Robots_ROS2_Description 0eb1a861f7772fceb38510d90fa2f98ec668070c"
+UR_E_KIN = {
+    # config/<robot>/default_kinematics.yaml: (x, y, z), (roll, pitch, yaw) per child link; file lines in comments
+    "ur20": {
+        "shoulder": ((0.0, 0.0, 0.23630000000000001), (0.0, 0.0, 0.0)),                           # lines 2-8
+        "upper_arm": ((0.0, 0.0, 0.0), (1.570796327, 0.0, 0.0)),                                  # lines 9-15
+        "forearm": ((-0.86199999999999999, 0.0, 0.0), (0.0, 0.0, 0.0)),                           # lines 16-22
+        "wrist_1": ((-0.72870000000000001, 0.0, 0.20100000000000001), (0.0, 0.0, 0.0)),           # lines 23-29
+        "wrist_2": ((0.0, -0.1593, -3.2672976162492252e-11), (1.570796327, 0.0, 0.0)),            # lines 30-36
+        "wrist_3": ((0.0, 0.15429999999999999, -3.1647459019915597e-11),
+                    (1.5707963265897931, 3.1415926535897931, 3.1415926535897931)),                # lines 37-43
+    },
+    "ur30": {
+        "shoulder": ((0.0, 0.0, 0.23630000000000001), (0.0, 0.0, 0.0)),                           # lines 2-8
+        "upper_arm": ((0.0, 0.0, 0.0), (1.570796327, 0.0, 0.0)),                                  # lines 9-15
+        "forearm": ((-0.63700000000000001, 0.0, 0.0), (0.0, 0.0, 0.0)),                           # lines 16-22
+        "wrist_1": ((-0.50370000000000004, 0.0, 0.20100000000000001), (0.0, 0.0, 0.0)),           # lines 23-29
+        "wrist_2": ((0.0, -0.1593, -3.2672976162492252e-11), (1.570796327, 0.0, 0.0)),            # lines 30-36
+        "wrist_3": ((0.0, 0.15429999999999999, -3.1647459019915597e-11),
+                    (1.5707963265897931, 3.1415926535897931, 3.1415926535897931)),                # lines 37-43
+    },
+}
+# config/<robot>/joint_limits.yaml (ur20 and ur30 files are identical): (min, max) deg and velocity deg/s, lines
+# 15-17, 25-27, 45-47, 55-57, 65-67, 75-77. Upstream names its source in lines 5-6: "Universal Robots e-Series, User
+# Manual, UR20, Version 5.14" (also for the UR30). The elbow +-180 deg is upstream's own choice (lines 35-44: "we
+# artificially limit this joint to half its actual joint position limit" for planning); kept, it is the narrower one.
+# Acceleration limits are not publicly available (upstream lines 9, 19, ...); none is written.
+UR_E_LIMITS = [(-360.0, 360.0, 120.0), (-360.0, 360.0, 120.0), (-180.0, 180.0, 150.0), (-360.0, 360.0, 210.0),
+               (-360.0, 360.0, 210.0), (-360.0, 360.0, 210.0)]
+# Collision and display shapes of the UR20 and UR30 (lithocam's own, Apache-2.0; no UR mesh is used or shipped).
+# Each link is a union of cylinders ("cyl", end point, end point, radius; metres, in this file's link frames) and
+# boxes ("box", low corner, high corner). Sizes:
+# - joint positions (a2, a3, d1, d4, d5, d6): UR_E_KIN above; base diameter 245 mm: UR20-1750 and UR30-1300 Technical
+#   Data Sheets (Universal Robots, updated November 2026, page 1 "Footprint 245 mm" and page 2 drawing, "245"),
+#   https://www.universal-robots.com/manuals/EN/DataSheets/UR20-1750_techsheet_pdf_online/UR20-1750_techsheet_en.pdf
+#   and .../UR30-1300_techsheet_pdf_online/UR30-1300_techsheet_en.pdf. The data sheets give no link diameters.
+# - link sections: measured on 2026-12-07 from UR's collision STL and visual COLLADA files of
+#   Universal_Robots_ROS2_Description 0eb1a86 (meshes/ur20, meshes/ur30; a local copy, read for the measurement only,
+#   not in this repository): each shape is the measured extent plus 10 mm, rounded outward to 0.5 mm.
+# Margin (conservative, the real link inside): every sampled point of UR's surfaces (collision triangles sampled, visual
+# vertices) is at least 9 mm inside the union on wrist_3_link and at least 9.5 mm on the other links (sampled check,
+# 100 directions; tests/test_ur20_ur30.py repeats it when the user's fetched meshes are present). Two faces have no
+# margin: the base mounting face (z = 0 of base_link) and the tool flange face (z = 0 of wrist_3_link), the planes the
+# robot and the tool are bolted to. The wrist_3 radius below z -0.04 m is 62.5 mm (not 66) and the wrist_1 corner box
+# stops at y -0.095 m, so that wrist_1 and wrist_3 (two links apart) never overlap at any wrist_2 angle (gap >= 1.8 mm;
+# the real gap is about 19 mm). Known excess: the forearm's wrist-end box (up to 136.5 mm) and wrist_2 (down to
+# 129.5 mm in forearm z) meet when wrist_2 is folded back over the forearm; the real gap there is 14 to 17 mm. With
+# the upper arm pointing down, its shoulder-end box meets the base cylinder; the real gap there is 3 to 7 mm.
+UR_E_A = {r: (UR_E_KIN[r]["forearm"][0][0], UR_E_KIN[r]["wrist_1"][0][0]) for r in UR_E_KIN}   # (a2, a3)
+
+
+def ur_e_shapes(robot):
+    """Per link: the collision and display shapes of the UR20 or UR30 (see the comment above)."""
+    a2, a3 = UR_E_A[robot]
+    return {
+        "base_link": [("cyl", (0, 0, 0), (0, 0, 0.119), 0.133)],
+        "shoulder_link": [("box", (-0.101, -0.144, -0.138), (0.101, 0.100, 0.107))],
+        "upper_arm_link": [("cyl", (0, 0, 0.1185), (0, 0, 0.362), 0.1035),              # shoulder housing
+                           ("box", (-0.145, -0.1005, 0.1185), (0, 0.1005, 0.362)),      # housing to tube
+                           ("cyl", (0, 0, 0.26), (a2, 0, 0.26), 0.1025),                # tube
+                           ("box", (a2, -0.086, 0.1325), (a2 + 0.11, 0.086, 0.3475)),   # tube to elbow
+                           ("cyl", (a2, 0, 0.1185), (a2, 0, 0.362), 0.088)],            # elbow housing
+        "forearm_link": [("cyl", (0, 0, -0.046), (0, 0, 0.158), 0.088),                 # elbow housing
+                         ("box", (-0.15, -0.0855, -0.046), (0, 0.0855, 0.158)),         # housing to tube
+                         ("cyl", (0, 0, 0.043), (a3, 0, 0.043), 0.085),                 # tube
+                         ("box", (a3, -0.06, -0.0195), (a3 + 0.12, 0.06, 0.1365)),      # tube to wrist cap
+                         ("cyl", (a3, 0, -0.0195), (a3, 0, 0.1365), 0.062)],            # wrist cap
+        "wrist_1_link": [("cyl", (0, 0, -0.0875), (0, 0, 0.062), 0.0625),
+                         ("cyl", (0, -0.095, 0), (0, 0, 0), 0.0625),
+                         ("box", (-0.0625, -0.095, -0.0875), (0.0625, 0, 0))],
+        "wrist_2_link": [("cyl", (0, 0, -0.085), (0, 0, 0.06), 0.0715),
+                         ("cyl", (0, 0, 0), (0, 0.0945, 0), 0.0715),
+                         ("box", (-0.0715, 0, -0.085), (0.0715, 0.0945, 0))],
+        "wrist_3_link": [("cyl", (0, 0, -0.0805), (0, 0, -0.04), 0.0625),
+                         ("cyl", (0, 0, -0.04), (0, 0, 0.0), 0.066)],
+    }
+
+
+def shape_xml(s):
+    """URDF visual + collision of one UR_E shape (an axis-parallel cylinder or box)."""
+    if s[0] == "box":
+        lo, hi = s[1], s[2]
+        size = [_round(h - l) for l, h in zip(lo, hi)]
+        return box(*size, xyz=" ".join(_num(_round((l + h) / 2)) for l, h in zip(lo, hi)))
+    _, p0, p1, r = s
+    d = [b - a for a, b in zip(p0, p1)]
+    axis = [i for i in range(3) if d[i]]
+    if len(axis) != 1:
+        raise ValueError("cylinder not parallel to an axis: {}".format(s))
+    rpy = {0: "0 {} 0".format(D90), 1: "{} 0 0".format(D90), 2: "0 0 0"}[axis[0]]
+    return cyl(r, _round(abs(d[axis[0]])), xyz=" ".join(_num(_round((a + b) / 2)) for a, b in zip(p0, p1)), rpy=rpy)
+
+
+def _round(v):
+    return round(float(v), 9)
+
+
+UR_E_LABEL = {"ur20": "UR20", "ur30": "UR30"}
+
+
+def _num(v):
+    """Shortest text of a float that reads back as the same double (-0 written as 0)."""
+    v = float(v)
+    return repr(0.0 if v == 0 else v)
+
+
+def ur_e_dh(robot):
+    """UR DH parameters (d1, a2, a3, d4, d5, d6) of a UR_E_KIN robot, read off its kinematics entries."""
+    k = UR_E_KIN[robot]
+    return dict(d1=k["shoulder"][0][2], a2=k["forearm"][0][0], a3=k["wrist_1"][0][0], d4=k["wrist_1"][0][2],
+                d5=-k["wrist_2"][0][1], d6=k["wrist_3"][0][1])
+
+
+def ur_e_body(robot, prefix=""):
+    """URDF body of the UR20 or UR30 from UR_E_KIN, UR_E_LIMITS and ur_e_shapes (joint layout of the UR10e above)."""
+    p = prefix
+    k = UR_E_KIN[robot]
+    (sx, sy, sz), srpy = k["shoulder"]
+    if sx or sy or any(srpy):
+        raise ValueError("{}: shoulder origin off the z axis or turned: the base_link_inertia fold is not exact"
+                         .format(robot))
+    s = ""
+    shapes = ur_e_shapes(robot)
+    for n in UR_LINKS:
+        s += link(p + n, "".join(shape_xml(sh) for sh in shapes[n]))
+    s += link(p + "tool0")
+    names = ["shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint", "wrist_1_joint", "wrist_2_joint",
+             "wrist_3_joint"]
+    entries = ["shoulder", "upper_arm", "forearm", "wrist_1", "wrist_2", "wrist_3"]
+    for i, (jn, e) in enumerate(zip(names, entries)):
+        xyz, rpy = k[e]
+        if e == "shoulder":
+            rpy = (0.0, 0.0, PI)               # base_link -> base_link_inertia (ur_macro.xacro line 315), folded
+        lo, hi, v = UR_E_LIMITS[i]
+        s += joint(p + jn, "revolute", p + UR_LINKS[i], p + UR_LINKS[i + 1], " ".join(_num(x) for x in xyz),
+                   rpy=" ".join(_num(x) for x in rpy), axis="0 0 1", lo=math.radians(lo), hi=math.radians(hi),
+                   vel=math.radians(v))
+    s += joint(p + "wrist_3-tool0", "fixed", p + "wrist_3_link", p + "tool0")
+    return s
+
+
+def ur_e_plugins(robot):
+    """Kinematics plugins of a UR20/UR30 cell: UR_PLUGINS with the robot's DH parameters."""
+    dh = ur_e_dh(robot)
+    return UR_PLUGINS.replace("params: {d1: 0.1807, a2: -0.6127, a3: -0.57155, d4: 0.17415, d5: 0.11985, d6: 0.11655}",
+                              "params: {{{}}}".format(", ".join("{}: {}".format(n, _num(dh[n]))
+                                                                for n in ("d1", "a2", "a3", "d4", "d5", "d6"))))
 
 # ---------------------------------------------------------------- KR120 R2500 PRO
 # Axis ranges (deg) and speeds with rated payload (deg/s) of the KR 120 R2500 pro, standard floor version: KUKA
@@ -323,6 +486,8 @@ WIRE_TOOLS = {
 WIRE_TOOLS["kr480_r3330_mt"] = WIRE_TOOLS["kr500_r2830_mt"] = WIRE_TOOLS["kr120"]
 # the IRB 6700-200/2.60 (200 kg payload) carries it too
 WIRE_TOOLS["irb6700"] = WIRE_TOOLS["kr120"]
+# the UR20 and UR30 cells carry the UR10e's light bow (example geometry, as for every bow here; no mass stated)
+WIRE_TOOLS["ur20"] = WIRE_TOOLS["ur30"] = WIRE_TOOLS["ur10e"]
 
 
 def wire_tool_parts(t):
@@ -424,6 +589,48 @@ MAKER_DATA = {
                "axis 1 +-220 deg and axis 6 up to +-93.7 revolutions are options, not used"],
         cable_options=["integrated dress pack option: axis 5 +-120 deg, axis 6 +-220 deg (bare +-130, +-360)"]),
 }
+# UR20 and UR30 (added 2026-12-07): ranges and speeds are the upstream config/<robot>/joint_limits.yaml values
+# (UR_E_LIMITS). Upstream names the UR20 User Manual 5.14 as their source, for the UR30 too; that manual was not
+# read here. The speeds match UR's data sheets (D_UR_SHEET, read 2026-12-07); the ranges do in part: the sheets give
+# +-360 deg for every joint, the cell keeps upstream's narrower elbow +-180 deg. Status "verified in part"; the
+# ranges and speeds are to be verified on the controller (Installation > Safety > Joint Limits). URSim e-Series 5.26.3
+# reports +-6.3355 rad on every joint and maximum speeds 131.5, 131.5, 161.5, 221.5, 221.5, 221.5 deg/s for both
+# robots (qms record URSIM_UR20_UR30_2026-12-07). The kinematics were compared with URSim's urcontrol.conf.UR20 /
+# .UR30 [DH] sections on 2026-12-07: identical.
+D_URE_CFG = dict(title="Universal_Robots_ROS2_Description config/{r}/joint_limits.yaml and default_kinematics.yaml",
+                 number="none", revision="commit 0eb1a861f7772fceb38510d90fa2f98ec668070c", date="2026-11-03",
+                 page="joint_limits.yaml lines 15-77 (positions, velocities); default_kinematics.yaml lines 2-43",
+                 url="https://github.com/UniversalRobots/Universal_Robots_ROS2_Description", host="Universal Robots")
+D_UR20_MAN = dict(title="Universal Robots e-Series, User Manual, UR20 (named by the upstream joint_limits.yaml lines "
+                        "5-6; not read for lithocam)", number="706-276-00", revision="Version 5.14",
+                  date="not recorded", page="not read",
+                  url="https://s3-eu-west-1.amazonaws.com/ur-support-site/203281/706-276-00_UR20_User_Manual_en_Global.pdf",
+                  host="Universal Robots")
+D_UR_SHEET = {r: dict(title="{} Generation 7 UR Series Technical Data Sheet".format(m), number="none printed",
+                      revision="Updated November 2026", date="2026-11 (read 2026-12-07)",
+                      page="page 1, 'Robot Arm Specification' and 'Motion' (Axis movement: Working range, Maximum "
+                           "speed); page 2, 'Dimensions and reach'",
+                      url="https://www.universal-robots.com/manuals/EN/DataSheets/{0}_techsheet_pdf_online/"
+                          "{0}_techsheet_en.pdf".format(m), host="Universal Robots")
+              for r, m in (("ur20", "UR20-1750"), ("ur30", "UR30-1300"))}
+# payload (kg; the extended value needs the manual's boundary conditions), reach (mm), weight without cable (kg)
+UR_E_SHEET = {"ur20": dict(payload_kg=20.0, payload_extended_kg=25.0, reach_mm=1750.0, weight_kg=64.0),
+              "ur30": dict(payload_kg=30.0, payload_extended_kg=35.0, reach_mm=1300.0, weight_kg=63.5)}
+for _r, _label in (("ur20", "UR20"), ("ur30", "UR30")):
+    _s = UR_E_SHEET[_r]
+    MAKER_DATA[_r] = dict(
+        status="verified in part", variant="{} (Universal Robots; data sheet: Generation 7 UR Series, PolyScope X; "
+                                           "URSim check: e-Series 5.26)".format(_label),
+        documents=[D_UR_SHEET[_r], dict(D_URE_CFG, title=D_URE_CFG["title"].format(r=_r)), D_UR20_MAN],
+        notes=["speeds 120, 120, 150, 210, 210, 210 deg/s: upstream config/{}/joint_limits.yaml, equal to the data "
+               "sheet's maximum speeds".format(_r),
+               "ranges +-360 deg except the elbow +-180 deg: upstream's planning limit (half the joint's range); the "
+               "data sheet gives +-360 deg for the elbow too. Verify the ranges and speeds on the controller",
+               "payload {payload_kg:g} kg ({payload_extended_kg:g} kg with the manual's boundary conditions), reach "
+               "{reach_mm:g} mm, weight {weight_kg:g} kg without cable: the data sheet page 1".format(**_s)]
+              + (["the upstream UR30 joint_limits.yaml names the UR20 manual as its source"] if _r == "ur30" else []),
+        cable_options=["not stated in the data sheet: the arm is cabled inside; a tool cable outside the arm needs "
+                       "its own allowance"])
 
 
 def maker_data_json(cells_xml):
@@ -637,6 +844,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", default=str(HERE), help="folder to write the cell files to (default: cells/)")
     ap.add_argument("--samples", type=int, default=SAMPLES, help="self-collision samples per cell")
+    ap.add_argument("--only", nargs="*", default=None,
+                    help="sample and write the SRDF of these cells only (every URDF and plugins file is written)")
     a = ap.parse_args(argv)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -664,9 +873,20 @@ def main(argv=None):
                                            irb6700_body() + wire_tool_xml("irb6700")), encoding="utf-8")
     (out / "irb6700_plugins.yaml").write_text(IRB_PLUGINS, encoding="utf-8")
     cells.append(("irb6700", "irb6700_plugins.yaml", KR_LINKS, tool_pairs("link_6", "link_5")))
+    # UR20 and UR30 (Universal_Robots_ROS2_Description values, UR_E_KIN) with the UR bow
+    for name in UR_E_KIN:
+        (out / (name + ".urdf")).write_text(urdf(name, joint("world-base", "fixed", "world", "base_link") +
+                                                 ur_e_body(name) + wire_tool_xml(name)), encoding="utf-8")
+        plugins = ur_e_plugins(name)
+        if plugins == UR_PLUGINS:
+            raise ValueError("{}: the UR10e DH parameters were not replaced in the plugins".format(name))
+        (out / (name + "_plugins.yaml")).write_text(plugins, encoding="utf-8")
+        cells.append((name, name + "_plugins.yaml", UR_LINKS, tool_pairs("wrist_3_link", "wrist_2_link")))
     (out / "maker_data.json").write_text(maker_data_json(
         {n: (out / (n + ".urdf")).read_text(encoding="utf-8") for n, *_ in cells}), encoding="utf-8")
     for name, plugins, links, tool in cells:
+        if a.only is not None and name not in a.only:
+            continue
         hits = write_srdf(name, out, group, plugins, links, tool, a.samples)
         met = {p: n for p, n in hits.items() if n}
         print("{}: {} candidates, {} met (checked), {} never met (excluded)".format(

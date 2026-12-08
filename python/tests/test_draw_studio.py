@@ -51,6 +51,11 @@ def test_catalogue_entries():
 
 def test_pen_text_and_svg_post_without_spindle(tmp_path):
     s = _session(tmp_path)
+    # the pen holder's sizes entered as a user would (cell setup: EXAMPLE spindle sizes block a machine post, owner
+    # decision 2026-12-06); the same numbers as the preset, labelled a TEST fixture
+    from cable_example import FIXTURE_NOTE
+    from lithocam.studio import spindles
+    s.station.spindle = dict(spindles.to_dict(spindles.preset("ur10e_pen_example")), source=FIXTURE_NOTE)
     svgf = tmp_path / "d.svg"
     svgf.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="60mm" viewBox="0 0 60 60">'
                     '<circle cx="30" cy="30" r="25"/><path d="M5,30 L55,30"/></svg>', encoding="utf-8")

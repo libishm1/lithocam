@@ -50,6 +50,18 @@ UR10E_DH = {"a": [0.0, -0.6127, -0.57155, 0.0, 0.0, 0.0],
             "d": [0.1807, 0.0, 0.0, 0.17415, 0.11985, 0.11655],
             "alpha": [math.pi / 2, 0.0, 0.0, math.pi / 2, -math.pi / 2, 0.0],
             "theta": [0.0] * 6}
+# UR20 and UR30: Universal_Robots_ROS2_Description 0eb1a86 config/<robot>/default_kinematics.yaml (d1 line 5, a2
+# line 17, a3 line 24, d4 line 26, d5 line 32, d6 line 39), equal to URSim e-Series 5.26.3 urcontrol.conf.UR20 and
+# .UR30 [DH] lines 11-13 (read in the image on 2026-12-07). alpha as the UR10e's.
+UR20_DH = {"a": [0.0, -0.862, -0.7287, 0.0, 0.0, 0.0],
+           "d": [0.2363, 0.0, 0.0, 0.201, 0.1593, 0.1543],
+           "alpha": [math.pi / 2, 0.0, 0.0, math.pi / 2, -math.pi / 2, 0.0],
+           "theta": [0.0] * 6}
+UR30_DH = {"a": [0.0, -0.637, -0.5037, 0.0, 0.0, 0.0],
+           "d": [0.2363, 0.0, 0.0, 0.201, 0.1593, 0.1543],
+           "alpha": [math.pi / 2, 0.0, 0.0, math.pi / 2, -math.pi / 2, 0.0],
+           "theta": [0.0] * 6}
+UR_DH = {"ur10e": UR10E_DH, "ur20": UR20_DH, "ur30": UR30_DH}
 DELTA_KEYS = ("delta_theta", "delta_a", "delta_d", "delta_alpha")
 LINK_NAMES = ["shoulder", "upper_arm", "forearm", "wrist_1", "wrist_2", "wrist_3"]
 JOINT_NAMES = ["shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint", "wrist_1_joint", "wrist_2_joint",

@@ -37,6 +37,10 @@ PARAMS = {
 # five dressing measurements (docs/STATUE_MILLING.md, studio.cell_limits).
 EXAMPLE_CABLE = {"wrist": {"measured_deg": 270.0, "date": "EXAMPLE, not a measurement"},
                  "table": {"measured_deg": 360.0, "date": "EXAMPLE, not a measurement"}}
+# The body clearance per rigid body class (owner's ruling of 2026-12-05: without it nothing is posted for the
+# machine). EXAMPLE values: 0 mm = contact only, the gap the planner keeps when none is entered; enter the
+# least gaps of your cell (mm per class: shank, holder, spindle, arm).
+EXAMPLE_BODY_CLEARANCE = {"shank": 0.0, "holder": 0.0, "spindle": 0.0, "arm": 0.0}
 
 
 def _bootstrap():
@@ -98,6 +102,7 @@ def main():
     try:
         s = api.Session(P["ROBOT"], material=P["MATERIAL"])
         s.set_cable_allowance(EXAMPLE_CABLE)            # EXAMPLE values, see EXAMPLE_CABLE
+        s.set_body_clearance(EXAMPLE_BODY_CLEARANCE)     # EXAMPLE values, see EXAMPLE_BODY_CLEARANCE
         if P["TOOL_LIBRARY"]:
             lib = Path(P["TOOL_LIBRARY"])
             s.load_tools(str(lib if lib.is_absolute() else Path(lithocam.__file__).resolve().parents[3] / lib))
@@ -105,27 +110,39 @@ def main():
             s.set_generation(P["KUKA_GENERATION"], note="ops_milling PARAMS")
         s.load_part(make_relief(str(out / "relief.npz"), P["WIDTH_MM"], P["RELIEF_MM"], P["BASE_MM"], P["GRID"]))
         s.add_target("approach", joints=[math.degrees(v) for v in api.program.HOME[P["ROBOT"]]])
-        p = s.program("Main")
+        p = s.program("Program1")
         p.add("set_tool", tool=P["ROUGH_TOOL"])
         p.add("movej", target="approach")
         p.add("rough_plane", tool=P["ROUGH_TOOL"], stepdown=P["ROUGH_STEPDOWN_MM"], stepover=P["ROUGH_STEPOVER_MM"],
               allowance=P["ROUGH_ALLOWANCE_MM"], feed=P["FEED_MM_MIN"], rpm=P["RPM"])
         p.add("set_tool", tool=P["FINISH_TOOL"])
-        p.add("raster", tool=P["FINISH_TOOL"], stepover=P["FINISH_STEPOVER_MM"], feed=P["FEED_MM_MIN"], rpm=P["RPM"])
+        # the finishing passes cover the relief face only (the panel, 0..WIDTH_MM in x and y), not the slab's sides in
+        # the stock margin: there the ball runs down the side wall with the cutter body in contact with it
+        face = "0,0,{w:g},{w:g}".format(w=float(P["WIDTH_MM"]))
+        p.add("raster", tool=P["FINISH_TOOL"], stepover=P["FINISH_STEPOVER_MM"], feed=P["FEED_MM_MIN"], rpm=P["RPM"],
+              boundary=face)
         p.add("waterline", tool=P["FINISH_TOOL"], stepdown=P["WATERLINE_STEPDOWN_MM"], feed=P["FEED_MM_MIN"],
-              rpm=P["RPM"])
+              rpm=P["RPM"], boundary=face)
         p.add("movej", target="approach")
-        r = s.simulate("Main", collisions=True)
+        # EXAMPLE link limits, unwind data, safe height and approach (studio.link_limits; no default)
+        from lithocam.studio.link_limits import set_example_link_data
+        set_example_link_data(s.station)
+        r = s.simulate("Program1", collisions=True)
         print(r.summary())
         for i in r.issues[:5]:
             print("  issue:", i.code, i.severity, "step", i.step, i.message.splitlines()[0][:120])
         if not r.ok:
             raise SystemExit("FIX: plan not OK; run lc_check.py station on {}".format(s.save(str(out / "m.lcs.json"))))
         station = s.save(str(out / "milling.lcs.json"))
-        text = s.post("Main")
+        text = s.post("Program1", sim_only=True)
     except api.ApiError as e:
         raise SystemExit("FIX: " + str(e).splitlines()[0])
-    (out / "Main.txt").write_text(text, encoding="utf-8")
+    # the one program writer: read back from disk before it is moved into place (round 7, decision 3)
+    from lithocam.studio import program as _program, progwrite
+    try:
+        progwrite.write_files([(out / "Program1.txt", text)], (out / "Program1.txt").stem)
+    except _program.PostRefused as e:
+        raise SystemExit("FIX: " + str(e).splitlines()[0])
     print("PASS ops_milling: rough_plane + raster + waterline on {}, {} samples, {} posted lines, {:.1f} s. Station {}"
           .format(P["ROBOT"], r.samples, len(text.splitlines()), time.perf_counter() - t0, station))
 

@@ -1181,7 +1181,7 @@ def post_checked(plan, machine, work_frame=None, operator_stops: bool = False) -
     mc = bs._machine(machine)
     recs = to_records(plan, Chain.from_dict(mc.chain), work_frame, operator_stops)
     texts = post.write_gcode(recs, mc, work_frame=work_frame)
-    return Posted(texts, recs, post.compare_gcode(recs, texts, mc, work_frame=work_frame),
+    return Posted(texts, recs, post.compare_gcode(recs, texts, mc, work_frame=work_frame, account=True),
                   bs.readback(texts, mc, plan.axis_cuts(), work_frame))
 
 

@@ -255,9 +255,9 @@ What a production post writes into the header (KRL and RAPID), and what it needs
 | `dry-run passed` | `controller limits: dry run passed on <date> at <where> (program <name>)` | nothing |
 
 ```python
-s.simulate("Main", collisions=True)
-text = s.post("Main", "rapid", options={"max_lines": 4000})                # posts the cached, checked plan
-text = s.post("Main", "krl", collisions=False, allow_no_collisions=True,  # explicit, recorded in the header
+s.simulate("Program1", collisions=True)
+text = s.post("Program1", "rapid", options={"max_lines": 4000})                # posts the cached, checked plan
+text = s.post("Program1", "krl", collisions=False, allow_no_collisions=True,  # explicit, recorded in the header
               allow_unknown_payload=True, allow_unverified_controller=True)
 s.set_controller(max_lines=900, allow_change_limits=True, change_note="shop limit")    # state: edited
 d = s.dry_run("dry/DRY_RUN.src")                    # build, read back and write the dry run package

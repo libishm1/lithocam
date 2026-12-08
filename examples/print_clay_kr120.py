@@ -31,6 +31,7 @@ def kr120(out: Path, frames: int):
     s = api.Session("kr120")
     s.station.spindle = "kr120_clay_extruder"
     s.station.cell_io = str(HERE / "data" / "print_kr120_clay_io.json")
+    s.station.axes = {"e2": "extruder"}         # the clay screw is the coordinated external axis E2 (declared, never guessed)
     s.station.turntable = {"diameter": 0.8, "height": 0.1, "driven": "operator"}   # the print bed on the table
     s.station.rapid_speed = 250.0
     s.set_work_frame([1.6, 0.0, 0.3])

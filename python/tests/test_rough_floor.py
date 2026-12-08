@@ -66,12 +66,25 @@ def _band_floor(r, x0, x1, level):
 
 
 def test_no_floor_gives_the_moves_and_the_stock_of_before():
-    """floor None: the moves and the stock values of d2d9947 (the commit before the argument), bit for bit on a
-    setup from above (digest taken there); a floor that holds no height anywhere changes nothing either, also on a
-    tilted setup."""
+    """floor None: the cutting moves and the stock values of d2d9947 (the commit before the argument), bit for bit
+    on a setup from above; a floor that holds no height anywhere changes nothing either, also on a tilted setup.
+    The digest of all moves was a8ace560... at d2d9947 and up to 29c7fc6. Since 2026-11-29 a rapid towards a cut
+    ends over the standing stock, not 2 mm over the level (tests/test_rough_ends.py), so the ends of those rapids
+    differ: the cutting moves and the stock are held to their digests of 29c7fc6, all moves to the digest of the
+    commit that made the change. Since round 11, rind, the gouge margin is exact, a link at the level tests every
+    square it passes and boundary passes visit what the carve claims: all three digests are those of that commit
+    (the rule of before still gives the old ones: tests/test_rough_margin.py)."""
     st, r = _rough(floor=None)
-    assert len(r.moves) == 96
-    assert _digest(r.moves, st) == "a8ace5600ca1fe1069be9cca7aa449d4c9ad3b91e9664537cdf89611dde3cfb6"
+    assert len(r.moves) == 141
+    h = hashlib.sha256()
+    for m in r.moves:
+        if m[0] in ("feed", "plunge"):
+            h.update(m[0].encode())
+            h.update((np.round(np.asarray(m[1], float), 9) + 0.0).tobytes())
+    assert h.hexdigest() == "497ea046b1961530bd69208f76d01ff9d78e8a120d68714cd409a069ea27d177"
+    assert hashlib.sha256(np.ascontiguousarray(st.sdf).tobytes()).hexdigest() == \
+        "e49dcecd04c4e15cd324e9c2a5cb77ecb808f493a20397bc401d7d2291e0ac1f"
+    assert _digest(r.moves, st) == "50c00d3107ddc4cd8e78de3fe76326cae679e42bc899496144f1563ec560b472"
     assert r.floor_skipped_mm2 is None and "floor_skipped_cm2" not in r.report()
     for tilt in (0.0, 60.0):
         st0, r0 = _rough(tilt=tilt)

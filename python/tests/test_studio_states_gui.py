@@ -395,13 +395,18 @@ def test_ready_line_and_contract_additions(qapp, monkeypatch):
         w.close()
 
 
-@pytest.mark.cable_stub          # TEST SHORTCUT: the window's built-in demo station (studio/app.py) has no cable data (tests/conftest.py)
 def test_post_gate_is_shown_not_changed_and_refusals_are_visible(qapp, monkeypatch, tmp_path):
     """The checklist rows 7 to 9 and window.post_gate() say what Post will do; Post then does exactly that: Ready =
     it posts without a question, Check = it asks for a recorded Yes (as many questions as the row lists), Blocked
     = it refuses without asking. A refused post is written beside the button. "Posted" is set only after the file
     is written."""
+    from cable_example import example_cable
     A, w = _studio(monkeypatch)
+    # 0ad142a / 6e6f417 / 8456b61 / 2b75b27: the demo station carries EXAMPLE link/home/enclosure data and no entered
+    # cell setup; replace with TEST fixture cell data as a user enters it so Post asks only about the unchecked plan
+    w.station.link_limits = w.station.safe_height_mm = w.station.approach_mm = w.station.unwind = None
+    w.station.home = w.station.cell_setup = None
+    example_cable(w.station)
     m = w.machine
     asked = []
     answer = [True]
@@ -499,9 +504,9 @@ def test_unsaved_changes_chip_cancel_question_and_small_screen(qapp, monkeypatch
         assert len(w.station.programs[0].steps) == n - 1
         w._mark_saved()
         assert m.is_in(D, D.SAVED) and "(not saved)" not in w.windowTitle()
-        # ---- the chip in the status bar while something runs; a click shows the panel
+        # ---- the chip in the status bar while something runs; a click shows the panel (a8eeb85: default name Program1)
         assert w.busy_label.isHidden()
-        assert w._simulate() is True and not w.busy_label.isHidden() and "Generating 'Main'" in w.busy_label.text()
+        assert w._simulate() is True and not w.busy_label.isHidden() and "Generating 'Program1'" in w.busy_label.text()
         w.progress_panel.setVisible(False)
         w.busy_label.click()
         assert not w.progress_panel.isHidden()

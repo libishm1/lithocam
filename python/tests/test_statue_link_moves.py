@@ -103,6 +103,11 @@ def test_the_cell_at_the_samples_the_expansion_adds_is_checked_before_planning()
             calls.append(float(e1))
             return 0.1 < float(e1) < 0.2                          # a contact while the table passes 6 to 11 deg
 
+        def in_collision_swept(self, qa, qb, ea=None, eb=None):
+            # a continuous check that finds nothing: since 2026-12-06 a cell without one fails closed (every pair
+            # marked, test_upright_fix5); this test is about the discrete samples the expansion adds
+            return False
+
     kinds = ["feed", "rapid", "rapid", "rapid", "feed"]
     qs = [_q(10, 50, 20), _q(10, 50, 23), _q(10, 50, 40), _q(10, 50, 40), _q(10, 50, 20)]
     E = np.array([0.0, 0.0, 0.0, math.radians(20.0), math.radians(20.0)])

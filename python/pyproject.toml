@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "lithocam"
-version = "0.1.0a2"
+version = "0.1.0a3"
 description = "Verified CAM building blocks for stone: kerf, scallop, and stone feature input from quiddity"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -31,11 +31,16 @@ mesh = ["manifold3d>=3.0", "numpy"]
 studio = ["PySide6>=6.6", "numpy"]
 # lithocam.gpu: optional float32 GPU kernels with NVIDIA Warp (Apache-2.0); the CPU code stays the reference (docs/GPU.md).
 gpu = ["warp-lang>=1.19", "numpy"]
+# lithocam.mcp: MCP servers (python -m lithocam.mcp.plan) with the official MCP Python SDK (MIT). Optional: lithocam
+# imports and its tests run without it (the MCP protocol tests skip).
+mcp = ["mcp>=1.25,<2"]
 
 [project.scripts]
 lithocam-features = "lithocam.features:main"
 # cross-platform studio launcher: finds the core, prints branch, commit and core path, starts the studio (docs/PLATFORMS.md)
 lithocam-studio = "lithocam.launcher:main"
+# MCP server (needs the `mcp` extra): READ and PLAN tools over the Session API, stdio only
+lithocam-mcp-plan = "lithocam.mcp.plan:main"
 
 [project.gui-scripts]
 # the same launcher without a console window (Windows); its messages are then not visible, so diagnose with lithocam-studio

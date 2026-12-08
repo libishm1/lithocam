@@ -51,9 +51,9 @@ if not res["ok"]:
 ## Leftover map (docs/LEFTOVER_MAP.md)
 
 ```python
-s.simulate("Main")
-s.stock_run("Main", cell_mm=1.0)                      # the stock cell is the owner's number; no default
-m = s.leftover_map("Main", stage="finish", sample_mm=1.0)
+s.simulate("Program1")
+s.stock_run("Program1", cell_mm=1.0)                      # the stock cell is the owner's number; no default
+m = s.leftover_map("Program1", stage="finish", sample_mm=1.0)
 print(m["legend"]); print(m["issues"])
 ```
 

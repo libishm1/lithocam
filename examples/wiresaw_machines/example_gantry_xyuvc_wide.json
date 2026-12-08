@@ -1,0 +1,597 @@
+{
+ "name": "example_gantry_xyuvc_wide",
+ "layout": "xyuvc",
+ "placeholder": true,
+ "axes": {
+  "trolley": "X",
+  "height": "Y",
+  "trolley2": "U",
+  "height2": "V",
+  "table": "C"
+ },
+ "limits": {
+  "trolley": [
+   -3000.0,
+   3000.0
+  ],
+  "height": [
+   0.0,
+   1800.0
+  ],
+  "trolley2": [
+   -3600.0,
+   3600.0
+  ],
+  "height2": [
+   0.0,
+   1800.0
+  ]
+ },
+ "table_unwind": "wrap360",
+ "table_axis_trolley": 0.0,
+ "feed_mode": "G94",
+ "rotary_feed_deg_min": null,
+ "arc_plane": null,
+ "kerf_mode": "cam",
+ "wire_diameter": 8.8,
+ "m_wire_start": 3,
+ "m_wire_stop": 5,
+ "m_coolant_on": 8,
+ "m_coolant_off": 9,
+ "m_program_end": 30,
+ "header": [
+  "(EXAMPLE PLACEHOLDER 5-axis gantry wire saw, WIDE TILT VARIANT: an example machine, not a product. No real machine is matched. Set every value from the real machine)"
+ ],
+ "footer": [],
+ "line_numbers": 10,
+ "max_lines": null,
+ "decimals": 3,
+ "lead_in": 0.0,
+ "lead_out": 0.0,
+ "carriage_spacing": 2500.0,
+ "max_wire_tilt_deg": 35.0,
+ "max_wire_yaw_deg": 8.0,
+ "end_margins": [
+  400.0,
+  400.0
+ ],
+ "sources": {
+  "wire_diameter": "EXAMPLE: READING B1, Discovery 5 listing (snippet, maker claim): 8.8 mm new wire",
+  "max_wire_tilt_deg": "EXAMPLE: assumed 35 deg for this example machine (task 3b, 2026-12-05: the twisted column's side faces need about 28 deg); no public source; not a product",
+  "max_wire_yaw_deg": "EXAMPLE: assumed, no public source",
+  "carriage_spacing": "EXAMPLE: assumed 2500 mm so the 1800 mm carriage travel reaches 35 deg of wire tilt (atan(1800 / 2500) = 35.8 deg); no public source",
+  "end_margins": "EXAMPLE: assumed, no public source",
+  "limits": "EXAMPLE: assumed, no public source (READING D2: no maker states a travel per axis)",
+  "m_codes": "EXAMPLE: assumed common ISO M-codes (M3, M5, M8, M9, M30); READING B2 found no program format for any wire saw",
+  "axes": "EXAMPLE: assumed letters X Y U V C; READING B1 found no maker that names its five axes",
+  "feed_mode": "EXAMPLE: assumed G94; READING B2 found no feed convention; feeds have no source and are the job's"
+ },
+ "notes": "EXAMPLE MACHINE, NOT A PRODUCT. A copy of example_gantry_xyuvc with a wider wire tilt (35 deg instead of 20 deg) and the columns 2500 mm apart instead of 4000 mm, so the twisted column's side faces can be shown cut. Every value is an EXAMPLE as in example_gantry_xyuvc; No real machine is matched. Only three stone makers gave usable numbers (READING part B) and none names its five axes. From the reading (maker claims on public pages, not measurements): wire tilt 20 deg (Breton Fuego), turntable endless (Breton, listings), block up to 2600 x 2600 x 1500 mm (listings, PBO), trolley deck 1400 x 2000 mm (one listing), wire 8.8 mm (one listing). Everything else is assumed and labelled so: the column spacing, every travel, the yaw limit, the end margins, the wheel diameter, every body section, the park position, the M-codes and the axis letters. A clean limit or collision result says nothing about a real machine. Layout xyuvc: the block stands on a turntable (C) on a rail trolley (X); two columns each carry a wire-wheel carriage with its own height (Y at column 0, V at column 1); column 1 can be offset along the rail (U, wire yaw). X, Y are the wire end at column 0 and U, V the wire end at column 1, relative to the table axis and the table top. The table is indexed: it turns only at the park position, wire stopped. World frame of the chain: x along the rail, y along the wire from column 0 to column 1, z up, origin on the floor under the middle of the wire. Wheel swivel, the shift of the wire's tangent point on a wheel with tilt, wire bow, lag and sag are not modelled. Feeds are not in this file: no public source gives one.",
+ "chain": {
+  "schema": "lithocam.machine/1",
+  "id": "example_gantry_xyuvc_wide",
+  "links": [
+   {
+    "name": "trolley",
+    "parent": "world",
+    "joint": {
+     "type": "prismatic",
+     "axis": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "origin": {
+      "xyz": [
+       0.0,
+       0.0,
+       400.0
+      ],
+      "rpy": [
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "limits": [
+      -3000.0,
+      3000.0
+     ],
+     "role": "trolley",
+     "word_map": {
+      "X": -1.0
+     },
+     "source": {
+      "origin": "EXAMPLE: assumed, deck top 400 mm above the floor, the table axis under the middle of the wire at trolley 0; no public source",
+      "limits": "EXAMPLE: assumed, no public source (READING D2: travels have no source)"
+     }
+    },
+    "bodies": [
+     {
+      "name": "deck",
+      "shape": "box",
+      "size": [
+       2000.0,
+       1400.0,
+       300.0
+      ],
+      "origin": {
+       "xyz": [
+        0.0,
+        0.0,
+        -150.0
+       ],
+       "rpy": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      },
+      "class": "trolley",
+      "cutting": false,
+      "source": "EXAMPLE: READING B1, unnamed listing (snippet, maker claim): trolley 1400 x 2000 mm; the long side along the rail and the thickness 300 mm are assumed, no public source"
+     }
+    ]
+   },
+   {
+    "name": "table",
+    "parent": "trolley",
+    "joint": {
+     "type": "revolute",
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "origin": {
+      "xyz": [
+       0.0,
+       0.0,
+       0.0
+      ],
+      "rpy": [
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "endless": true,
+     "role": "table",
+     "word": "C",
+     "source": "EXAMPLE: READING D2, turntable 360 deg, endless (Breton, listings; maker claims); the axis at the deck centre is assumed, no public source"
+    },
+    "bodies": [
+     {
+      "name": "disc",
+      "shape": "cylinder",
+      "size": [
+       1000.0,
+       200.0
+      ],
+      "origin": {
+       "xyz": [
+        0.0,
+        0.0,
+        100.0
+       ],
+       "rpy": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      },
+      "class": "table",
+      "cutting": false,
+      "source": "EXAMPLE: assumed turntable radius 1000 mm and thickness 200 mm, no public source"
+     }
+    ]
+   },
+   {
+    "name": "column0",
+    "parent": "world",
+    "joint": {
+     "type": "fixed",
+     "origin": {
+      "xyz": [
+       0.0,
+       -1250.0,
+       0.0
+      ],
+      "rpy": [
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "source": "EXAMPLE: assumed, wire end 0 stands 1250 mm from the table axis along the wire (wide variant); no public source"
+    },
+    "bodies": [
+     {
+      "name": "post",
+      "shape": "box",
+      "size": [
+       300.0,
+       300.0,
+       3000.0
+      ],
+      "origin": {
+       "xyz": [
+        -400.0,
+        -350.0,
+        1500.0
+       ],
+       "rpy": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      },
+      "class": "column",
+      "cutting": false,
+      "source": "EXAMPLE: assumed column section and height, no public source"
+     }
+    ]
+   },
+   {
+    "name": "carriage0",
+    "parent": "column0",
+    "joint": {
+     "type": "prismatic",
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "origin": {
+      "xyz": [
+       0.0,
+       0.0,
+       600.0
+      ],
+      "rpy": [
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "limits": [
+      0.0,
+      1800.0
+     ],
+     "role": "height",
+     "word": "Y",
+     "source": {
+      "origin": "EXAMPLE: assumed, the joint's zero puts wire end 0 level with the table top (600 mm above the floor); no public source",
+      "limits": "EXAMPLE: assumed, to pass over the 1500 mm block height of READING D2; no maker states a travel"
+     }
+    },
+    "bodies": [
+     {
+      "name": "saddle",
+      "shape": "box",
+      "size": [
+       360.0,
+       360.0,
+       500.0
+      ],
+      "origin": {
+       "xyz": [
+        -400.0,
+        -350.0,
+        300.0
+       ],
+       "rpy": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      },
+      "class": "carriage",
+      "cutting": false,
+      "source": "EXAMPLE: assumed carriage section, no public source"
+     },
+     {
+      "name": "arm",
+      "shape": "box",
+      "size": [
+       400.0,
+       120.0,
+       120.0
+      ],
+      "origin": {
+       "xyz": [
+        -200.0,
+        -110.0,
+        300.0
+       ],
+       "rpy": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      },
+      "class": "carriage",
+      "cutting": false,
+      "source": "EXAMPLE: assumed wheel arm, no public source"
+     },
+     {
+      "name": "wheel",
+      "shape": "cylinder",
+      "size": [
+       300.0,
+       60.0
+      ],
+      "origin": {
+       "xyz": [
+        0.0,
+        0.0,
+        300.0
+       ],
+       "rpy": [
+        0.0,
+        90.0,
+        0.0
+       ]
+      },
+      "class": "wheel",
+      "cutting": false,
+      "source": "EXAMPLE: assumed wheel diameter 600 mm and width 60 mm, no public source (READING D2: wheel diameters have no source)"
+     }
+    ]
+   },
+   {
+    "name": "column1",
+    "parent": "world",
+    "joint": {
+     "type": "prismatic",
+     "axis": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "origin": {
+      "xyz": [
+       0.0,
+       1250.0,
+       0.0
+      ],
+      "rpy": [
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "limits": [
+      -600.0,
+      600.0
+     ],
+     "role": "trolley2",
+     "word_map": {
+      "U": 1.0,
+      "X": -1.0
+     },
+     "source": {
+      "origin": "EXAMPLE: assumed, wire end 1 stands 1250 mm from the table axis along the wire (wide variant); no public source",
+      "limits": "EXAMPLE: assumed offset of column 1 along the rail (wire yaw); READING B1 found no maker that names its fifth axis"
+     }
+    },
+    "bodies": [
+     {
+      "name": "post",
+      "shape": "box",
+      "size": [
+       300.0,
+       300.0,
+       3000.0
+      ],
+      "origin": {
+       "xyz": [
+        -400.0,
+        350.0,
+        1500.0
+       ],
+       "rpy": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      },
+      "class": "column",
+      "cutting": false,
+      "source": "EXAMPLE: assumed column section and height, no public source"
+     }
+    ]
+   },
+   {
+    "name": "carriage1",
+    "parent": "column1",
+    "joint": {
+     "type": "prismatic",
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "origin": {
+      "xyz": [
+       0.0,
+       0.0,
+       600.0
+      ],
+      "rpy": [
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "limits": [
+      0.0,
+      1800.0
+     ],
+     "role": "height2",
+     "word": "V",
+     "source": {
+      "origin": "EXAMPLE: assumed, the joint's zero puts wire end 1 level with the table top (600 mm above the floor); no public source",
+      "limits": "EXAMPLE: assumed, to pass over the 1500 mm block height of READING D2; no maker states a travel"
+     }
+    },
+    "bodies": [
+     {
+      "name": "saddle",
+      "shape": "box",
+      "size": [
+       360.0,
+       360.0,
+       500.0
+      ],
+      "origin": {
+       "xyz": [
+        -400.0,
+        350.0,
+        300.0
+       ],
+       "rpy": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      },
+      "class": "carriage",
+      "cutting": false,
+      "source": "EXAMPLE: assumed carriage section, no public source"
+     },
+     {
+      "name": "arm",
+      "shape": "box",
+      "size": [
+       400.0,
+       120.0,
+       120.0
+      ],
+      "origin": {
+       "xyz": [
+        -200.0,
+        110.0,
+        300.0
+       ],
+       "rpy": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      },
+      "class": "carriage",
+      "cutting": false,
+      "source": "EXAMPLE: assumed wheel arm, no public source"
+     },
+     {
+      "name": "wheel",
+      "shape": "cylinder",
+      "size": [
+       300.0,
+       60.0
+      ],
+      "origin": {
+       "xyz": [
+        0.0,
+        0.0,
+        300.0
+       ],
+       "rpy": [
+        0.0,
+        90.0,
+        0.0
+       ]
+      },
+      "class": "wheel",
+      "cutting": false,
+      "source": "EXAMPLE: assumed wheel diameter 600 mm and width 60 mm, no public source (READING D2: wheel diameters have no source)"
+     }
+    ]
+   }
+  ],
+  "frames": {
+   "tool": {
+    "link": "carriage0",
+    "origin": {
+     "xyz": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "rpy": [
+      0.0,
+      0.0,
+      0.0
+     ]
+    },
+    "source": "EXAMPLE: not a measured value. The chain layer asks for a tool frame; it is the wire end at column 0"
+   },
+   "work": {
+    "link": "table",
+    "origin": {
+     "xyz": [
+      0.0,
+      0.0,
+      200.0
+     ],
+     "rpy": [
+      0.0,
+      0.0,
+      0.0
+     ]
+    },
+    "source": "EXAMPLE: assumed, the centre of the table top, 200 mm above the deck top; no public source"
+   },
+   "wire0": {
+    "link": "carriage0",
+    "origin": {
+     "xyz": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "rpy": [
+      0.0,
+      0.0,
+      0.0
+     ]
+    },
+    "source": "EXAMPLE: assumed, the wire leaves wheel 0 at its lowest point; the shift of that point with tilt is not modelled; no public source"
+   },
+   "wire1": {
+    "link": "carriage1",
+    "origin": {
+     "xyz": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "rpy": [
+      0.0,
+      0.0,
+      0.0
+     ]
+    },
+    "source": "EXAMPLE: assumed, the wire leaves wheel 1 at its lowest point; the shift of that point with tilt is not modelled; no public source"
+   }
+  },
+  "spans": [
+   {
+    "name": "wire",
+    "from": "wire0",
+    "to": "wire1",
+    "radius": 4.4,
+    "class": "wire",
+    "source": "EXAMPLE: READING B1, Discovery 5 listing (snippet, maker claim): 8.8 mm new wire"
+   }
+  ],
+  "park": {
+   "trolley": 2800.0,
+   "carriage0": 1800.0,
+   "column1": 0.0,
+   "carriage1": 1800.0,
+   "source": "EXAMPLE: assumed, the trolley drawn back along the rail and both carriages at the top; no public source"
+  }
+ }
+}

@@ -39,7 +39,7 @@ def _records(call=True, e1=False, with_tool=True):
     P = T.copy()
     P[:3, 3] = [0.6, 0.0, 0.3]
     q = [0.0, -1.2, 1.4, -1.8, -1.57, 0.0]
-    recs = [post.Rec("start", {"name": "conf"})]
+    recs = [post.Rec("start", dict({"name": "conf"}, **({"axes": {"e1": "turntable"}} if e1 else {})))]   # declared (fix 5)
     if with_tool:
         recs.append(post.Rec("tool", {"id": "W7", "tcp": np.eye(4).tolist(), "mass": 4.0}))
     recs += [post.Rec("speed", {"joint": 0.2, "linear": 100.0}),
@@ -48,6 +48,9 @@ def _records(call=True, e1=False, with_tool=True):
              post.Rec("io_set", {"port": 3, "value": True}), post.Rec("io_wait", {"port": 4, "value": True})]
     if call:
         recs.append(post.Rec("call", {"name": "SpindleOn"}))
+        # round 8: a call names a declared routine of the cell (the cell I/O definition's routine list)
+        recs.append(post.Rec("io_map", {"path": "test", "io": {"schema": cell_io.SCHEMA, "name": "test cell",
+                                                               "controller": "krl", "routines": {"SpindleOn": []}}}))
     recs.append(post.Rec("end"))
     return recs
 
@@ -499,7 +502,9 @@ def test_kuka_plugin_posts_keep_their_validation_level_and_generate_for_both_fam
         assert i.validation in ("parsed", "generated only")               # read-back exists; no simulator check
         r = posts_compat.post_program(recs, n)
         assert r.files and (i.parser is None or r.readback == "PASS"), (n, r.readback)
-    assert "EXT BAS" in posts_compat.write(recs, "kuka_krc2") and "EXT BAS" not in posts_compat.write(recs, "kuka_krc4")
+    # round 11: write hands out SIMULATION ONLY text only; the program text of the inspection is the same check
+    assert "EXT BAS" in posts_compat.post_program(recs, "kuka_krc2").text() and \
+        "EXT BAS" not in posts_compat.post_program(recs, "kuka_krc4").text()
 
 
 @pytest.mark.generation_unset
@@ -509,5 +514,7 @@ def test_a_plugin_post_of_the_other_generation_is_refused(tmp_path):
     s.set_generation("KR C2")
     with pytest.raises(api.ApiError, match="written for KR C4, this station is set to KR C2"):
         s.post("Main", "kuka_krc4", allow_no_collisions=True)
-    text = s.post("Main", "kuka_krc2", allow_no_collisions=True)
+    with pytest.raises(api.ApiError, match="not yet verified for machine use"):          # owner decision 2026-12-06
+        s.post("Main", "kuka_krc2", allow_no_collisions=True)
+    text = s.post("Main", "kuka_krc2", allow_no_collisions=True, simulation_only=True)
     assert "EXT BAS" in text

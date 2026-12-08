@@ -98,6 +98,38 @@ def test_nothing_is_invented_when_no_mass_is_known():
     assert all(p.cog_mm is None and p.body_masses_kg is None for p in spindles.PRESETS.values())
 
 
+def test_a_bad_stated_tool_load_datum_makes_the_payload_not_known():
+    """Wiresaw fixes 8, finding 2 (audit of round 7): tool_payload took mass_kg True as 1 kg and inf as a mass, a
+    cog_mm (0, 0, NaN) or (True, False, 100) as stated, and raised a raw OverflowError on 10**400. It now uses realnum:
+    a stated datum that is present but not a value makes the payload not known ({"mass": None} with the reason), never
+    a fall back to another case; the post then refuses (ruling D10). None and 0 stay "not entered"."""
+    nan, inf, big = float("nan"), float("inf"), 10 ** 400
+    ok = cog.tool_payload(_sp(mass_kg=10.0, cog_mm=(0.0, 0.0, 150.0)), TOOL, 30.0)              # controls
+    assert ok["mass"] == 10.0 and ok["cog_case"] == "stated"
+    for m in (np.int64(10), np.float32(10.0)):
+        assert cog.tool_payload(_sp(mass_kg=m, cog_mm=(0.0, 0.0, 150.0)), TOOL, 30.0)["mass"] == 10.0, m
+    assert cog.tool_payload(_sp(mass_kg=10.0, cog_mm=np.array([0.0, 0.0, 150.0])), TOOL, 30.0)["cog_case"] == "stated"
+    assert cog.tool_payload(_sp(mass_kg=0.0, body_masses_kg={"body": 8.0, "nose": 2.0}), TOOL, 30.0)["mass"] == 10.0
+    cases = [dict(mass_kg=v, cog_mm=(0.0, 0.0, 150.0)) for v in (True, np.bool_(True), inf, nan, -10.0, big, "10")]
+    cases += [dict(mass_kg=10.0, cog_mm=c) for c in ((0, 0, nan), (True, False, 100), (0, 0, big), (0, 0), "abc",
+                                                     (0, 0, inf), ("0", 0, 100))]
+    cases += [dict(body_masses_kg={"body": v, "nose": 2.0}) for v in (True, inf, nan, -8.0, big, "8")]
+    cases += [dict(mass_kg=10.0, body_masses_kg={"nose": inf})]
+    for kw in cases:
+        pl = cog.tool_payload(_sp(**kw), TOOL, 30.0)                    # never a raw error
+        assert pl["mass"] is None and "not used" in pl["mass_text"], (kw, pl)
+        assert post.payload(pl)[0] is None, kw
+    for kw in (dict(cutter_mass=v) for v in (True, inf, nan, -1.0, big)):
+        pl = cog.tool_payload(_sp(body_masses_kg={"body": 8.0, "nose": 2.0}), TOOL, 30.0, **kw)
+        assert pl["mass"] is None and "cutter" in pl["mass_text"], (kw, pl)
+    pl = cog.tool_payload(_sp(body_masses_kg={"body": 8.0, "nose": 2.0}), TOOL, 30.0, ext_mm=50.0, holder_mass=nan)
+    assert pl["mass"] is None and "holder" in pl["mass_text"], pl
+    pl = cog.tool_payload(_sp(body_masses_kg={"body": 1e308, "nose": 1e308}), TOOL, 30.0)   # finite, overflows
+    assert pl["mass"] is None and "overflows" in pl["mass_text"], pl
+    with pytest.raises(ValueError, match="not known.*overflows a float"):   # the KRL post refuses it, with the reason
+        _krl(pl)
+
+
 # ---------------------------------------------------------------- the placeholder path
 def test_side_mounted_spindle_without_body_sizes_gets_the_placeholder():
     sp = spindles.Spindle("side", "side mount", mass_kg=12.0, tcp_flange=(100.0, 0.0, 300.0, 0.0, 0.0, 0.0))
@@ -116,9 +148,34 @@ def test_a_coaxial_placeholder_is_on_the_flange_axis_at_half_the_stack():
     assert cog.placeholder_cog(T) == pytest.approx([0.0, 0.0, 200.0])
 
 
-def test_masses_that_do_not_add_up_fall_back_to_the_placeholder():
-    sp = _sp(mass_kg=5.0, body_masses_kg={"body": 6.0})
-    assert cog.tool_payload(sp, TOOL, 30.0)["cog_case"] == "placeholder"
+def test_masses_that_contradict_the_total_are_not_known():
+    """Wiresaw fixes 9, finding 5 (audit of round 8; tightened from "fall back to the placeholder"): body masses that
+    reach or pass the stated total while a body has none (body 6 or 20 kg, total 5 or 10 kg; body 10 = total 10)
+    contradict each other: mass None with the reason, never a placeholder at the stated total. The KRL post refuses it
+    with the reason. Control: body 2 kg of a 10 kg total shares the rest by volume."""
+    for kw in (dict(mass_kg=5.0, body_masses_kg={"body": 6.0}), dict(mass_kg=10.0, body_masses_kg={"body": 20.0}),
+               dict(mass_kg=10.0, body_masses_kg={"body": 10.0})):
+        pl = cog.tool_payload(_sp(**kw), TOOL, 30.0)
+        assert pl["mass"] is None and "cog_case" not in pl and "contradict" in pl["mass_text"], (kw, pl)
+        assert "nose has no mass" in pl["mass_text"] and post.payload(pl)[0] is None
+        with pytest.raises(ValueError, match="contradict"):
+            _krl(pl)
+    assert cog.tool_payload(_sp(mass_kg=10.0, body_masses_kg={"body": 2.0}), TOOL, 30.0)["cog_case"] == "volume share"
+
+
+def test_a_spindle_cog_that_is_no_sequence_reloads_and_is_refused():
+    """Wiresaw fixes 9, finding 4: Station.spindle {"cog_mm": 123} raised a raw TypeError in spindles.from_dict at
+    reload. It is kept as written and tool_payload refuses it with the reason (the payload is not known). Control: a
+    list reloads as a tuple and is stated."""
+    for c in (123, 1.5, True, "abc", {"x": 1}):
+        sp = spindles.from_dict(dict(spindles.to_dict(_sp(mass_kg=10.0)), cog_mm=c))       # never a raw error
+        pl = cog.tool_payload(sp, TOOL, 30.0)
+        assert pl["mass"] is None and "cog_mm" in pl["mass_text"], (c, pl)
+    st = program.Station(robot="kr120", spindle=dict(spindles.to_dict(_sp(mass_kg=10.0)), cog_mm=123))
+    st2 = program.Station.from_json(st.to_json())
+    assert cog.tool_payload(st2.spindle_model(), TOOL, 30.0)["mass"] is None
+    sp = spindles.from_dict(dict(spindles.to_dict(_sp(mass_kg=10.0)), cog_mm=[0.0, 0.0, 150.0]))     # control
+    assert sp.cog_mm == (0.0, 0.0, 150.0) and cog.tool_payload(sp, TOOL, 30.0)["cog_case"] == "stated"
 
 
 # ---------------------------------------------------------------- what is posted
@@ -196,3 +253,25 @@ def test_the_extension_and_tool_masses_from_the_tool_table(tmp_path):
                    "W7,x,ball_end_mill,carbide,10,20,10,30,0.2,1.5\n", encoding="utf-8")
     assert cog.tool_mass_columns(str(csv)) == {"W7": {"mass_kg": 0.2, "holder_mass_kg": 1.5}}
     assert cog.tool_mass_columns("") == {} and cog.tool_mass_columns(str(tmp_path / "none.csv")) == {}
+    # wiresaw fixes 8, finding 2: a bad cell is kept and refused by tool_payload, never dropped as "no mass stated";
+    # an empty cell or 0 is not entered
+    csv.write_text("id,name,kind,material,diameter,flute_length,shank_diameter,stickout,mass_kg,holder_mass_kg\n"
+                   "A,x,ball_end_mill,carbide,10,20,10,30,abc,0\nB,x,ball_end_mill,carbide,10,20,10,30,-0.2,\n"
+                   "C,x,ball_end_mill,carbide,10,20,10,30,nan,inf\n", encoding="utf-8")
+    cols = cog.tool_mass_columns(str(csv))
+    assert cols["A"] == {"mass_kg": "abc"} and cols["B"] == {"mass_kg": -0.2} and set(cols["C"]) == {
+        "mass_kg", "holder_mass_kg"}
+    sp = _sp(body_masses_kg={"body": 8.0, "nose": 2.0})
+    for tid in ("A", "B", "C"):
+        pl = cog.tool_payload(sp, TOOL, 30.0, ext_mm=50.0, cutter_mass=cols[tid].get("mass_kg"),
+                              holder_mass=cols[tid].get("holder_mass_kg"))
+        assert pl["mass"] is None and "not used" in pl["mass_text"], (tid, pl)
+    # wiresaw fixes 9, finding 5: "1e-400" reads as 0.0 but is no 0: a bad value, kept and refused; a written zero
+    # ("0", "0.0", "-0", "0e5") stays not entered
+    csv.write_text("id,name,kind,material,diameter,flute_length,shank_diameter,stickout,mass_kg,holder_mass_kg\n"
+                   "D,x,ball_end_mill,carbide,10,20,10,30,1e-400,0e5\nE,x,ball_end_mill,carbide,10,20,10,30,-0,0.0\n",
+                   encoding="utf-8")
+    cols = cog.tool_mass_columns(str(csv))
+    assert cols == {"D": {"mass_kg": "1e-400"}}, cols
+    pl = cog.tool_payload(sp, TOOL, 30.0, cutter_mass=cols["D"]["mass_kg"])
+    assert pl["mass"] is None and "'1e-400'" in pl["mass_text"], pl

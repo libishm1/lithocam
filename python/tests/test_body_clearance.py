@@ -38,8 +38,501 @@ def test_margin_data_carries_the_pairs_and_the_default():
     assert c.pair_gap_mm("link_4", "fixture_probe") == pytest.approx(30.0)
     assert c.pair_gap_mm("cutter_tip", "fixture_probe") == 0.0     # the cutting part has no class
     d = c.margin_data(0.001)
-    assert d.getMaxCollisionMargin() == pytest.approx(0.030)
-    assert d.getDefaultCollisionMargin() == pytest.approx(0.001)
+    from lithocam.robot import TOUCH_TOL_M         # every margin carries the touch tolerance (touch is a hit)
+    assert d.getMaxCollisionMargin() == pytest.approx(0.030 + TOUCH_TOL_M)
+    assert d.getDefaultCollisionMargin() == pytest.approx(0.001 + TOUCH_TOL_M)
+
+
+def _e1_clamp(clearance, xyz, **mount):
+    """kr120 with an E1 turntable and a 60 mm clamp riding it at xyz (work frame, mm), set up by cellscene.prepare.
+    `mount`: mounted_on="plate" for a clamp bolted into the plate (orchestrator decision 2026-12-07: a fixture may
+    touch or enter its plate only when declared)."""
+    from lithocam import cellscene
+    from lithocam.studio import planner
+    st = program.Station(robot="kr120", turntable={"diameter": 0.8, "height": 0.04, "driven": "e1"},
+                         fixtures=[{"name": "clamp1", "size_mm": [60, 60, 60], "on_turntable": True,
+                                    "origin": {"xyz": [float(v) for v in xyz], "rpy": [0, 0, 0]}, **mount}],
+                         body_clearance=clearance)
+    be = planner.make_backend(st, program.CELLS)
+    be.cell.set_wire_tool(False)
+    cellscene.prepare(be, st)
+    return st, be
+
+
+def test_a_fixture_on_an_e1_table_keeps_its_clearance_and_its_mount():
+    """Audit of 2026-12-06: a fixture an E1 table carries is an active link; it was read as an "arm" body, so it kept
+    no clearance from the robot (false clear) and got the arm's clearance from its own table (false hit)."""
+    from lithocam.studio import cell_limits as CL, stock_guard
+    q = np.array(program.HOME["kr120"])
+    st, be = _e1_clamp({}, (0, 0, 40))
+    at = be.cell.fk(q)[:3, 3] * 1000.0 - st.work_frame()[:3, 3] * 1000.0 + np.array([0.0, 0.0, -250.0])
+    _, be = _e1_clamp({}, at)                                       # the clamp under the spindle (~100 mm)
+    assert CL.body_class("fixture_clamp1") is None
+    d, bl, ob = stock_guard.cell_gaps(be.cell, q[None], [0.0], band_mm=600.0)
+    assert ob[0] == "fixture_clamp1" and np.isfinite(d[0])          # the clamp is measured as an obstacle
+    b = CL.body_class(bl[0])
+    assert b is not None and not be.in_collision(q, 0.0)
+    for gap, hit in ((d[0] + 20.0, True), (d[0] - 20.0, False)):
+        _, be = _e1_clamp({b: {"pedestal": gap}}, at)
+        assert (bl[0], "fixture_clamp1") in be.cell.pair_margins()
+        assert not any(a == "fixture_clamp1" for a, _ in be.cell.pair_margins())
+        assert bool(be.in_collision(q, 0.0)) is hit                      # within its clearance of the robot: contact
+    # an obstacle of any name the table carries (not a station fixture) is measured as an obstacle too
+    _, be = _e1_clamp({}, (0, 0, 40))
+    be.cell.add_box_obstacle("post_e1", (0.06, 0.06, 0.06), tuple(at / 1000.0), parent="turntable_e1_link")
+    d, bl, ob = stock_guard.cell_gaps(be.cell, q[None], [0.0], band_mm=600.0)
+    assert ob[0] == "post_e1" and np.isfinite(d[0]), (d, bl, ob)
+    # a clamp bolted on the plate (its bottom 1 mm into the table top, 2 mm under the work frame): mounted, never
+    # reported against the plate, also with arm and spindle clearances from the table
+    for clr in ({}, {"arm": {"table": 20.0}, "spindle": {"table": 20.0}}):
+        _, be = _e1_clamp(clr, (200.0, 0.0, 27.0), mounted_on="plate")     # declared (decision 2026-12-07)
+        assert not any("fixture_clamp1" in p for p in be.cell.pair_margins())
+        assert not be.in_collision(q, 0.0) and not be.in_collision(q, 1.0)
+
+
+def _axis(cell, name, parent, axis, xyz):
+    """A revolute external axis `name` from `parent` (a 0.5 x 0.5 x 0.02 m plate on `name + "_link"`)."""
+    from tesseract_robotics.tesseract_common import Isometry3d, Translation3d
+    from tesseract_robotics.tesseract_environment import AddLinkCommand
+    from tesseract_robotics.tesseract_geometry import Box
+    from tesseract_robotics.tesseract_scene_graph import Collision, Joint, JointLimits, JointType_REVOLUTE, Link
+    lk = Link(name + "_link")
+    c = Collision()
+    c.geometry = Box(0.5, 0.5, 0.02)
+    lk.collision.push_back(c)
+    j = Joint(name)
+    j.parent_link_name, j.child_link_name, j.type = parent, name + "_link", JointType_REVOLUTE
+    j.axis = np.asarray(axis, float)
+    j.limits = JointLimits(-3.0, 3.0, 0.0, 1.0, 1.0, 1.0)
+    j.parent_to_joint_origin_transform = Isometry3d.Identity() * Translation3d(*[float(v) for v in xyz])
+    assert cell.env.applyCommand(AddLinkCommand(lk, j))
+    cell.ext_joints.append(name)
+    cell.ext_values = np.zeros(len(cell.ext_joints))
+    cell._mgr = None
+    return name + "_link"
+
+
+def _pose(cell, link, ext):
+    s = cell.env.getState(list(cell.ext_joints), np.asarray(ext, float))
+    return np.asarray(s.link_transforms[link].matrix(), dtype=float)
+
+
+def test_a_fixture_on_the_turntable_rides_on_the_link_that_carries_the_part():
+    """Audit of 2026-12-06 (round 4): on_turntable hard-coded turntable_e1*, so on a two-axis positioner (E1 tilt, E2
+    turn plate under it) the clamp rode on the tilt cradle, was allowed against it, and hit the turn plate it is bolted
+    to. The carrier is read from the scene graph: the axis link above the part, else the leaf of the axis chain."""
+    from lithocam import cellscene
+    from lithocam.studio import planner
+    # bolted to the turn plate: declared (orchestrator decision 2026-12-07, a fixture may touch its plate only declared)
+    fx = {"name": "clamp1", "size_mm": [60, 60, 60], "on_turntable": True, "mounted_on": "plate",
+          "origin": {"xyz": [200.0, 0.0, 60.0], "rpy": [0, 0, 0]}}
+
+    def two_axis(part):
+        st = program.Station(robot="kr120", turntable={"diameter": 0.8, "height": 0.04, "driven": "e1"},
+                             fixtures=[dict(fx)])
+        be = planner.make_backend(st, program.CELLS)
+        e2 = _axis(be.cell, "turntable_e2", "turntable_e1_link", (1.0, 0.0, 0.0), (0.0, 0.0, 0.1))
+        if part:
+            be.cell.add_box_obstacle("part", (0.1, 0.1, 0.1), (0.0, 0.0, 0.2), parent=e2)
+        return st, be
+
+    for part in (True, False):
+        st, be = two_axis(part)
+        assert cellscene.table_link(be.cell) == "turntable_e2_link"
+        cellscene.apply(be, st)
+        cell = be.cell
+        sg = cell.env.getSceneGraph()
+        assert str(sg.getInboundJoints("fixture_clamp1")[0].parent_link_name) == "turntable_e2_link", part
+        acm = cell.env.getAllowedCollisionMatrix()
+        assert acm.isCollisionAllowed("fixture_clamp1", "turntable_e2_link")          # bolted to the turn plate
+        assert not acm.isCollisionAllowed("fixture_clamp1", "turntable_e1_link")      # the tilt cradle is checked
+        T = cellscene.station_obstacles(st)[0][0]["T"]
+        assert np.allclose(_pose(cell, "fixture_clamp1", [0.0, 0.0]), T, atol=1e-9)   # its stated place at E = 0
+        for e in ([0.0, 0.7], [0.4, -1.1]):                                            # it turns and tilts with E2
+            want = _pose(cell, "turntable_e2_link", e) @ np.linalg.inv(_pose(cell, "turntable_e2_link", [0, 0])) @ T
+            assert np.allclose(_pose(cell, "fixture_clamp1", e), want, atol=1e-9), e
+    # a one-axis table: the E1 link, as before
+    _, be = _e1_clamp({}, (0, 0, 40))
+    assert str(be.cell.env.getSceneGraph().getInboundJoints("fixture_clamp1")[0].parent_link_name) == \
+        "turntable_e1_link"
+    # a table kind with no one carrier: refused, never parented to a guess
+    st, be = two_axis(False)
+    _axis(be.cell, "turntable_e3", "world", (0.0, 0.0, 1.0), (1.0, 1.0, 0.0))     # a second table beside it
+    with pytest.raises(ValueError, match="not known"):
+        cellscene.apply(be, st)
+    st = program.Station(robot="kr120", turntable={"diameter": 0.8, "height": 0.04, "driven": "e1"},
+                         fixtures=[dict(fx)])
+    be = planner.make_backend(st, program.CELLS)
+    be.cell.add_box_obstacle("part", (0.1, 0.1, 0.1), (2.0, 0.0, 0.2))              # the part on no axis
+    with pytest.raises(ValueError, match="not known"):
+        cellscene.apply(be, st)
+
+
+def _parent(cell, link):
+    inb = cell.env.getSceneGraph().getInboundJoints(link)
+    return str(inb[0].parent_link_name) if len(inb) else None
+
+
+def test_a_fixture_on_an_operator_turntable_turns_with_the_part(tmp_path):
+    """Audit of 2026-12-06 (round 5): on a turntable with no external axis (the operator turns it; place_part turns the
+    part to each setup's angle) an on_turntable clamp was mounted on the world without a word, so it stood still while
+    the part turned (the part moved 1.0 m in its matrix, the clamp 0.0). It rides on the part link the same way as on
+    an axis link: at its stated place at angle 0, turned with the part at every other angle. With no part in the cell
+    nothing turns with the table: refused, and the cell refuses every check (cellscene.SceneError)."""
+    import math
+    from lithocam import cellscene
+    from lithocam.studio import planner
+    stl = tmp_path / "part.stl"
+    _cube_stl(stl, 100.0)
+    fx = {"name": "clamp1", "size_mm": [60, 60, 60], "on_turntable": True,
+          "origin": {"xyz": [200.0, 0.0, 30.0], "rpy": [0, 0, 0]}}
+    for driven in ("operator", "io"):
+        st = program.Station(robot="kr120", turntable={"diameter": 0.8, "height": 0.04, "driven": driven},
+                             part_path=str(stl), fixtures=[dict(fx)])
+        be = planner.make_backend(st, program.CELLS)
+        assert not be.table_axis and not be.cell.ext_joints
+        be.place_part(st.work_frame(), 0.9)                   # placed at another angle before the cell is set up
+        errs, _ = cellscene.prepare(be, st)
+        assert not errs and _parent(be.cell, "fixture_clamp1") == "part", driven
+        T = cellscene.station_obstacles(st)[0][0]["T"]
+
+        def pose(n):
+            s = be.cell.env.getState()
+            return np.asarray(s.link_transforms[n].matrix(), dtype=float).copy()
+        for a in (0.0, math.pi / 2, -2.3):
+            be.place_part(st.work_frame(), a)
+            c, s_ = math.cos(a), math.sin(a)
+            R = np.eye(4)
+            R[:3, :3] = [[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]]
+            O = np.eye(4)
+            O[:3, 3] = st.work_frame()[:3, 3]
+            want = O @ R @ np.linalg.inv(O) @ T                   # turned about the table axis through the work origin
+            assert np.allclose(pose("fixture_clamp1"), want, atol=1e-9), (driven, a)
+            assert np.allclose(pose("part"), O @ R, atol=1e-9)
+        assert bool(be.cell.env.getAllowedCollisionMatrix().isCollisionAllowed("fixture_clamp1", "part"))
+    st = program.Station(robot="kr120", turntable={"diameter": 0.8, "height": 0.04, "driven": "operator"},
+                         fixtures=[dict(fx)])                    # no part: nothing turns with the table
+    be = planner.make_backend(st, program.CELLS)
+    with pytest.raises(ValueError, match="no part to turn with it"):
+        cellscene.prepare(be, st)
+    assert "fixture_clamp1" not in {str(n) for n in be.cell.env.getLinkNames()}
+    with pytest.raises(cellscene.SceneError):
+        be.in_collision(np.array(program.HOME["kr120"], float))
+    st.turntable = None                                          # no turntable at all: a fixed table, on the world
+    errs, _ = cellscene.prepare(be, st)
+    assert not errs and _parent(be.cell, "fixture_clamp1") == "world"
+
+
+def _operator_station(stl, **fx):
+    f = {"name": "clamp1", "size_mm": [60, 60, 60], "on_turntable": True,
+         "origin": {"xyz": [200.0, 0.0, 30.0], "rpy": [0, 0, 0]}}
+    f.update(fx)
+    return program.Station(robot="kr120", work_xyz=[1.6, 0.0, 0.3], part_path=str(stl), fixtures=[f],
+                           turntable={"diameter": 0.8, "height": 0.04, "driven": "operator"})
+
+
+def test_a_fixture_turned_into_the_base_by_place_part_refuses_the_cell(tmp_path):
+    """Round 6 audit: on an operator table a clamp 1.6 m out on the work x axis is clear at angle 0; place_part(W, pi)
+    turns it onto the robot base (200 mm deep in base_link). The static check ran only at prepare and was keyed by
+    the scene at rest, so neither the checks after place_part nor a second prepare saw it (in_collision False). The
+    base is checked again whenever the part is placed with a fixture riding on it, and at every prepare where a fixed
+    body moved: the cell refuses at pi and answers again at 0."""
+    import math
+    from lithocam import cellscene
+    from lithocam.studio import planner
+    stl = tmp_path / "part.stl"
+    _cube_stl(stl, 100.0)
+    st = _operator_station(stl, size_mm=[200, 200, 200], origin={"xyz": [1600.0, 0.0, -200.0], "rpy": [0, 0, 0]})
+    be = planner.make_backend(st, program.CELLS)
+    be.set_tool_mode("spindle")
+    q = np.array(program.HOME["kr120"], float)
+    W = st.work_frame()
+    assert cellscene.prepare(be, st)[0] == [] and be.in_collision(q) in (True, False)
+    be.place_part(W, math.pi)
+    assert any("base_link" in e and "fixture_clamp1" in e for e in be.cell.scene_errors), be.cell.scene_errors
+    with pytest.raises(cellscene.SceneError, match="fixture_clamp1"):
+        be.in_collision(q)
+    errs, _ = cellscene.prepare(be, st)                           # a second prepare at that angle: the same
+    assert any("fixture_clamp1" in e for e in errs)
+    be.place_part(W, 0.0)
+    assert be.cell.scene_errors == [] and cellscene.prepare(be, st)[0] == []
+    be.in_collision(q)
+    fresh = planner.make_backend(st, program.CELLS)               # prepared at pi from the start: refused too
+    fresh.place_part(W, math.pi)
+    assert any("fixture_clamp1" in e for e in cellscene.prepare(fresh, st)[0])
+
+
+def test_a_part_placed_tilted_refuses_turntable_fixtures(tmp_path):
+    """Round 6 audit (M06): a part placed other than turned about z at the work origin (a tilt) gives no table angle
+    to hang a turntable fixture on: refused, never mounted at a guessed rest pose."""
+    from lithocam import cellscene
+    from lithocam.robot import _iso
+    from lithocam.studio import planner
+    from tesseract_robotics.tesseract_environment import ChangeJointOriginCommand
+    stl = tmp_path / "part.stl"
+    _cube_stl(stl, 100.0)
+    st = _operator_station(stl)
+    be = planner.make_backend(st, program.CELLS)
+    T = np.eye(4)
+    T[:3, 3] = st.work_frame()[:3, 3]
+    T[:3, :3] = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]          # 90 deg about x
+    be.cell.env.applyCommand(ChangeJointOriginCommand("part_joint", _iso(T)))
+    with pytest.raises(ValueError, match="not placed as turned about z"):
+        cellscene.prepare(be, st)
+    T[:3, :3] = np.eye(3)
+    T[0, 3] += 0.05                                                            # off the work origin
+    be.cell.env.applyCommand(ChangeJointOriginCommand("part_joint", _iso(T)))
+    with pytest.raises(ValueError, match="not placed as turned about z"):
+        cellscene.prepare(be, st)
+
+
+def test_a_fixture_riding_the_part_is_allowed_against_it_only_when_it_touches(tmp_path):
+    """Round 6 audit (M07): a fixture riding on the part link is allowed against the part only by touches_part, never
+    as "mounted on the turntable" (that rule is for a plate it is bolted to)."""
+    from lithocam import cellscene
+    from lithocam.studio import planner
+    stl = tmp_path / "part.stl"
+    _cube_stl(stl, 100.0)
+    for touches in (False, True):
+        st = _operator_station(stl, touches_part=touches)
+        be = planner.make_backend(st, program.CELLS)
+        cellscene.prepare(be, st)
+        assert _parent(be.cell, "fixture_clamp1") == "part"
+        acm = be.cell.env.getAllowedCollisionMatrix()
+        assert bool(acm.isCollisionAllowed("fixture_clamp1", "part")) is touches, touches
+
+
+def test_a_moved_carrier_or_a_reparented_obstacle_sets_the_scene_again():
+    """Round 6 audit (M08, M09): the scene key's carrier rest pose and the obstacle links' parents had no test. The E1
+    table moved 100 mm after prepare: the clamp goes back to its stated place (the old key kept it 100 mm off). The
+    clamp's link put back under the world by hand: prepare puts it on the table again."""
+    from lithocam import cellscene
+    from lithocam.robot import _iso
+    from lithocam.studio import planner
+    from tesseract_robotics.tesseract_common import Isometry3d
+    from tesseract_robotics.tesseract_environment import (AddLinkCommand, ChangeJointOriginCommand,
+                                                          RemoveLinkCommand)
+    from tesseract_robotics.tesseract_geometry import Box
+    from tesseract_robotics.tesseract_scene_graph import Collision, Joint, JointType_FIXED, Link
+    fx = {"name": "clamp1", "size_mm": [60, 60, 60], "on_turntable": True,
+          "origin": {"xyz": [200.0, 0.0, 60.0], "rpy": [0, 0, 0]}}
+    st = program.Station(robot="kr120", turntable={"diameter": 0.8, "height": 0.04, "driven": "e1"},
+                         fixtures=[dict(fx)])
+    be = planner.make_backend(st, program.CELLS)
+    cell = be.cell
+    cellscene.prepare(be, st)
+    T = cellscene.station_obstacles(st)[0][0]["T"]
+    assert np.allclose(_pose(cell, "fixture_clamp1", [0.0]), T, atol=1e-9)
+    J = np.asarray(cell.env.getSceneGraph().getJoint("turntable_e1").parent_to_joint_origin_transform.matrix(),
+                   dtype=float).copy()
+    J[0, 3] += 0.1
+    cell.env.applyCommand(ChangeJointOriginCommand("turntable_e1", _iso(J)))
+    cell._mgr = None
+    assert not np.allclose(_pose(cell, "fixture_clamp1", [0.0]), T, atol=1e-6)        # carried 100 mm off
+    cellscene.prepare(be, st)
+    assert np.allclose(_pose(cell, "fixture_clamp1", [0.0]), T, atol=1e-9)
+    # reparented by hand: the same link name under the world
+    cell.env.applyCommand(RemoveLinkCommand("fixture_clamp1"))
+    lk = Link("fixture_clamp1")
+    c = Collision()
+    c.geometry = Box(0.06, 0.06, 0.06)
+    lk.collision.push_back(c)
+    j = Joint("fixture_clamp1_joint")
+    j.parent_link_name, j.child_link_name, j.type = "world", "fixture_clamp1", JointType_FIXED
+    j.parent_to_joint_origin_transform = Isometry3d.Identity()
+    assert cell.env.applyCommand(AddLinkCommand(lk, j))
+    cell._mgr = None
+    assert _parent(cell, "fixture_clamp1") == "world"
+    cellscene.prepare(be, st)
+    assert _parent(cell, "fixture_clamp1") == "turntable_e1_link"
+    assert np.allclose(_pose(cell, "fixture_clamp1", [0.0]), T, atol=1e-9)
+
+
+def _rail(cell, name="rail_x"):
+    """A prismatic external axis on the world (a rail), with an empty link."""
+    from tesseract_robotics.tesseract_common import Isometry3d
+    from tesseract_robotics.tesseract_environment import AddLinkCommand
+    from tesseract_robotics.tesseract_scene_graph import Joint, JointLimits, JointType_PRISMATIC, Link
+    j = Joint(name)
+    j.parent_link_name, j.child_link_name, j.type = "world", name + "_link", JointType_PRISMATIC
+    j.axis = np.array([1.0, 0.0, 0.0])
+    j.limits = JointLimits(-1.0, 1.0, 0.0, 1.0, 1.0, 1.0)
+    j.parent_to_joint_origin_transform = Isometry3d.Identity()
+    assert cell.env.applyCommand(AddLinkCommand(Link(name + "_link"), j))
+    cell.ext_joints.append(name)
+    cell.ext_values = np.zeros(len(cell.ext_joints))
+    cell._mgr = None
+    return name + "_link"
+
+
+def test_a_rail_never_carries_a_turntable_fixture():
+    """Audit of 2026-12-06 (round 5): with one prismatic rail and no part, table_link returned the rail's link, so a
+    turntable clamp rode on the robot's rail. A slide carries no turn plate: refused without a part; a rail beside an
+    E1 table leaves the E1 plate as the one carrier."""
+    from lithocam import cellscene
+    from lithocam.studio import planner
+    fx = {"name": "clamp1", "size_mm": [60, 60, 60], "on_turntable": True,
+          "origin": {"xyz": [200.0, 0.0, 60.0], "rpy": [0, 0, 0]}}
+    st = program.Station(robot="kr120", fixtures=[dict(fx)])
+    be = planner.make_backend(st, program.CELLS)
+    _rail(be.cell)
+    with pytest.raises(ValueError, match="all slides"):
+        cellscene.table_link(be.cell)
+    with pytest.raises(ValueError, match="all slides"):
+        cellscene.apply(be, st)
+    st = program.Station(robot="kr120", turntable={"diameter": 0.8, "height": 0.04, "driven": "e1"},
+                         fixtures=[dict(fx)])
+    be = planner.make_backend(st, program.CELLS)
+    _rail(be.cell)
+    assert cellscene.table_link(be.cell) == "turntable_e1_link"
+    cellscene.apply(be, st)
+    assert _parent(be.cell, "fixture_clamp1") == "turntable_e1_link"
+
+
+def test_an_axis_or_carrier_changed_after_prepare_sets_the_scene_again():
+    """Audit of 2026-12-06 (round 5): the scene key left out the external axes, the carrier link and whether the
+    obstacle links are still there. Adding E2 under E1 after prepare kept the clamp on the E1 link; adding E1 to a cell
+    with none kept it on the world; renaming the carrier (its link removed, the clamp with it) left no clamp at all;
+    each time prepare reused the old scene. Each now sets the scene again, onto the new carrier."""
+    from lithocam import cellscene
+    from lithocam.studio import planner
+    from tesseract_robotics.tesseract_environment import RemoveLinkCommand
+    fx = {"name": "clamp1", "size_mm": [60, 60, 60], "on_turntable": True,
+          "origin": {"xyz": [200.0, 0.0, 60.0], "rpy": [0, 0, 0]}}
+    st = program.Station(robot="kr120", turntable={"diameter": 0.8, "height": 0.04, "driven": "e1"},
+                         fixtures=[dict(fx)])
+    be = planner.make_backend(st, program.CELLS)
+    cell = be.cell
+    cellscene.prepare(be, st)
+    assert _parent(cell, "fixture_clamp1") == "turntable_e1_link"
+    k0 = cell._scene_key
+    _axis(cell, "turntable_e2", "turntable_e1_link", (1.0, 0.0, 0.0), (0.0, 0.0, 0.1))       # E2 added
+    cellscene.prepare(be, st)
+    assert cell._scene_key != k0 and _parent(cell, "fixture_clamp1") == "turntable_e2_link"
+    # the carrier renamed: its link (and the clamp on it) removed, the same axis back as pos_turn
+    cell.env.applyCommand(RemoveLinkCommand("turntable_e2_link"))
+    cell.ext_joints.remove("turntable_e2")
+    cell._mgr = None
+    assert "fixture_clamp1" not in {str(n) for n in cell.env.getLinkNames()}
+    _axis(cell, "pos_turn", "turntable_e1_link", (1.0, 0.0, 0.0), (0.0, 0.0, 0.1))
+    cellscene.prepare(be, st)
+    assert _parent(cell, "fixture_clamp1") == "pos_turn_link"
+    # the clamp's link gone with nothing else changed: put back
+    k1 = cell._scene_key
+    cell.env.applyCommand(RemoveLinkCommand("fixture_clamp1"))
+    cell.obstacles.remove("fixture_clamp1")
+    cellscene.prepare(be, st)
+    assert _parent(cell, "fixture_clamp1") == "pos_turn_link" and cell._scene_key == k1
+    # E1 added to a cell that had no axis: off the world onto the table
+    st0 = program.Station(robot="kr120", fixtures=[dict(fx)])
+    be = planner.make_backend(st0, program.CELLS)
+    cellscene.prepare(be, st0)
+    assert _parent(be.cell, "fixture_clamp1") == "world"
+    _axis(be.cell, "turntable_e1", "world", (0.0, 0.0, 1.0), (1.5, 0.0, 0.0))
+    cellscene.prepare(be, st0)
+    assert _parent(be.cell, "fixture_clamp1") == "turntable_e1_link"
+
+
+def test_a_fixture_mesh_rewritten_in_place_is_read_again(tmp_path):
+    """Audit of 2026-12-06 (round 5): the mesh hash was cached by path, size and mtime, so a fixture STL rewritten in
+    place with its size and mtime kept (one vertex block moved) kept the old scene, and a pose the new mesh blocks was
+    answered clear (cached False, truth True). The contents are hashed on every prepare."""
+    import os
+    from lithocam import cellscene
+    from lithocam.studio import planner
+    stl = tmp_path / "fx.stl"
+    _cube_stl(stl, 40.0)
+    q = np.array(program.HOME["kr120"], float)
+    st = program.Station(robot="kr120")
+    be = planner.make_backend(st, program.CELLS)
+    be.set_tool_mode("spindle")
+    tip = be.cell.fk(q)[:3, 3] * 1000.0 - st.work_frame()[:3, 3] * 1000.0
+    st.fixtures = [{"name": "m", "mesh": str(stl), "origin": {"xyz": (tip + [0.0, 0.0, -300.0]).tolist(),
+                                                              "rpy": [0, 0, 0]}}]
+    assert cellscene.prepare(be, st)[0] == [] and not be.in_collision(q)      # 300 mm under the tool: clear
+    k0 = be.cell._scene_key
+    s = os.stat(stl)
+    _cube_stl(stl, 40.0, dz=300.0)                                            # the same size: the cube on the tool
+    os.utime(stl, ns=(s.st_atime_ns, s.st_mtime_ns))
+    s2 = os.stat(stl)
+    assert (s2.st_size, s2.st_mtime_ns) == (s.st_size, s.st_mtime_ns)
+    cellscene.prepare(be, st)
+    assert be.cell._scene_key != k0 and be.in_collision(q)
+    fresh = planner.make_backend(st, program.CELLS)                           # the truth: a new cell, the new mesh
+    fresh.set_tool_mode("spindle")
+    cellscene.prepare(fresh, st)
+    assert fresh.in_collision(q)
+
+
+def _cube_stl(path, edge_mm, dz=0.0):
+    import struct
+    h = edge_mm / 2.0
+    v = np.array([[x, y, z + dz] for x in (-h, h) for y in (-h, h) for z in (-h, h)])
+    tris = [(0, 1, 3), (0, 3, 2), (4, 6, 7), (4, 7, 5), (0, 4, 5), (0, 5, 1), (2, 3, 7), (2, 7, 6), (0, 2, 6),
+            (0, 6, 4), (1, 5, 7), (1, 7, 3)]
+    with open(path, "wb") as fh:
+        fh.write(b"\0" * 80 + struct.pack("<I", len(tris)))
+        for t in tris:
+            fh.write(struct.pack("<12fH", 0, 0, 0, *v[t[0]], *v[t[1]], *v[t[2]], 0))
+
+
+def test_a_changed_fixture_never_reuses_the_old_scene(tmp_path):
+    """Audit of 2026-12-06 (round 4): apply()'s scene key left out touches_part and scale, so a fixture changed on a
+    reused backend kept the old scene (touches_part True -> False left the part allowed). Every fixture field that
+    shapes the scene (touches_part, scale, the mesh path and its content, the mount, any other field such as a
+    clearance) gives a new scene, and the new scene is the changed fixture."""
+    from lithocam import cellscene, collfield
+    from lithocam.studio import planner
+    mesh = tmp_path / "clamp.stl"
+    _cube_stl(mesh, 40.0)
+    fx = {"name": "clamp1", "mesh": str(mesh), "on_turntable": True, "origin": {"xyz": [200.0, 0, 60.0], "rpy": [0] * 3}}
+    st = program.Station(robot="kr120", turntable={"diameter": 0.8, "height": 0.04, "driven": "e1"}, fixtures=[fx])
+    be = planner.make_backend(st, program.CELLS)
+    cell = be.cell
+    cell.add_box_obstacle("part", (0.1, 0.1, 0.1), (0.0, 0.0, 0.2), parent="turntable_e1_link")
+
+    def extent():
+        g = cell.env.getLink("fixture_clamp1").collision[0].geometry
+        V = collfield._vertices(g)
+        return float(V[:, 0].max() - V[:, 0].min())
+
+    def allowed(a, b):
+        return bool(cell.env.getAllowedCollisionMatrix().isCollisionAllowed(a, b))
+
+    def parent():
+        return str(cell.env.getSceneGraph().getInboundJoints("fixture_clamp1")[0].parent_link_name)
+
+    cellscene.prepare(be, st)
+    keys = [cell._scene_key]
+    assert allowed("fixture_clamp1", "part") and extent() == pytest.approx(0.040) and parent() == "turntable_e1_link"
+    fx["touches_part"] = False
+    cellscene.prepare(be, st)
+    keys.append(cell._scene_key)
+    assert not allowed("fixture_clamp1", "part")
+    fx["scale"] = 2.0
+    cellscene.prepare(be, st)
+    keys.append(cell._scene_key)
+    assert extent() == pytest.approx(0.080)
+    _cube_stl(mesh, 25.0)                                          # the same path, a new mesh
+    cellscene.prepare(be, st)
+    keys.append(cell._scene_key)
+    assert extent() == pytest.approx(0.050)
+    mesh2 = tmp_path / "clamp2.stl"
+    _cube_stl(mesh2, 25.0)                                         # another path, the same content
+    fx["mesh"] = str(mesh2)
+    cellscene.prepare(be, st)
+    keys.append(cell._scene_key)
+    fx["on_turntable"] = False                                     # the mount
+    cellscene.prepare(be, st)
+    keys.append(cell._scene_key)
+    assert parent() == "world" and not allowed("fixture_clamp1", "turntable_e1_link")
+    fx["clearance_mm"] = 15.0                                      # any field of the fixture
+    cellscene.prepare(be, st)
+    keys.append(cell._scene_key)
+    assert len(set(keys)) == len(keys), keys
+    k = cell._scene_key
+    cellscene.prepare(be, st)                                      # nothing changed: the scene is kept
+    assert cell._scene_key == k
 
 
 def test_holder_and_extension_are_their_own_link():

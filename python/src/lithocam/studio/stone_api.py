@@ -5,7 +5,7 @@ docs/SCANNED_BLANK.md) and the time and cost estimate of programs and routes (li
     s.load_blank("block.e57", cell=5.0, voxel=2.0)        # read, clean, make solid; numbers back
     s.fit_blank(up=(0, 0, 1), planes=[((x, y, z), (nx, ny, nz))], plane_clearance=5.0)
     s.use_blank("blank_in_part_frame.stl")                 # the stock box and the blank STL follow the fit
-    s.estimate("Main", events={"tool_change_s": 60}, rates={"machine_per_h": 40, "currency": "EUR"})
+    s.estimate("Program1", events={"tool_change_s": 60}, rates={"machine_per_h": 40, "currency": "EUR"})
     api.compare_routes(s, {"wire": "Wire", "milling": "Mill"}, rates={"wire": {...}, "milling": {...}})
 
 Units: mm in the part (work) frame. The fit moves the blank onto the design (the design never moves), so programs
@@ -105,7 +105,7 @@ def _limits(self, limits):
     return EST.Limits(**d)
 
 
-def estimate(self, program_name: str = "Main", events=None, rates=None, limits=None) -> Dict[str, object]:
+def estimate(self, program_name: str = "Program1", events=None, rates=None, limits=None) -> Dict[str, object]:
     """Time (blended .. stop-and-go) and cost of a program (lithocam.estimate). events, rates, limits: dicts of
     estimate.Events, Rates, Limits fields (or the objects)."""
     r = self.simulate(program_name)

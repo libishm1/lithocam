@@ -771,11 +771,18 @@ def build_station(name, cell, part_path, Vd, Fd, tools, out, part_rel, scan=None
 
 
 # ---------------------------------------------------------------- simulation, stock, posting
-def count_collisions(backend, ex, every=1):
-    """Samples of an expansion that collide (Tesseract), at the sample's table angle."""
+def count_collisions(backend, ex, station, every=1):
+    """Samples of an expansion that collide (Tesseract), at the sample's table angle. The cell is set up for the
+    station first (cellscene.prepare: table, floor, fixtures, clearances, as the planner's cell), so no sample is
+    counted against a bare cell (the collisions-off pass runs before any expansion has prepared the backend)."""
+    from lithocam import cellscene
     from lithocam.studio.planner import collides
     if backend is None:
         return None
+    serr, swarn = cellscene.prepare(backend, station)
+    for m in serr + swarn:
+        print("    cellscene.prepare:", m)
+    cellscene.refuse(serr)          # fail closed: a cell with set-up errors counts nothing (never 0 collisions)
     n = 0
     last_yaw = None
     for seg in ex.segments:
@@ -976,7 +983,25 @@ def stock_stages(station, robot, expansions, tools, cell_mm, V, F, blank=None, m
     return res, st
 
 
+# a refused post's diagnostic files: not a program (no robot extension), and their first line says so
+DIAG_SUFFIX = ".diag.txt"
+DIAG_FIRST_LINE = ("NOT A PROGRAM - lithocam diagnostic of a refused post; do not load or run it on a robot "
+                   "controller")
+
+
 def post_checked(ex, station, robot, tools, out, stem):
+    """_post_checked; any other exception (a crash of the gate, the writer or the removal of an older file) is
+    program.PostRefused with the reason, never raw (audit 2026-12-06 round 5)."""
+    from lithocam.studio import program
+    try:
+        return _post_checked(ex, station, robot, tools, out, stem)
+    except program.PostRefused:
+        raise
+    except Exception as e:          # noqa: BLE001
+        raise program.PostRefused("not posted: {}: {}".format(type(e).__name__, e)) from None
+
+
+def _post_checked(ex, station, robot, tools, out, stem):
     """Post through the post gate (program.gate_records, then program.write_checked: post.write_files with the
     controller profile's split, joint, E1 and Cartesian read-back) and write every file (main program first, the
     parts beside it, named after their routines). Choices stated, not hidden: the example spindles state no mass
@@ -984,13 +1009,21 @@ def post_checked(ex, station, robot, tools, out, stem):
     expansion's (a plan without collision checks posts only with allow_no_collisions, recorded in the header);
     unreachable samples are posted with allow_unreachable (recorded in the header). A plan the gate refuses (an
     error: a refused link, a failed step, CHORD_GOUGE) is not posted: its files are written as a diagnostic named
-    <stem>_REFUSED_diag (no gate header, read back the same way) so the posted-move measurements can run, and the
-    refusal is returned. Returns {"files": [paths], "lines", "readback", "warnings", "gate": "posted" | refusal}."""
+    <stem>_REFUSED_diag.diag.txt (no gate header, read back the same way, first line DIAG_FIRST_LINE, never a robot
+    program extension) so the posted-move measurements can run, and the refusal is returned. Returns {"files": [paths], "lines", "readback", "warnings", "gate": "posted" | refusal}."""
     from lithocam import post
     from lithocam.studio import program
     dialect = program.ROBOTS[station.robot][2]
     ext = post.EXTENSIONS[dialect]
     gate = "posted"
+    # an older run's program or diagnostic of this stem is never left beside this run's result (audit 2026-12-05)
+    for old in [Path(out) / (stem + ext)] + list(Path(out).glob(stem + "_p*" + ext)) + \
+            list(Path(out).glob(stem + "_*_diag*" + DIAG_SUFFIX)):
+        if old.exists():
+            old.unlink()
+    # parts named after the routine (<program>_p<k>) are not this stem's: kept, and named in a refusal
+    older = program.older_program_note(Path(out) / (stem + ext), next(
+        (r.data.get("name", "") for r in (getattr(ex, "records", None) or []) if r.kind == "start"), ""))
     try:
         recs = program.gate_records(station, ex, allow_unreachable=True, allow_no_collisions=not ex.collisions,
                                     tools=tools)
@@ -999,21 +1032,46 @@ def post_checked(ex, station, robot, tools, out, stem):
     unreach = int(ex.unreachable)
     try:
         posted = program.write_checked(station, robot, recs, dialect, unreachable_ok=unreach,
-                                       allow_unknown_payload=True, allow_placeholder_cog=True)
+                                       allow_unknown_payload=True, allow_placeholder_cog=True, bundle_header=True)
     except program.PostRefused as e:
         # the writer refused (e.g. the RAPID main module's data alone over the controller profile's line limit):
         # not posted. For the measurements the same records are written as one file without the split, named
         # <stem>_UNSPLIT_diag, and read back the same way (a read-back failure still raises)
         gate = (gate + " | " if gate != "posted" else "") + str(e)
         stem = stem + ("" if stem.endswith("_diag") else "_UNSPLIT_diag")
-        posted = program.write_checked(station, robot, recs, dialect, unreachable_ok=unreach,
-                                       allow_unknown_payload=True, allow_placeholder_cog=True, max_lines=0,
-                                       allow_unsplit=True)
-    paths = []
+        try:
+            posted = program.write_checked(station, robot, recs, dialect, unreachable_ok=unreach,
+                                           allow_unknown_payload=True, allow_placeholder_cog=True, max_lines=0,
+                                           allow_unsplit=True)
+        except program.PostRefused as e2:
+            raise program.PostRefused(str(e2) + (" " + older if older else "")) from None
+    if gate != "posted" and older:
+        gate += " " + older
+    entries = []
+    diag = stem.endswith("_diag")
+    if not diag and len(posted.files) > 1:
+        # a paged program: one program folder <out>/<stem>/, all or none, read back whole (studio.pagebundle)
+        from lithocam.studio import pagebundle
+        b = pagebundle.post_bundle(station, robot, recs, posted, dialect, Path(out) / stem,
+                                   getattr(ex, "key", "") or "", {}, unreach, stem)
+        return {"files": [Path(b.folder) / b.wrapper] + [Path(b.folder) / p.file for p in b.pages],
+                "lines": posted.text.count("\n"), "readback": list(posted.readback) + list(b.readback),
+                "warnings": list(posted.warnings), "gate": gate}
     for k, text in enumerate(posted.files):
-        fn = out / ((stem if k == 0 else post.program_name(text, dialect) or "{}_p{}".format(stem, k)) + ext)
-        fn.write_text(text, encoding="utf-8")
-        paths.append(fn)
+        base = stem if k == 0 else post.program_name(text, dialect) or "{}_p{}".format(stem, k)
+        if diag:
+            # a diagnostic is never a robot program file (owner rule C3, 2026-12-05): .diag.txt, every part named
+            # after the diagnostic, and a first line that says it is not a program
+            base = base if k == 0 else "{}_{}".format(stem, base)
+            fn = out / (base + DIAG_SUFFIX)
+            text = DIAG_FIRST_LINE + "\n" + text
+        else:
+            fn = out / (base + ext)
+        entries.append((fn, text))
+    # every file through the one program writer: all or none, read back before it is moved into place (round 4);
+    # a failed save raises program.PostRefused with the reason
+    from lithocam.studio import progwrite
+    paths = [Path(p) for p in progwrite.write_files(entries, stem)]
     return {"files": paths, "lines": posted.text.count("\n"), "readback": list(posted.readback),
             "warnings": list(posted.warnings), "gate": gate}
 
@@ -1163,7 +1221,7 @@ def run_station(path, name, cell, V, F, out, summary, machinable_part=None, plan
                         "solve_s": round(sum(float(v.get("solve_s", 0) or 0) for v in reps), 1)}
             if coll:
                 t1 = time.perf_counter()
-                row[key]["colliding_samples_after_planning"] = count_collisions(be, ex, every=10)
+                row[key]["colliding_samples_after_planning"] = count_collisions(be, ex, s.station, every=10)
                 row[key]["collision_count_note"] = "every tenth sample checked"
                 row["planner"] = {k: v for k, v in statue_ops.REPORTS.items() if not k.startswith("_")}
                 fin = [v for k, v in row["planner"].items() if k.startswith("statue_finish5")]
@@ -1193,7 +1251,7 @@ def run_station(path, name, cell, V, F, out, summary, machinable_part=None, plan
                 exps.append((prog, ex))
                 row["collision_count_s"] = round(time.perf_counter() - t1, 1)
             else:
-                row[key]["colliding_samples_unchecked_plan"] = count_collisions(be, ex, every=10)
+                row[key]["colliding_samples_unchecked_plan"] = count_collisions(be, ex, s.station, every=10)
             print("  {} {} collisions {}: {} samples, {} unreachable or colliding, {:.0f} s".format(
                 name, prog, "on" if coll else "off", r.samples, r.unreachable, dt))
             for e in r.errors:
@@ -1297,7 +1355,7 @@ def run_region(path, name, cell, V, F, out, summary, rough_stock=None, machinabl
         (out / "statue_{}_{}_row_planned.json".format(name, prog)).write_text(json.dumps(row, indent=1,
                                                                                         default=str))
         t1 = time.perf_counter()
-        row["collisions_on"]["colliding_samples_after_planning"] = count_collisions(be, ex, every=10)
+        row["collisions_on"]["colliding_samples_after_planning"] = count_collisions(be, ex, s.station, every=10)
         row["collisions_on"]["collision_count_note"] = "every tenth sample checked"
         row["collision_count_s"] = round(time.perf_counter() - t1, 1)
         row["time"] = cycle_time(ex, s.station)

@@ -258,10 +258,15 @@ class Watch(QObject):
         box = getattr(w, "post_box", None)
         lw = getattr(w, "checklist", None)
         steps = tuple(lw.item(k).text() for k in range(lw.count())) if lw is not None else ()
+        st = getattr(w, "station", None)
+        # the programs, a Generate that made nothing and the cell data that can refuse Post: a panel that lists
+        # refusals (studio.problems_ui) is told when any of them changes (audit 2026-12-06, S1)
+        held = (tuple(id(p) for p in (getattr(st, "programs", None) or [])), id(getattr(w, "_gen_failed", None)),
+                repr(getattr(st, "cable_allowance", None)), repr(getattr(st, "controller", None)))
         return (steps, id(ex), id(getattr(w, "stock_run", None)), id(getattr(w, "leftover", None)),
                 id(getattr(w, "process_report", None)), len(getattr(w, "step_feeds", {}) or {}),
                 getattr(w, "_posted_key", None), box.currentData() if box is not None else None,
-                getattr(w, "_gen_busy", None) is None, fresh)
+                getattr(w, "_gen_busy", None) is None, fresh, held)
 
     def tick(self):
         try:

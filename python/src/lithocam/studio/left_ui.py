@@ -36,7 +36,7 @@ from . import cam, catalog
 # what the button of the next step says, and its shortcut
 NEXT_ACTION = {"cell": ("Open the station", ""), "part": ("Load a part", ""), "frame": ("Open the station", ""),
                "stock": ("Open the station", ""), "feeds": ("Open the station", ""), "ops": ("Show operations", ""),
-               "gen": ("Generate", "F5"), "check": ("Show problems", ""), "post": ("Post", "Ctrl+P")}
+               "gen": ("Generate program", "F5"), "check": ("Show problems", ""), "post": ("Post", "Ctrl+P")}
 RULED_KINDS = ("wire_ruled", "disc_ruled")
 
 
@@ -59,9 +59,16 @@ class ChecklistStrip(QWidget):
         self.lbl_count.setAccessibleName("Steps done")
         top.addWidget(self.lbl_count)
         self.marks: List[QLabel] = []
+        from PySide6.QtGui import QFontMetrics
+        bold = QLabel().font()
+        bold.setBold(True)
+        fmb = QFontMetrics(bold)
+        # as wide as the widest mark in bold with its trailing space (window.state_html): 14 px cut it at 125 %
+        # scaling (UI journeys D12, 2026-12-05: the marks need 16 px)
+        mark_w = max(14, max(fmb.horizontalAdvance(g + "  ") for g in ("✔", "✘", "!", "·")) + 2)
         for _ in range(9):
             m = QLabel("")
-            m.setFixedWidth(14)
+            m.setFixedWidth(mark_w)
             m.setAlignment(Qt.AlignCenter)
             m.setTextFormat(Qt.RichText)
             self.marks.append(m)
@@ -98,6 +105,7 @@ class ChecklistStrip(QWidget):
     def _toggle_all(self, on: bool) -> None:
         self.window.checklist.setVisible(on)
         self.btn_all.setText("Hide the steps" if on else "Show all steps")
+        self._fit_height()
         dock = getattr(self, "dock", None)
         if dock is not None and not dock.isFloating():          # room for the nine lines, and back
             h = 88 + (9 * (self.window.checklist.sizeHintForRow(0) + 1) + 12 if on else 0)
@@ -143,8 +151,28 @@ class ChecklistStrip(QWidget):
         self.lbl_next.setText("{}: {}. {}".format(head, number.strip(), name.strip()))
         self.btn_next.setText(label + (" ({})".format(key) if key else ""))
         self.btn_next.setVisible(True)
-        self.lbl_reason.setText(nxt["reason"] if look is not None or nxt["key"] in ("gen", "post") else "")
+        reason = nxt["reason"] if look is not None or nxt["key"] in ("gen", "post") else ""
+        if reason.strip().rstrip(".") == self.btn_next.text():     # one next action: the button already says it
+            reason = ""
+        self.lbl_reason.setText(reason)
         self.lbl_reason.setVisible(bool(self.lbl_reason.text()))
+        self._fit_height()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit_height()
+
+    def _fit_height(self) -> None:
+        """The strip is never lower than its wrapped lines at its width: the reason line is safety text (it names
+        the SIMULATION ONLY post) and is never cut. The dock grows with it (its minimum height)."""
+        lay = self.layout()
+        if lay is None or self.width() <= 0:
+            return
+        h = lay.totalMinimumSize().height()
+        if lay.hasHeightForWidth():
+            h = max(h, lay.totalHeightForWidth(self.width()))
+        if h != self.minimumHeight():
+            self.setMinimumHeight(h)
 
 
 # ---------------------------------------------------------------- Operations: one filter row, one grid

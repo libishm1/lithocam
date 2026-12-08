@@ -53,8 +53,10 @@ def test_checklist_strip(win, monkeypatch):
     assert all(m.split(":")[0] in ("Ready", "Check", "To do") for m in s["marks"])      # a word with every mark
     look = next((r for r in rows if r["mark"] == "check"), None)
     if look is None:                                            # the demo: everything up to Generate is done
-        assert "Next" in s["next"] and "7. Generated" in s["next"] and s["button"] == "Generate (F5)"
-        assert s["reason"] == "No result yet. Generate the program (F5)." or "Generate" in s["reason"]
+        assert "Next" in s["next"] and "7. Generate program (F5)" in s["next"]
+        assert s["button"] == "Generate program (F5)"
+        # the reason line is left out only when it would repeat the button (task 100: one next action)
+        assert (s["reason"] == "" and rows[6]["reason"] == "Generate program (F5).") or "Generate" in s["reason"]
         called = []
         monkeypatch.setattr(w, "_simulate", lambda *a, **k: called.append(1))
         strip.btn_next.click()
@@ -308,7 +310,14 @@ def test_at_1366_x_768_generate_post_and_its_language_stay_in_view_and_objects_a
     lab = w.why_label
     assert lab.isVisible() and lab.geometry().right() <= tb.width() and tb.widgetForAction(w.act_post).isVisible()
     assert lab.toolTip() == w._why_full and lab.text().splitlines()[0] == "Generate is off: Generate is running."
-    assert lab.text().splitlines()[1].endswith("…") and w.statusBar().currentMessage().startswith("Generate is off")
+    # the long line: whole words that fit (its first sentence or a pointer), never cut inside a word (UI journeys
+    # D1, 2026-12-05: "...Generate fi..."); the tooltip and the status bar have all of it
+    line2 = lab.text().splitlines()[1]
+    assert line2.startswith("Not posted (krl):") and not line2.endswith("…") and line2 in (
+        "Not posted (krl): the KUKA controller generation is not stated for robot kr120.",
+        "Not posted (krl): see Problems", "Not posted (krl): point here for why", "Not posted (krl):"), line2
+    assert lab.fontMetrics().horizontalAdvance(line2) <= lab.maximumWidth()
+    assert w.statusBar().currentMessage().startswith("Generate is off")
     w._apply_states()
     # the Objects dock dragged as narrow as it goes
     d = w.findChild(QDockWidget, "Objects")
@@ -546,6 +555,225 @@ def test_after_a_refused_post_the_blocked_row_shows_whole(win, look, monkeypatch
         assert QFontMetrics(sb.font()).horizontalAdvance(shown) <= sb.room()
         left_of_permanent = min(x.mapTo(sb, QPoint(0, 0)).x() for x in (w.state_label,) if x.isVisible())
         assert sb.room() <= left_of_permanent
+    finally:
+        w.close()
+        app.setFont(old)
+
+
+def test_a_wide_hidden_output_tab_never_holds_the_window_wider_than_1366(win, look, monkeypatch):
+    """A window started large, with the Station page (its cable group) in Properties and the Time panel laid out
+    wide in a hidden Output tab (bars and table side by side, as after a result in a wide window), can be made
+    1366 x 768: Properties does not scroll sideways, the Turntable box is reachable (in the toolbar or behind its
+    overflow arrow, inside the window), and the Time tab shown there fits (UI skills test F2, 2026-12-05: the
+    window stayed 1386 px wide, Properties scrolled 22 px sideways)."""
+    app, A, _w = win
+    from PySide6.QtGui import QFont
+    from PySide6.QtWidgets import QDockWidget, QToolBar, QToolButton
+    from lithocam.studio import cost_util as U
+    monkeypatch.setenv("LITHOCAM_SMALL_SCREEN", "0")
+    old = app.font()
+    app.setFont(QFont("Segoe UI", 9))
+    w = A.Studio()
+
+    def pump(t):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < t:
+            app.processEvents()
+            time.sleep(0.01)
+    try:
+        w.resize(2400, 1000)                                      # a wide screen: the Output area over 900 px
+        w.show()
+        pump(1.0)
+        U.select_station(w)
+        base_m = w.minimumSizeHint()                              # baseline minimum before widening the Time tab
+        base_w, base_h = max(1366, base_m.width()), max(768, base_m.height())
+        tp = w.time_panel
+        tp.program.setText("Program 'Relief, back face, second setting on the turntable'.")   # a user's name
+        tp.total.setText("1 h 19 min to 1 h 24 min")
+        tp.total_word.setText("total, estimate")
+        from lithocam.studio import time_ui
+        tp.bars.set_rows([time_ui.StepTime(k, "5-axis surfacing (ball, lead angle) of the dome", cut_s=60.0,
+                                           air_s=10.0, seconds=70.0) for k in range(7)])     # seven steps, as the dome
+        w.bottom_tabs.setCurrentWidget(tp)
+        pump(0.6)
+        assert not tp.toggle.isVisible() and tp.table.isVisible()    # wide: bars and table side by side
+        w.bottom_tabs.setCurrentWidget(w.problems_panel)           # then another tab in front
+        pump(0.4)
+        assert not tp.isVisible()
+        tp_wide = tp.minimumSizeHint().width()
+        assert tp_wide > 620, tp_wide                              # it alone would hold 1366 wide
+        w.bottom_tabs.updateGeometry()          # the Output tabs laid out again (any later change of a tab does it)
+        w.resize(base_w, base_h)
+        pump(1.2)
+        m = w.minimumSizeHint()
+        assert m.width() <= base_w and m.height() <= base_h, (m.width(), m.height(), base_w, base_h)
+        assert (w.width(), w.height()) == (base_w, base_h)
+        assert w.view_container.width() >= 480 and w.view_container.height() >= 420
+        sa = w.findChild(QDockWidget, "Properties").widget()
+        assert sa.horizontalScrollBar().maximum() == 0, sa.widget().minimumSizeHint().width()
+        assert sa.widget().minimumSizeHint().width() <= sa.viewport().width()
+        mt = w.findChild(QToolBar, "Machining")
+        tb = w.table_box
+        in_bar = tb.isVisible() and tb.mapTo(w, tb.rect().topRight()).x() <= w.width()
+        ext = mt.findChild(QToolButton, "qt_toolbar_ext_button")
+        behind = ext is not None and ext.isVisible() and ext.mapTo(w, ext.rect().topRight()).x() <= w.width()
+        assert in_bar or behind
+        # the Time tab shown at 1366 x 768 (a short program name) fits its width: bars or numbers, one at a time
+        tp.program.setText("Program 'Relief'.")
+        w.bottom_tabs.setCurrentWidget(tp)
+        pump(0.8)
+        assert (w.width(), w.height()) == (base_w, base_h) and w.minimumSizeHint().width() <= base_w
+        assert tp.toggle.isVisible() and not tp.table.isVisible() and tp.minimumSizeHint().width() < tp_wide
+    finally:
+        w.close()
+        app.setFont(old)
+
+
+SIM_ONLY_REASON = "Post will ask: no cable allowance is entered: enter it, or post SIMULATION ONLY."
+
+
+@pytest.mark.parametrize("small, size", [("1", (1366, 768)), ("0", (1366, 768)), ("0", (1600, 1000))])
+def test_the_strip_reason_wraps_and_shows_whole(win, look, monkeypatch, small, size):
+    """The reason line of the "Part to program" strip is safety text (it names the SIMULATION ONLY post): in the
+    system font it wraps and shows whole at 1366 x 768 and wider, never cut mid-line (UI skills test F1,
+    2026-12-05: at 1366 px the strip kept one line of height, 21 px, for two lines of text, 32 px)."""
+    app, A, _w = win
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QFont
+    monkeypatch.setenv("LITHOCAM_SMALL_SCREEN", small)
+    old = app.font()
+    app.setFont(QFont("Segoe UI", 9))
+    w = A.Studio()
+
+    def pump(t):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < t:
+            app.processEvents()
+            time.sleep(0.01)
+
+    real_rows = w.checklist_rows
+
+    def post_will_ask():                       # row 9 as after Simulate on a cell without cable data
+        rows = real_rows()
+        rows[8].update(state=False, mark="check", word="Check", reason=SIM_ONLY_REASON)
+        return rows
+    try:
+        w.resize(*size)
+        w.show()
+        pump(1.0)
+        monkeypatch.setattr(w, "checklist_rows", post_will_ask)
+        w.checklist_strip.refresh()
+        w.resize(*size)
+        pump(0.8)
+        strip = w.checklist_strip
+        lbl = strip.lbl_reason
+        assert lbl.text() == SIM_ONLY_REASON and lbl.isVisible() and lbl.wordWrap()
+        need = lbl.heightForWidth(lbl.width())
+        assert need >= 2 * lbl.fontMetrics().lineSpacing() - 2, need        # two lines at this width
+        assert lbl.height() >= need, (size, lbl.width(), lbl.height(), need)
+        dock = strip.dock
+        assert lbl.mapTo(dock, QPoint(0, lbl.height())).y() <= dock.height(), (dock.height(), lbl.geometry())
+        assert (w.width(), w.height()) == size and w.minimumSizeHint().height() <= 768
+    finally:
+        w.close()
+        app.setFont(old)
+
+
+def test_theme_changed_handles_deleted_qt_callback_before_dead_weakref():
+    """Regression for chunk-14 setup error in test_studio_left: when a deleted Qt callback raises RuntimeError
+    inside theme._changed(), pruning dead weakrefs must not crash later iterations of the snapshot with
+    ValueError: list.remove(x): x not in list, and a callback removed mid-pass must not still run."""
+    import gc
+    from lithocam.studio import theme
+
+    class _DeletedQt:
+        def refresh(self):
+            raise RuntimeError("Internal C++ object already deleted")
+
+    class _Gone:
+        def refresh(self):
+            pass
+
+    seen = []
+
+    def _remover():
+        seen.append("remover")
+        theme.remove_callback(_skipped)
+
+    def _skipped():
+        seen.append("skipped")
+
+    def _live():
+        seen.append("live")
+
+    keep = list(theme._callbacks)
+    try:
+        theme._callbacks.clear()
+        deleted = _DeletedQt()
+        gone = _Gone()
+        theme.on_change(deleted.refresh)
+        theme.on_change(gone.refresh)
+        theme.on_change(_remover)
+        theme.on_change(_skipped)
+        theme.on_change(_live)
+        del gone
+        gc.collect()
+        theme._changed()
+        assert seen == ["remover", "live"]
+        assert len(theme._callbacks) == 2
+    finally:
+        theme._callbacks[:] = keep
+
+
+def test_time_panel_narrow_header_never_widens_1366_window(win, monkeypatch):
+    """In narrow mode (< 900 px) the Time panel's header wraps onto two rows so its minimum width stays within the
+    3D view's 480 px minimum even with a realistic program name and slightly wider runner fonts, and showing the Time
+    tab after a wide layout never widens the window."""
+    app, A, _w = win
+    from PySide6.QtGui import QFont
+    from lithocam.studio import time_ui
+    monkeypatch.setenv("LITHOCAM_SMALL_SCREEN", "1")
+    old = app.font()
+    app.setFont(QFont("Segoe UI", 9))
+    w = A.Studio()
+
+    def pump(t):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < t:
+            app.processEvents()
+            time.sleep(0.01)
+
+    try:
+        w.resize(2400, 1000)
+        w.show()
+        pump(0.8)
+        tp = w.time_panel
+        tp.program.setText("Program 'Relief'.")
+        tp.total.setText("1 h 19 min to 1 h 24 min")
+        tp.total_word.setText("total, estimate")
+        tp.bars.set_rows([time_ui.StepTime(k, "5-axis surfacing", cut_s=60.0, air_s=10.0, seconds=70.0)
+                          for k in range(3)])
+        w.bottom_tabs.setCurrentWidget(tp)
+        pump(0.4)
+        assert not tp.toggle.isVisible() and tp.table.isVisible()
+        w.bottom_tabs.setCurrentWidget(w.problems_panel)
+        pump(0.3)
+        base_m = w.minimumSizeHint()
+        base_w, base_h = max(1366, base_m.width()), max(768, base_m.height())
+        w.resize(base_w, base_h)
+        pump(0.6)
+        w.bottom_tabs.setCurrentWidget(tp)
+        pump(0.6)
+        assert tp.toggle.isVisible() and not tp.table.isVisible()
+        assert tp.minimumSizeHint().width() <= w.view_container.minimumWidth(), (
+            tp.minimumSizeHint().width(), w.view_container.minimumWidth())
+        assert (w.width(), w.height()) == (base_w, base_h)
+        assert w.minimumSizeHint().width() <= base_w
+        # switching back to wide mode keeps total and total_word visible on one header row
+        w.resize(2400, 1000)
+        pump(0.5)
+        assert not tp.toggle.isVisible() and tp.table.isVisible()
+        assert tp.total.isVisible() and tp.total_word.isVisible()
     finally:
         w.close()
         app.setFont(old)

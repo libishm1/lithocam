@@ -37,7 +37,7 @@ TITLE = "Ready to post?"
 HELP = "Rows 7 to 9 of the checklist: the checks the studio applies when you press Post."
 LINK = {"generate": "Generate", "station": "Open", "problems": "Show", "sample": "Show", "collisions": "Show",
         "leftover": "Show", "output": "Show"}
-JUMP_WORDS = {"generate": "Generate (F5)", "station": "the Station page", "problems": "the problem and its step",
+JUMP_WORDS = {"generate": "Generate program (F5)", "station": "the Station page", "problems": "the problem and its step",
               "sample": "the first point out of reach", "collisions": "the Check collisions box",
               "leftover": "the Leftover tab", "output": "the Posted program tab"}
 # which checklist step each posting check belongs to (the keys of Studio.CHECKLIST)
@@ -152,7 +152,7 @@ def jump(window, row) -> Optional[str]:
         w.collisions.setFocus()
         w.say("Tick 'Check collisions' on the Machining toolbar, then Generate (F5).")
     elif kind == "leftover":
-        w.bottom_tabs.setCurrentWidget(w.leftover_legend)
+        w.show_tab(w.leftover_legend)
     elif kind == "output":
         w.bottom_tabs.setCurrentWidget(w.output)
     else:

@@ -10,12 +10,12 @@ itself from the message alone.
     s.load_part("dome.stl")                       # mm, z up; the stock box follows the part
     s.set_work_frame([0.7, 0.0, 0.0])             # metres, robot base frame
     s.add_target("approach", joints=[0, -90, 90, -90, -90, 0])
-    p = s.program("Main")
+    p = s.program("Program1")
     p.add("set_tool", tool="W7")
     p.add("movej", target="approach")
     p.add("raster", tool="W7", stepover=4.0, feed=600.0)
-    r = s.simulate("Main", collisions=True)       # r.ok, r.errors, r.issues, r.messages, r.unreachable
-    text = s.post("Main", "urscript")             # posts r; refuses while r.errors stand
+    r = s.simulate("Program1", collisions=True)       # r.ok, r.errors, r.issues, r.messages, r.unreachable
+    text = s.post("Program1", "urscript")             # posts r; refuses while r.errors stand
     s.save("station.lcs.json")                    # the studio opens the same file
 
 Discover what exists with api.steps(), api.step("raster"), s.tools(), api.robots(), api.dialects().
@@ -171,7 +171,11 @@ class Session:
     # files
     @staticmethod
     def open(path) -> "Session":
-        s = Session(station=program.Station.load(path))
+        try:
+            st = program.Station.load(path)
+        except program.StepParamError as e:            # a step parameter of the file refused, step and field named
+            raise ApiError(str(e)) from None
+        s = Session(station=st)
         s.path = str(path)
         return s
 
@@ -314,7 +318,9 @@ class Session:
                 raise ApiError("collisions=True needs tesseract-robotics (pip install tesseract-robotics)")
             from .. import cellscene
             from .calib_ops import collision_scene
-            cellscene.prepare(backend, self.station)          # table, floor, fixtures
+            serr, _ = cellscene.prepare(backend, self.station)          # table, floor, fixtures
+            if serr:        # fail closed (2026-12-06): no scan plan is checked on a cell with set-up errors
+                raise ApiError("scan poses refused: the collision cell has set-up errors: " + "; ".join(serr))
             # the tool mode as the cal_scan step selects it (the first tool a step names, else the spindle)
             collision_scene(self._tool_map(), None, list(self.station.programs or []), backend, work, 0.0)
         home = program.HOME.get(self.station.robot, [0.0] * self.robot.dof)
@@ -364,10 +370,11 @@ class Session:
         from . import cell_limits
         try:
             table, unset = cell_limits.clearance_settings(value)
+            wire = cell_limits.wire_clearance_mm(value)
         except ValueError as e:
             raise ApiError(str(e)) from None
         self.station.body_clearance = value or None
-        return {"text": cell_limits.clearance_text(table, unset), "unset": unset}
+        return {"text": cell_limits.clearance_text(table, unset), "unset": unset, "wire_mm": wire}
 
     def set_end_effector(self, path, robot_check: bool = True) -> Dict[str, object]:
         """Mount a user-defined end-effector file (lithocam.endeffector) on the station: loaded and validated
@@ -453,15 +460,20 @@ class Session:
         r = self.robot
         if joints is not None:
             q = np.radians(_vec(joints, r.dof, "joints"))
+            # NaN and inf compare False with every limit, a bool is not an angle (audit 2026-12-05): refused
+            if not np.isfinite(q).all() or program.number_array(joints) is None:     # a bool or text too
+                raise ApiError("joints {} of target '{}' are not finite numbers (deg)".format(list(joints), name))
             if np.any(q < r.lower - 1e-9) or np.any(q > r.upper + 1e-9):
                 raise ApiError("joints {} are outside the limits {} .. {} deg".format(
                     list(np.round(np.degrees(q), 2)), list(np.round(np.degrees(r.lower), 1)),
                     list(np.round(np.degrees(r.upper), 1))))
             T = r.tcp(q)
         elif pose is not None:
-            T = np.asarray(pose, dtype=float)
-            if T.shape != (4, 4):
+            T = program.number_array(pose)          # None: a bool, a text or a ragged list (audit 2026-12-05 round 3)
+            if T is None or T.shape != (4, 4):
                 raise ApiError("pose must be a 4x4 matrix (metres, robot base frame)")
+            if not np.isfinite(T).all():
+                raise ApiError("pose of target '{}' is not finite numbers (metres, robot base frame)".format(name))
             q, ok = program.solve_start(r, T, program.HOME.get(self.station.robot, [0.0] * r.dof))
             if not ok:
                 raise ApiError("pose of target '{}' is out of reach".format(name))
@@ -473,7 +485,7 @@ class Session:
         return list(self.station.targets)
 
     # programs
-    def program(self, name: str = "Main") -> ProgramBuilder:
+    def program(self, name: str = "Program1") -> ProgramBuilder:
         """The program with this name, created when missing."""
         for p in self.station.programs:
             if p.name == name:
@@ -505,10 +517,14 @@ class Session:
             t = known[k][0]
             if t == "float":
                 v = _num(v, k)
+                if k in STEP_PARAMS:
+                    _check_step(spec, k, v, known[k])
             elif t == "int":
                 if isinstance(v, bool) or int(_num(v, k)) != _num(v, k):
                     raise ApiError("{} must be an integer (got {!r})".format(k, v))
                 v = int(v)
+                if k in STEP_PARAMS:
+                    _check_step(spec, k, v)
             elif t == "bool":
                 if not isinstance(v, bool):
                     raise ApiError("{} must be true or false (got {!r})".format(k, v))
@@ -517,11 +533,14 @@ class Session:
                 if v not in ch:
                     raise ApiError("{} must be one of {} (got {!r})".format(k, ", ".join(ch), v))
             elif t == "joints":
+                if v is not None and program.number_array(v) is None:     # True is not 1 deg, "45" not a number
+                    raise ApiError("{} must be a list of {} numbers, not bools or text (got {!r})".format(
+                        k, self.robot.dof, v))
                 v = None if v is None else _vec(v, self.robot.dof, k)
             elif t == "pose":
                 if v is not None:
-                    v = np.asarray(v, dtype=float)
-                    if v.shape != (4, 4):
+                    v = program.number_array(v)             # None: a bool, a text or a ragged list (audit round 3)
+                    if v is None or v.shape != (4, 4):
                         raise ApiError("{} must be a 4x4 matrix (metres, robot base frame)".format(k))
                     v = v.tolist()
             elif t == "target":
@@ -546,14 +565,113 @@ class Session:
         return out
 
     # run
-    def simulate(self, program_name: str = "Main", collisions: bool = False, q0=None) -> Result:
-        """Expand the program into joint motion; collisions=True plans with Tesseract (needs tesseract-robotics)."""
+    def plan_program(self, program_name: str = "Program1", mode: str = "prove", collisions: bool = True, q0=None,
+             cancel=None) -> Result:
+        """Plan a program in a mode (studio.inspect_mode). "prove" (default, the only mode that posts): an unproven
+        sample is refused. "inspect": the same plan and checks; every failing sample, move and step is kept and
+        marked with its typed cause (Result.expansion.inspect; Session.inspect_marks), and the post gate refuses it
+        (POST_REFUSED_INSPECT_MODE). Switching modes plans again; prove_diff lists what PROVE removes. Named
+        plan_program because Session.plan is the released stone planning call (stoneplan_api.plan)."""
+        return self.simulate(program_name, collisions=collisions, q0=q0, mode=mode, cancel=cancel)
+
+    def inspect_marks(self, program_name: str = "Program1", collisions: bool = True) -> List[dict]:
+        """The marks of the last plan when it is an INSPECT plan of this program, else of a new INSPECT plan."""
+        from . import inspect_mode
+        ex = getattr(self, "_last", None)
+        prog = self._prog(program_name)
+        if ex is None or not inspect_mode.is_inspect(ex) or \
+                ex.key != program.station_key(self.station, prog, bool(ex.collisions)) + inspect_mode.KEY_SUFFIX:
+            ex = self.plan_program(program_name, mode="inspect", collisions=collisions).expansion
+        return list(ex.inspect or [])
+
+    def prove_diff(self, program_name: str = "Program1", inspect_result=None, collisions: Optional[bool] = None
+                   ) -> Dict[str, object]:
+        """Plan the program in PROVE and list the samples PROVE removes from the INSPECT plan `inspect_result` (a
+        Result or expansion; None: the last plan, which must be an INSPECT plan). `collisions` defaults to the
+        INSPECT plan's. The PROVE plan becomes the last plan (Session.post may post it). Returns
+        inspect_mode.prove_diff."""
+        from . import inspect_mode
+        ex_i = getattr(inspect_result, "expansion", inspect_result) if inspect_result is not None else \
+            getattr(self, "_last", None)
+        if ex_i is None or not inspect_mode.is_inspect(ex_i):
+            raise ApiError("prove_diff needs an INSPECT plan: Session.plan_program(..., mode='inspect') first")
+        col = bool(ex_i.collisions) if collisions is None else bool(collisions)
+        ex_p = self.plan_program(program_name, mode="prove", collisions=col).expansion
+        return inspect_mode.prove_diff(ex_i, ex_p)
+
+    def plan_closed(self, program_name: str = "Rough", out_dir=None, rounds: Optional[int] = None, cancel=None,
+                    progress=None, plan=None, log=None, plane=None, lift=None, reuse: bool = False) -> Dict[str, object]:
+        """One-button planning of a roughing program (O82): the closure loop (studio.rough_closure.close_loop) plans
+        the program with collision checks, takes the cuts that are not posted out of the next round by raising the
+        setups' floors, and plans again, until the roughing record is clean, nothing changes between two rounds,
+        the round budget is reached (`rounds`, else Station.close_rounds, else the chain's levels, stated) or
+        `cancel` (an object with is_set()) is set. `progress(dict)` is called per round with round, unreachable,
+        errors, left_out, seconds, taken_out, clean. The session's station is saved as the first round's file in
+        `out_dir` (default: <station file>.close/ beside the station file); the session itself is not changed.
+        Returns the summary: end_code (CLOSURE_*), budget, last_good (the last round that finished, its station file
+        and, with the default planner, its expansion), causes (the diagnostics summary of the last record),
+        cause_counts, final_station, rounds. `plan`: a planner stand-in (close_loop). `reuse`: keep and reuse planned
+        pieces between rounds (W4, studio.reuse; off by default)."""
+        from . import rough_closure
+        if out_dir is None:
+            if not self.path:
+                raise ApiError("plan_closed needs out_dir= or a station file (Session.open or save)")
+            out_dir = Path(str(self.path) + ".close")
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self._prog(program_name)
+        start = out_dir / "start.lcs.json"
+        keep = self.path
+        try:
+            self.save(str(start))
+        finally:
+            self.path = keep
+        return rough_closure.close_loop(start, out_dir, program_name, rounds, plan=plan, cancel=cancel,
+                                        progress=progress, log=log or (lambda *_: None), plane=plane, lift=lift,
+                                        reuse=reuse)
+
+    def simulate(self, program_name: str = "Program1", collisions: bool = False, q0=None, mode: str = "prove",
+                 cancel=None) -> Result:
+        """Expand the program into joint motion; collisions=True plans with Tesseract (needs tesseract-robotics).
+        `mode` "inspect" keeps and marks every failing sample and is never posted (Session.plan); `cancel` an
+        object with is_set() (program.expand)."""
+        from . import inspect_mode
+        try:
+            mode = inspect_mode.check_mode(mode)
+        except ValueError as e:
+            raise ApiError(str(e)) from None
         prog = self._prog(program_name)
         st = self.station
-        # a model stack is evaluated first; named selections are resolved on the part again and refill their steps.
+        dof = int(self.robot.dof)
+        if q0 is not None:      # the start joints: dof finite numbers, never a bool or a text (audit round 4)
+            a0 = program.number_array(q0)
+            if a0 is None or a0.shape != (dof,) or not bool(np.isfinite(a0).all()):
+                raise ApiError("q0 {!r} refused: the start joints are a list of {} finite numbers (rad; a bool or a "
+                               "text is not a number)".format(q0, dof))
+            q0 = a0
         # A selection that does not resolve raises ApiError: it is never skipped (studio.model_api)
         self._ensure_model_part()
         self.apply_selections(program_name)
+        for k, s_ in enumerate(prog.steps):     # a move's goal: finite joints or pose only (audit 2026-12-05)
+            if s_.kind not in ("movej", "movel"):
+                continue
+            p_, via = s_.params, ""
+            tg = st.target(str(p_["target"])) if p_.get("target") else None
+            if tg is not None:                  # the planner moves to the saved target's joints (movej), pose (movel)
+                p_, via = dict(p_, joints=tg.get("joints"), pose=tg.get("pose")), " (target '{}')".format(p_["target"])
+            key, unit = ("joints", "deg") if s_.kind == "movej" else ("pose", "4x4 matrix")
+            j = p_.get(key)
+            if j is not None:
+                # a bool or a text is not a number (a station file can hold them): refused, never converted
+                a_ = program.number_array(j)
+                ok = a_ is not None and bool(np.isfinite(a_).all())
+                if not ok:
+                    raise ApiError("step {}: {} {}{} {} are not finite numbers ({})".format(
+                        k + 1, s_.kind, key, via, list(j) if isinstance(j, (list, tuple, np.ndarray)) else repr(j),
+                        unit))
+                if s_.kind == "movej" and a_.shape != (dof,):     # a scalar, a short list or a matrix (round 4)
+                    raise ApiError("step {}: movej joints{} {!r} are not a list of {} joint values (deg)".format(
+                        k + 1, via, j, dof))
         needs_part = any(s.kind in _generators() for s in prog.steps)
         if needs_part and self.part is None:
             raise ApiError("program '{}' has machining steps; load a part first (load_part)".format(program_name))
@@ -563,12 +681,13 @@ class Session:
             backend = deferred_backend(st, program.CELLS)
             if backend is None:
                 raise ApiError("collisions=True needs tesseract-robotics (pip install tesseract-robotics)")
-        ex = program.expand(st, self.robot, prog, self._tool_map(), self.part, q0, backend=backend)
+        ex = program.expand(st, self.robot, prog, self._tool_map(), self.part, q0, backend=backend, cancel=cancel,
+                            mode=mode)
         self._last = ex
         return _result(ex)
 
     # saved results and replay (studio.result, studio.replay; docs/STUDIO.md)
-    def save_result(self, program_name: str = "Main", path=None, stock: bool = False, cell_mm: float = 2.0) -> str:
+    def save_result(self, program_name: str = "Program1", path=None, stock: bool = False, cell_mm: float = 2.0) -> str:
         """Save the solved plan of a program for replay without planning again: joints, table angle, tools, step
         boundaries, links, flags and post records, plus the stock run with stock=True (a stock simulation on a
         `cell_mm` grid, which takes a while). Uses the last simulation when the station and program are unchanged
@@ -610,12 +729,19 @@ class Session:
             raise ApiError("replay {}: {}".format(path, e)) from None
         return _result(ex)
 
-    def post(self, program_name: str = "Main", dialect: str = "", path=None, allow_unreachable: bool = False,
+    def post(self, program_name: str = "Program1", dialect: str = "", path=None, allow_unreachable: bool = False,
              allow_generated_only: bool = False, *, result=None, collisions: Optional[bool] = None,
              allow_no_collisions: bool = False, allow_unknown_payload: bool = False,
              allow_placeholder_cog: bool = False, allow_unverified_controller: bool = False,
-             allow_unsplit: bool = False, options: Optional[Dict[str, object]] = None) -> str:
+             allow_unsplit: bool = False, options: Optional[Dict[str, object]] = None, bundle: bool = True,
+             sim_only: bool = False, simulation_only: bool = False, cable_sim_only: bool = False) -> str:
         """Program text for the robot controller, through the post gate (program.gate_records, write_checked).
+
+        `sim_only=True` is the SIMULATION ONLY post (the studio's "Post SIMULATION ONLY", gate_records cable_sim_only;
+        `cable_sim_only=True`, the wire-saw branch's name for it, is the same choice):
+        every check runs, and cell data not entered or holding EXAMPLE values is said in the header (SIMULATION ONLY,
+        EXAMPLE VALUES) instead of refusing. The examples shipped with lithocam post this way (owner decision
+        2026-12-06: EXAMPLE values never satisfy a machine post).
 
         Which plan is posted: `result` (a Result of simulate(), or its expansion) when given; else the last
         simulation when the station and program are unchanged since; else a new simulation with `collisions`.
@@ -632,21 +758,62 @@ class Session:
         allow_unknown_payload.
         `dialect` may also name a plug-in post of the robot's controller family (posts_compat.for_native); one
         without a read-back parser is refused unless allow_generated_only (check its program on the controller's
-        simulator before use). With `path`, the program is written there; a split program or a plug-in post's
-        other files are written beside it.
+        simulator before use). No plug-in post is verified for machine use (owner decision 2026-12-06): a plug-in
+        post is refused unless simulation_only=True, which posts it SIMULATION ONLY (program name <name>_SIMONLY, a
+        SIMULATION ONLY comment, a warning in last_post.warnings; with `path` the files are <stem>_SIMONLY<ext> beside
+        it, last_post.path). simulation_only is for plug-in posts only (a native
+        program for the simulator: export_simulation). With `path`, the program is written there; a plug-in post's other files beside it.
+        A split (paged) KRL or RAPID program is written as one folder <path parent>/<path stem>/ holding the wrapper
+        and every page with their headers (page count, SHA-256 per page, plan key, inputs digest, version, the limit
+        and its source), all or none, and read back whole from disk against the plan (studio.pagebundle);
+        Session.last_bundle describes it and setup_sheet lists its pages. bundle=False is for single-file output: a
+        program that pages is then refused with the reason (owner decision 2026-12-06: one program folder).
         Leftover gate: while the current leftover map of this plan (stock_run, then leftover_map(stage=...)) shows
         a gouge beyond the stage tolerance the post is refused, naming the depth, the area and the stock cell.
         Without a map, with a stale stock run, or with a stock cell coarser than the tolerance nothing is blocked
         by this gate and Session.last_leftover_check["message"] states "no leftover check was run". No flag
-        overrides it."""
+        overrides it.
+        A refused post writes nothing and deletes nothing; when an older program (or its numbered parts
+        <program>_p<k>) is at `path`, the ApiError says so, with its file time (program.older_program_note)."""
+        try:
+            return self._post_body(program_name, dialect, path, allow_unreachable, allow_generated_only, result,
+                                   collisions, allow_no_collisions, allow_unknown_payload, allow_placeholder_cog,
+                                   allow_unverified_controller, allow_unsplit, options, bundle,
+                                   bool(sim_only or cable_sim_only), simulation_only)
+        except ApiError as e:
+            err = e
+        except Exception as e:      # noqa: BLE001 - no raw exception leaves a post (audit 2026-12-05 round 4)
+            err = ApiError("not posted ({}): {}: {}".format(dialect or "the robot's dialect", type(e).__name__, e))
+        try:
+            note = program.older_program_note(path, program_name)
+        except Exception:           # noqa: BLE001 - the note is a courtesy; the refusal stands without it
+            note = ""
+        if note and note not in str(err):
+            raise ApiError("{} {}".format(err, note)) from None
+        raise err from None
+
+    def _post_body(self, program_name, dialect, path, allow_unreachable, allow_generated_only, result, collisions,
+                   allow_no_collisions, allow_unknown_payload, allow_placeholder_cog, allow_unverified_controller,
+                   allow_unsplit, options, bundle=False, sim_only=False, simulation_only=False) -> str:
         native = program.ROBOTS[self.station.robot][2]
         dialect = dialect or native
         if dialect not in post.WRITERS:
             from .. import posts_compat
             if posts_compat.is_post(dialect):
+                popts = dict(options or {}, **({"allow_unknown_payload": True} if allow_unknown_payload else {}))
                 return self._post_plugin(program_name, dialect, native, path, allow_unreachable,
-                                         allow_generated_only, result, collisions, allow_no_collisions, options)
+                                         allow_generated_only, result, collisions, allow_no_collisions, popts,
+                                         sim_only=bool(sim_only), simulation_only=simulation_only)   # post() joins
+                #                                     cable_sim_only into sim_only (merge fix: a NameError here)
             raise ApiError("unknown dialect '{}'. Valid: {}".format(dialect, ", ".join(post.WRITERS)))
+        if simulation_only:
+            if dialect in SIM_EXPORT_DIALECTS:
+                raise ApiError("simulation_only is for plug-in posts; a {} program for the simulator is written by "
+                               "export_simulation".format(dialect))
+            # round 9: export_simulation writes urscript, krl and rapid only; it refused 'fanuc' after this pointed there
+            raise ApiError("simulation_only is for plug-in posts; lithocam writes no simulation-only {} program "
+                           "(export_simulation: {}). Post it with Session.post(..., '{}') through the gate, which reads "
+                           "it back".format(dialect, ", ".join(SIM_EXPORT_DIALECTS), dialect))
         if dialect not in (native, "cl"):
             raise ApiError("the {} runs '{}' programs; '{}' is for another controller. Use '{}' or 'cl' (neutral "
                            "text)".format(program.ROBOTS[self.station.robot][0], native, dialect, native))
@@ -662,15 +829,144 @@ class Session:
             if on:
                 opts[flag] = True
         try:
-            recs = program.gate_records(self.station, ex, allow_unreachable, allow_no_collisions, self._tool_map())
+            # the writer's own cell I/O makes the stream tooled (round 9: it was posted from an exempt stream)
+            recs = program.gate_records(self.station, ex, allow_unreachable, allow_no_collisions, self._tool_map(),
+                                        cable_sim_only=sim_only, io_in_post=bool(opts.get("io")))
+            if sim_only and program.unknown_payload_tools(recs):
+                # a payload mass not filled: SIMULATION ONLY (the gate's banner first), the load data a PLACEHOLDER
+                opts["allow_unknown_payload"] = True
+            if bundle:
+                opts["bundle_header"] = True
             done = program.write_checked(self.station, self.robot, recs, dialect,
                                          unreachable_ok=ex.unreachable if allow_unreachable else 0, **opts)
+            from . import pagebundle
+            if len(done.files) > 1 and not bundle:
+                raise program.PostRefused(pagebundle.paged_refusal(dialect, len(done.files)))
+            if len(done.files) > 1:     # with or without a path: a page limit needs its source (KR C5 has none)
+                why = pagebundle.source_refusal(dialect, *pagebundle.limit_source(self.station, dialect,
+                                                                                    dict(options or {})))
+                if why:
+                    raise program.PostRefused(why)
+            if path and len(done.files) > 1:
+                # a paged program: one folder <path parent>/<path stem>/, all or none, read back whole (pagebundle)
+                b = pagebundle.post_bundle(self.station, self.robot, recs, done, dialect,
+                                           Path(path).parent / Path(path).stem, ex.key, options or {},
+                                           ex.unreachable if allow_unreachable else 0, program_name)
+                self.last_bundle = b
+            elif path:          # all files or none, read back before they are moved into place (progwrite)
+                _write_files(path, done.files, dialect, program_name)
         except program.PostRefused as e:
             raise ApiError(str(e)) from None
         self.last_post = done
-        if path:
-            _write_files(path, done.files, dialect)
         return done.text
+
+    def export_simulation(self, out_dir, dialect: str = "", *, collisions: Optional[bool] = None,
+                          allow_no_collisions: bool = False, allow_unreachable: bool = False,
+                          allow_unknown_payload: bool = False, allow_placeholder_cog: bool = False,
+                          allow_unverified_controller: bool = False, allow_unsplit: bool = False,
+                          options: Optional[Dict[str, object]] = None) -> List[str]:
+        """Robot code of the simulated-only programs (Station.machine_until, owner 2026-12-02) for an external
+        simulator (RobotStudio, KUKA.Sim, URSim). The programs after the one named by machine_until are written with
+        the same post and the same gate (every check except the machine_until refusal) into `out_dir`/simulation_only/,
+        never into the machine output folder. Each file starts with "SIMULATION ONLY - NOT FOR MACHINING -
+        machine_until = X; program P was planned and simulated by lithocam but is not approved for the machine" in
+        the post's comment syntax, and its name and its program or module name carry SIMONLY (P_SIMONLY.ext). The
+        read-back of the written files (joint targets, and Cartesian targets) must pass. Session.post still refuses
+        these programs. Without machine_until nothing is written (returns []; PROGRAM_EXPORTED_SIMULATION_ONLY is
+        not raised). `dialect`: urscript, krl or rapid (default the robot's own). Returns the written paths."""
+        native = program.ROBOTS[self.station.robot][2]
+        dialect = dialect or native
+        if dialect not in SIM_EXPORT_DIALECTS or dialect != native:
+            raise ApiError("export_simulation writes {} for the {}; '{}' is not available".format(
+                native, program.ROBOTS[self.station.robot][0], dialect))
+        mu = getattr(self.station, "machine_until", None)
+        if not mu:
+            return []
+        names = self.programs()
+        if mu not in names:
+            raise ApiError(program.machine_until_status(self.station, program.Program("-"))[1])
+        out_dir = Path(out_dir)
+        self.simulation_export_issues = []
+        if out_dir.name == "simulation_only":
+            raise ApiError("pass the output folder, not its simulation_only subfolder")
+        sim_dir = out_dir / "simulation_only"
+        opts = dict(options or {})
+        for flag, on in (("allow_unknown_payload", allow_unknown_payload), ("allow_placeholder_cog",
+                         allow_placeholder_cog), ("allow_unverified_controller", allow_unverified_controller),
+                         ("allow_unsplit", allow_unsplit)):
+            if on:
+                opts[flag] = True
+        if dialect in ("krl", "rapid"):          # a paged program is one folder (studio.pagebundle); every file
+            opts["bundle_header"] = True         # also gets the one-line SIMULATION ONLY banner on top
+            opts["extra_lines_per_file"] = 1
+        prefix, suffix = SIM_COMMENT[dialect], SIM_SUFFIX[dialect]
+        written: List[str] = []
+        for name in names[names.index(mu) + 1:]:
+            try:
+                ex = self._plan_to_post(name, None, collisions)
+            except ApiError:
+                raise
+            except Exception as e:      # noqa: BLE001 - no raw exception (audit 2026-12-06 round 5)
+                raise ApiError("not exported: program {} could not be planned ({}: {})".format(
+                    name, type(e).__name__, e)) from None
+            if not getattr(ex, "simulated_only", ""):
+                continue
+            try:
+                recs = program.gate_records(self.station, ex, allow_unreachable, allow_no_collisions,
+                                            self._tool_map(), simulation_only=True, io_in_post=bool(opts.get("io")))
+                if recs and recs[0].kind == "start" and not str(recs[0].data.get("name", name)).endswith("_SIMONLY"):
+                    d = dict(recs[0].data)   # the program name, hence file and module name, carries SIMONLY (once)
+                    d["name"] = str(d.get("name", name)) + "_SIMONLY"
+                    recs[0] = post.Rec("start", d)
+                banner = ("SIMULATION ONLY - NOT FOR MACHINING - machine_until = {}; program {} was planned and "
+                          "simulated by lithocam but is not approved for the machine".format(mu, name))
+                recs[1:1] = [post.Rec("comment", {"text": banner})] if recs and recs[0].kind == "start" else []
+                done = program.write_checked(self.station, self.robot, recs, dialect,
+                                             unreachable_ok=ex.unreachable if allow_unreachable else 0, **opts)
+                files = [prefix + " " + banner + "\n" + f for f in done.files]
+                self._simonly_readback(recs, files, dialect)
+            except program.PostRefused as e:
+                raise ApiError(str(e).replace("not posted", "not exported", 1)) from None
+            except Exception as e:      # noqa: BLE001 - our writer or read-back failed: a refusal with the reason
+                raise ApiError("not exported: program {} ({}: {})".format(name, type(e).__name__, e)) from None
+            try:
+                sim_dir.mkdir(parents=True, exist_ok=True)
+                if len(files) > 1:      # paged: one folder simulation_only/<name>_SIMONLY/, read back whole
+                    from . import pagebundle
+                    b = pagebundle.post_bundle(self.station, self.robot, recs, done, dialect,
+                                               sim_dir / (name + "_SIMONLY"), ex.key, opts,
+                                               ex.unreachable if allow_unreachable else 0, name + "_SIMONLY",
+                                               files=files)
+                    paths = [str(Path(b.folder) / b.wrapper)] + [str(Path(b.folder) / p.file) for p in b.pages]
+                else:
+                    paths = _write_files(sim_dir / (name + "_SIMONLY" + suffix), files, dialect, name + "_SIMONLY")
+            except (program.PostRefused, OSError) as e:
+                raise ApiError(str(e).replace("not posted", "not exported", 1)) from None
+            except Exception as e:      # noqa: BLE001
+                raise ApiError("not exported: program {} could not be saved ({}: {})".format(
+                    name, type(e).__name__, e)) from None
+            written += paths
+            # the writer's warnings (the D10 "payload not entered" line among them) were dropped here: kept as
+            # warning issues next to the export record (wiresaw fixes 9, finding 6)
+            for w in done.warnings:
+                self.simulation_export_issues.append(program.Issue(
+                    "PROGRAM_EXPORT_WARNING", "warning", None, "program {} (SIMULATION ONLY): {}".format(name, w)))
+            self.simulation_export_issues.append(program.Issue(
+                "PROGRAM_EXPORTED_SIMULATION_ONLY", "info", None,
+                "program {} exported for an external simulator, SIMULATION ONLY (machine_until = {}): {}".format(
+                    name, mu, ", ".join(paths))))
+        return written
+
+    @staticmethod
+    def _simonly_readback(recs, files, dialect) -> None:
+        """The read-back on the exported files themselves (banner included): joint targets equal the plan."""
+        text = "".join(files)
+        if not all(f.startswith(SIM_COMMENT[dialect] + " SIMULATION ONLY - NOT FOR MACHINING") for f in files):
+            raise program.PostRefused("not exported: a file does not start with the SIMULATION ONLY header")
+        back = post.joint_targets(text, dialect)
+        want = [x.data["q"] for x in recs if x.kind in ("movej", "movel")]
+        if len(back) != len(want) or (want and float(np.max(np.abs(np.asarray(back) - np.asarray(want)))) > 1e-5):
+            raise program.PostRefused("not exported: the exported joint targets do not read back equal to the plan")
 
     # ---------------------------------------------------------------- controller profile (lithocam.controller)
     @property
@@ -733,8 +1029,8 @@ class Session:
 
     def dry_run(self, path=None):
         """Build and read back the dry run package for the profile (studio.dryrun): at least three parts, no
-        cutting, no spindle or water. With `path`, the files are written there (parts beside the main file, all named
-        DRY_RUN_...). Returns the studio.dryrun.DryRun; the profile remembers the package so record_dry_run can
+        cutting, no spindle or water. With `path`, the package is written as one program folder <path parent>/<path
+        stem>/ (wrapper and parts, all named DRY_RUN_..., read back whole: studio.pagebundle). Returns the studio.dryrun.DryRun; the profile remembers the package so record_dry_run can
         refer to it."""
         from .. import controller
         from . import dryrun
@@ -743,8 +1039,19 @@ class Session:
             self.station.controller = controller.record_package(self.controller, d.info())
         except controller.ControllerError as e:
             raise ApiError(str(e)) from None
-        if path:
-            _write_files(path, d.files, d.dialect)
+        except ApiError:
+            raise
+        except Exception as e:      # noqa: BLE001 - no raw exception (audit 2026-12-06 round 5)
+            raise ApiError("dry run not built ({}: {})".format(type(e).__name__, e)) from None
+        if path:            # always paged: one program folder <path parent>/<path stem>/ (studio.pagebundle)
+            from . import pagebundle
+            try:
+                self.last_bundle = pagebundle.dry_run_bundle(self.station, self.robot, d,
+                                                             Path(path).parent / Path(path).stem)
+            except program.PostRefused as e:
+                raise ApiError(str(e)) from None
+            except Exception as e:  # noqa: BLE001
+                raise ApiError("dry run not saved ({}: {})".format(type(e).__name__, e)) from None
         return d
 
     def record_dry_run(self, outcome: str, where: str, *, module: Optional[int] = None, note: str = ""
@@ -761,23 +1068,31 @@ class Session:
 
     def _plan_to_post(self, program_name, result, collisions) -> program.Expansion:
         """The expansion Session.post posts (see post)."""
+        from . import inspect_mode
         prog = self._prog(program_name)
         if result is not None:
             ex = getattr(result, "expansion", result)
             if not isinstance(ex, program.Expansion):
                 raise ApiError("result must be a Result from simulate() or its expansion (got {})".format(
                     type(result).__name__))
+            if inspect_mode.is_inspect(ex):
+                raise ApiError(inspect_mode.refusal_text("the given result"))
             if collisions is not None and ex.collisions is not None and bool(collisions) != bool(ex.collisions):
                 raise ApiError("the given result was planned with collisions={}, not {}".format(
                     bool(ex.collisions), bool(collisions)))
-            if not ex.key or ex.key != program.station_key(self.station, prog, bool(ex.collisions)):
+            # a positioner or split plan carries the key of the station as entered (Expansion.source_key)
+            if not ex.key or program.station_key(self.station, prog, bool(ex.collisions)) not in (
+                    ex.key, getattr(ex, "source_key", None)):
                 raise ApiError("the given result is stale or from another program (the station or '{}' changed "
                                "since, or it is a replay): simulate again, then post".format(program_name))
             return ex
         last = getattr(self, "_last", None)
+        if last is not None and inspect_mode.is_inspect(last) and collisions is None and \
+                last.key == program.station_key(self.station, prog, bool(last.collisions)) + inspect_mode.KEY_SUFFIX:
+            raise ApiError(inspect_mode.refusal_text("the last plan of '{}'".format(program_name)))
         if last is not None and last.key and last.collisions is not None and \
                 (collisions is None or bool(collisions) == bool(last.collisions)) and \
-                last.key == program.station_key(self.station, prog, bool(last.collisions)):
+                program.station_key(self.station, prog, bool(last.collisions)) in (last.key, getattr(last, "source_key", None)):
             return last
         if collisions is None:
             raise ApiError("collisions is a required choice: post(..., collisions=True) plans with Tesseract; "
@@ -786,7 +1101,8 @@ class Session:
         return self.simulate(program_name, collisions=bool(collisions)).expansion
 
     def _post_plugin(self, program_name, dialect, native, path, allow_unreachable, allow_generated_only,
-                     result=None, collisions=None, allow_no_collisions=False, options=None) -> str:
+                     result=None, collisions=None, allow_no_collisions=False, options=None, sim_only=False,
+                     simulation_only=False) -> str:
         from .. import posts_compat
         info = posts_compat.info(dialect)
         if info.native != native:
@@ -809,29 +1125,62 @@ class Session:
         ex = self._plan_to_post(program_name, result, collisions)
         self._leftover_gate(program_name, ex)
         try:
-            recs = program.gate_records(self.station, ex, allow_unreachable, allow_no_collisions, self._tool_map())
+            recs = program.gate_records(self.station, ex, allow_unreachable, allow_no_collisions, self._tool_map(),
+                                        cable_sim_only=sim_only, io_in_post=bool((options or {}).get("io")))
         except program.PostRefused as e:
             raise ApiError(str(e)) from None
-        res = posts_compat.post_program(recs, dialect, **dict(program.post_options(self.station.robot, native),
-                                                              **dict(options or {})))
-        if info.validation == "parsed" and res.readback != "PASS":
+        # owner decision 2026-12-06: no plug-in post is verified for machine use; SIMULATION ONLY on request
+        if not simulation_only:     # round 9: a program named ..._SIMONLY no longer stands in for simulation_only=True
+            raise ApiError(posts_compat.machine_refusal(dialect))
+        recs = posts_compat.simulation_only(recs, dialect)
+        if path and not Path(path).stem.endswith(posts_compat.SIM_SUFFIX):
+            # the files carry SIMONLY as the program does (P_SIMONLY.ext); an older machine program at `path` stays
+            path = Path(path).with_name(Path(path).stem + posts_compat.SIM_SUFFIX + Path(path).suffix)
+        popts = dict(program.post_options(self.station.robot, native), **dict(options or {}))
+        if sim_only and program.unknown_payload_tools(recs):
+            popts["allow_unknown_payload"] = True      # SIMULATION ONLY: the gate's banner first, as the native post
+        try:
+            res = posts_compat.post_program(recs, dialect, **popts)
+        except Exception as e:      # any exception from a post (vendored or ours) is a refusal, never a file
+            raise ApiError("not posted ({}): {}".format(dialect, e)) from None
+        if (info.validation == "parsed" and res.readback != "PASS") or res.readback.startswith("FAIL"):
+            # a generated-only post's paged program (readback FAIL) is refused too: its main file is one page
             raise ApiError("internal: the plug-in post's program does not read back equal to the plan: " +
                            res.readback)
-        import types
+        # owner decision 2026-12-06: a post that cannot keep the marks (res.sim_folder) is saved into the folder
+        # <program>_SIMONLY with SIMULATION_ONLY.txt; every other post keeps the marks in its files (checked again
+        # after lithocam's own renaming, on the names and bytes handed out), never the folder
+        if res.sim_folder and not path:     # round 11: the unmarked text never goes out without its folder
+            raise ApiError("not posted ({}, SIMULATION ONLY): the post {}; its program is saved only as a folder "
+                           "<program>_SIMONLY with {}: pass path=".format(dialect, res.sim_folder,
+                                                                         posts_compat.SIM_FILE))
+        folder = Path(path).parent / str(recs[0].data["name"]) if path and res.sim_folder else None
+        why = "" if res.sim_folder else _sim_marks(path or res.main, res)
+        if why:
+            raise ApiError("not posted ({}, SIMULATION ONLY): {}".format(dialect, why))
+        if path:                # all files or none, read back before they are moved into place (progwrite)
+            from . import progwrite
+            try:
+                if folder is not None:
+                    _write_sim_folder(folder, res, recs, dialect, getattr(ex, "key", None), popts, program_name)
+                else:
+                    progwrite.write_files(_plugin_entries(path, res), program_name, plugin=dialect)
+            except program.PostRefused as e:
+                raise ApiError(str(e)) from None
+        import types            # round 10: last_post only after the write succeeded
+        warns = [posts_compat.sim_warning(dialect)]
+        if res.sim_folder:      # round 11: the folder note second, whatever the post's warnings held
+            warns.append(posts_compat.sim_folder_note(dialect, res.sim_folder))
+        warns += [w for w in res.warnings if w not in warns]
+        text = posts_compat.sim_folder_preview(dialect, res) if res.sim_folder else res.text()
         self.last_post = types.SimpleNamespace(
-            text=res.text(), files=res.files, dialect=dialect, validation=info.validation,
-            readback=["plug-in read-back ({}): {}".format(info.validation, res.readback)])
-        if path:
-            p = Path(path)
-            p.write_bytes(res.files[res.main])
-            for rel, data in res.files.items():
-                if rel != res.main:
-                    q = p.parent / rel
-                    q.parent.mkdir(parents=True, exist_ok=True)
-                    q.write_bytes(data)
-        return res.text()
+            text=text, files=res.files, dialect=dialect, validation=info.validation,
+            readback=["plug-in read-back ({}): {}".format(info.validation, res.readback)],
+            warnings=warns, simulation_only=True, sim_folder=bool(res.sim_folder),
+            path=str(folder) if folder is not None else str(path) if path else None)
+        return text
 
-    def setup_sheet(self, program_name: str = "Main", stock: bool = False, path=None) -> str:
+    def setup_sheet(self, program_name: str = "Program1", stock: bool = False, path=None) -> str:
         """Markdown setup sheet of the program: per cutting step the tool, feed, spindle speed, path lengths,
         estimated time and, with stock=True, the removed volume (a stock simulation, which takes a while). Simulates
         first; a program with errors still gets a sheet, with the errors listed. See studio.sheet."""
@@ -841,6 +1190,9 @@ class Session:
             from . import process
             run = process.simulate_stock(self.station, self.robot, r.expansion, self._tool_map())
         text = sheet.setup_sheet(self.station, r.expansion, self._prog(program_name), self._tool_map(), run)
+        b = getattr(self, "last_bundle", None)
+        if b is not None and r.expansion.key and b.plan_key == r.expansion.key:
+            text = text.rstrip("\n") + "\n\n" + b.sheet()     # the pages of this plan's bundle and their checksums
         if path:
             Path(path).write_text(text, encoding="utf-8")
         return text
@@ -865,7 +1217,7 @@ class Session:
             raise ApiError("milled run {}: {}".format(path, e)) from None
         return self.milled.summary()
 
-    def milled_from_stock(self, program_name: str = "Main", cell_mm: float = 2.0) -> Dict[str, object]:
+    def milled_from_stock(self, program_name: str = "Program1", cell_mm: float = 2.0) -> Dict[str, object]:
         """The milled result from a voxel (SDF) stock simulation of the program (takes a while)."""
         from .. import scanreg
         from . import process
@@ -874,6 +1226,36 @@ class Session:
         _, V, F = run.frames[-1]
         self.milled = scanreg.mesh_surface(V=V, F=F, name="milled (voxel stock {:g} mm)".format(cell_mm))
         return self.milled.summary()
+
+    def hand_finishing_allowance(self, cell_mm: float = 4.0) -> Dict[str, object]:
+        """The stone left for hand finishing when Station.machine_until stops machining early: the volume of the
+        stock after the last machined program (the one named by machine_until) less the part's volume, mm3.
+        Cheap estimate: a voxel stock run (`cell_mm`) of that program alone from the station stock box, so stone
+        removed by an earlier program of the station (the wire blank) is not credited and the figure is an upper
+        bound for a chain of programs. Without machine_until, or without a stock or a part, nothing is computed
+        and the reason is given."""
+        mu = getattr(self.station, "machine_until", None)
+        if not mu:
+            return {"machine_until": None, "volume_mm3": 0.0,
+                    "note": "machine_until is not set: every program is machined"}
+        if mu not in self.programs():
+            raise ApiError(program.machine_until_status(self.station, program.Program("-"))[1])
+        names = self.programs()
+        later = names[names.index(mu) + 1:]
+        if self.station.stock is None or self.part is None:
+            return {"machine_until": mu, "simulated_only": later, "volume_mm3": None,
+                    "note": "no stock or no part loaded: the allowance is not computed"}
+        from . import process
+        run = process.simulate_stock(self.station, self.robot, self.simulate(mu).expansion, self._tool_map(),
+                                     cell_mm=cell_mm)
+        tris = np.asarray(self.part[0], float).reshape(-1, 3, 3)
+        part_v = abs(float(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])).sum()) / 6.0)
+        left = max(float(run.stock.volume()) - part_v, 0.0)
+        return {"machine_until": mu, "simulated_only": later, "volume_mm3": round(left, 1),
+                "stock_after_mm3": round(float(run.stock.volume()), 1), "part_mm3": round(part_v, 1),
+                "cell_mm": cell_mm,
+                "note": "stone left after '{}' for hand finishing (voxel estimate, programs run one at a time from "
+                        "the station stock box)".format(mu)}
 
     def register_scan(self, method: str = "auto", pairs=None) -> Dict[str, object]:
         """Put the scan on the design: 'auto' (coarse PCA search + ICP), 'pairs' (3+ [(scan xyz, design xyz)] picked
@@ -938,9 +1320,23 @@ def export_wire_cnc(session: "Session", machine_path, out_dir, feed: float, face
     """CNC diamond wire saw export (lithocam.wiresaw_cnc) of the station's ruled faces labelled 'wire': one job per
     face group, ISO G-code files (+ DXF of the wire-centre path). The machine definition JSON names the layout
     (xy, xyc, xyuv), axis letters, kerf mode (CAM offset or G41/G42) and M-codes. Every file is read back and
-    checked (wire start before the first cut, wire stop at the end, positive feeds)."""
+    checked (wire start before the first cut, wire stop at the end, positive feeds). The files of every face are
+    written together through the one program writer (progwrite: all or none, read back from disk). Any failure is
+    an ApiError with the reason (audit 2026-12-06 round 5: a read-only target raised a raw PermissionError)."""
+    try:
+        return _export_wire_cnc(session, machine_path, out_dir, feed, faces, frame, offset, dxf)
+    except ApiError:
+        raise
+    except program.PostRefused as e:
+        raise ApiError(str(e).replace("not posted", "not exported", 1)) from None
+    except Exception as e:      # noqa: BLE001 - no raw exception from an export
+        raise ApiError("not exported: the wire saw CNC export failed ({}: {})".format(type(e).__name__, e)) from None
+
+
+def _export_wire_cnc(session, machine_path, out_dir, feed, faces, frame, offset, dxf) -> Dict[str, object]:
     from .. import wiresaw_cnc as wc
     from ..wirepath import load_ruled_json
+    from . import progwrite
     if not session.station.ruled_path:
         raise ApiError("the station has no ruled-face JSON (Station.ruled_path)")
     try:
@@ -957,7 +1353,8 @@ def export_wire_cnc(session: "Session", machine_path, out_dir, feed: float, face
         raise ApiError("no wire faces selected")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    written, summaries, refused = [], [], []
+    entries, summaries, refused = [], [], []
+    plans = []                      # (face, plan, index of its first .nc entry, number of .nc files)
     for f in fs:
         plan, why = None, []
         # frame: which part axes become (trolley, depth, height); without one, the clamping orientations that make
@@ -975,32 +1372,158 @@ def export_wire_cnc(session: "Session", machine_path, out_dir, feed: float, face
             refused.append("face {}: {}".format(f.index, " | ".join(why)))
             continue
         try:
-            for k, text in enumerate(wc.gcode_files(plan)):
+            face = []
+            # round 8: read back against the plan (wc.write_checked: every move, in order) before any file is made;
+            # a program that does not read back equal to the plan is refused (claim C3)
+            texts = wc.write_checked(plan)
+            for k, text in enumerate(texts):
                 wc.check_program(text, mc, "face {}".format(f.index))
-                fn = out / "{}_face{}{}.nc".format(mc.name, f.index, "" if k == 0 else "_{}".format(k + 1))
-                fn.write_text(text, encoding="utf-8")
-                written.append(str(fn))
+                face.append((out / "{}_face{}{}.nc".format(mc.name, f.index, "" if k == 0 else "_{}".format(k + 1)),
+                             text))
+            plans.append((f.index, plan, len(entries), len(face)))
             if dxf:
-                fn = out / "{}_face{}.dxf".format(mc.name, f.index)
-                fn.write_text(wc.write_dxf(plan), encoding="utf-8")
-                written.append(str(fn))
+                face.append((out / "{}_face{}.dxf".format(mc.name, f.index), wc.write_dxf(plan)))
+            entries += face
         except wc.WireSawError as e:
             refused.append("face {}: {}".format(f.index, e))
+
+    def readback(back) -> str:
+        """The bytes written to disk, read back against each face's plan again (progwrite check)."""
+        for index, plan, at, n in plans:
+            ok, lines = wc.readback(plan, [b.decode("utf-8", errors="replace") for b in back[at:at + n]])
+            if not ok:
+                return "face {}: {}".format(index, "; ".join(lines))
+        return ""
+    written = progwrite.write_files(entries, "{}_face".format(mc.name), check=readback) if entries else []
     return {"files": written, "summary": summaries, "refused": refused}
 
 
-def _write_files(path, files: Sequence[str], dialect: str) -> List[str]:
-    """Write a posted program: the main file to `path`, the other files of a split program beside it, each named
-    after the module or routine it holds (KRL and RAPID need the file name to match). Returns the paths."""
+SIM_EXPORT_DIALECTS = ("urscript", "krl", "rapid")
+SIM_COMMENT = {"urscript": "#", "krl": ";", "rapid": "!"}
+SIM_SUFFIX = {"urscript": ".script", "krl": ".src", "rapid": ".mod"}
+
+
+def _program_entries(path, files: Sequence[str], dialect: str) -> List[tuple]:
+    """(path, text) of a posted program: the main file at `path`, the other files of a split program beside it, each
+    named after the module or routine it holds (KRL and RAPID need the file name to match)."""
     p = Path(path)
-    p.write_text(files[0], encoding="utf-8")
-    out = [str(p)]
+    out = [(p, files[0])]
     for k, text in enumerate(files[1:], start=1):
         name = post.program_name(text, dialect) or "{}_p{}".format(p.stem, k)
-        q = p.with_name(name + p.suffix)
-        q.write_text(text, encoding="utf-8")
-        out.append(str(q))
+        out.append((p.with_name(name + p.suffix), text))
     return out
+
+
+def _plugin_entries(path, res) -> List[tuple]:
+    """(path, bytes) of a plug-in post's program: its main file at `path`, its other files beside it. Round 11: a
+    file name that leaves the main file's folder ("../escaped_SIMONLY.src", an absolute or drive path, a backslash)
+    refuses (program.PostRefused)."""
+    p = Path(path)
+    for rel in res.files:
+        parts = str(rel).split("/")
+        if rel != res.main and (not rel or "\\" in rel or ":" in rel or rel.startswith("/") or
+                                any(x in ("", ".", "..") for x in parts)):
+            raise program.PostRefused("not posted: {} is not a file inside the program's folder".format(rel))
+    return [(p, res.files[res.main])] + [(p.parent / rel, data) for rel, data in res.files.items() if rel != res.main]
+
+
+def _sim_marks(main_path, res) -> str:
+    """Round 9 (audit task 047, item 5): "" when a SIMULATION ONLY plug-in program keeps its marks as it is handed out
+    (the main file at `main_path`, the others under their own names): every file name carries _SIMONLY and a text file
+    holds a SIMULATION ONLY line. Else the reason. The Session and the Studio check it after their own renaming."""
+    from ..posts_compat import adapter
+    # round 10: the same rule as the adapter's (adapter.sim_lost): every file NAME, every program file's text
+    main = Path(str(main_path)).name
+    if any(rel != res.main and rel.lower() == main.lower() for rel in res.files):
+        # round 11: the renamed main file would stand in for another file of the post (and hide its marks)
+        return "the main file {} has the name of another file of the post".format(main)
+    files = {main: res.files[res.main]}
+    files.update((rel, b) for rel, b in res.files.items() if rel != res.main)
+    return adapter.sim_lost(files)
+
+
+def _write_sim_folder(folder, res, recs, dialect: str, plan_key, options=None, name: str = "") -> List[str]:
+    """Folder mode (owner decision 2026-12-06): the files of a SIMULATION ONLY program whose post cannot keep the
+    _SIMONLY mark go, all or none (progwrite.write_folder), into the fresh folder `folder`, named <program>_SIMONLY,
+    with SIMULATION_ONLY.txt (posts_compat.sim_file_text: the warning, the plan key, the lithocam version, the post,
+    every file). Refused: a folder name without _SIMONLY; an existing folder that is a link or junction, or not an
+    older folder of lithocam holding exactly the files its SIMULATION_ONLY.txt lists; a post that keeps the marks
+    (folder mode is only for posts that cannot); a path outside the folder, a hidden name or SIMULATION_ONLY.txt; a
+    program file the post's read-back does not read. Every file is read back from the staged folder (its bytes, its
+    kind, the post's read-back parser), and hashed and listed at its place after the move (progwrite.write_folder),
+    the older folder put back on any failure. Raises program.PostRefused."""
+    import dataclasses
+    import os
+    from .. import __version__, posts_compat
+    from ..posts_compat import adapter, parsers
+    from . import progwrite
+    folder = Path(os.path.abspath(os.fspath(folder)))
+    sim = posts_compat.SIM_FILE
+    if not folder.name.upper().endswith("_SIMONLY"):
+        raise program.PostRefused("not posted (SIMULATION ONLY): the folder {} must be named <program>_SIMONLY".format(
+            folder))
+    if not res.sim_folder or not adapter.sim_lost(res.files):
+        raise program.PostRefused("not posted (SIMULATION ONLY): the plug-in post {} keeps the SIMULATION ONLY marks "
+                                  "in its files; folder mode is only for posts that cannot keep them".format(dialect))
+    names = list(res.files)
+    # round 10: a post's project folders (Staubli) are kept below the folder; nothing beside the warning file's name.
+    # Round 11: no hidden file or folder (a name starting with '.', which also covers '..'), no backslash or drive,
+    # no absolute path
+    odd = [n for n in names if "\\" in n or ":" in n or n.startswith("/") or n.lower() == sim.lower()
+           or any(part.startswith(".") for part in n.split("/"))]
+    if odd:
+        raise program.PostRefused("not posted (SIMULATION ONLY): {} cannot go into the folder {} beside {}".format(
+            ", ".join(odd), folder.name, sim))
+    info = posts_compat.info(dialect)
+    if info.parser:     # round 11: every program file is one the read-back reads (fanuc_r30ia read its main file only)
+        text = {n: b.decode("utf-8", errors="replace") for n, b in res.files.items()}
+        unread = sorted(n for n in names if n not in parsers.read_by(text, info.parser, res.main)
+                        and Path(n).suffix.lower() not in adapter.DATA_KINDS)
+        if unread:
+            raise program.PostRefused("not posted (SIMULATION ONLY): the read-back of {} does not read {}; a "
+                                      "program file that is not read back is not saved".format(dialect,
+                                                                                         ", ".join(unread)))
+    if os.path.lexists(folder):     # round 11: replaced only when it is an older folder of lithocam, exactly
+        try:                        # (a link or a junction at the path: progwrite.write_folder refuses it)
+            listed = posts_compat.sim_file_listed((folder / sim).read_text(encoding="ascii"))
+        except (OSError, UnicodeError):
+            listed = None
+        have = progwrite._listing(folder) if folder.is_dir() else None
+        if listed is None or have is None or progwrite._expected(listed + [sim]) != have:
+            raise program.PostRefused("not posted (SIMULATION ONLY): the folder {} exists and is not a SIMULATION "
+                                      "ONLY folder of lithocam (its {} does not list exactly its files); choose "
+                                      "another place".format(folder, sim))
+    note = posts_compat.sim_file_text(dialect, plan_key, __version__, sorted(names)).encode("ascii")
+    o = dict(options or {})
+
+    def check(back: Dict[str, bytes]) -> str:
+        if back.get(sim) != note:
+            return "{} is missing or changed in the folder".format(sim)
+        for n in names:
+            if back.get(n) != res.files[n]:
+                return "{} reads back different from the post's file".format(n)
+            why = adapter.check_file(n, back[n], dialect, info.extension)
+            if why:
+                return why
+        if info.parser:     # the post's read-back on the files of the folder, as read from disk
+            ok, msg = parsers.roundtrip(list(recs), dataclasses.replace(res, files={n: back[n] for n in names}),
+                                        info.parser, base_frame=o.get("base_frame"), fk=o.get("fk"),
+                                        pulses_per_deg=o.get("pulses_per_deg"))
+            if not ok:
+                return msg
+        return ""
+    # round 11: the folder name is checked above and the warning file is an entry: write_folder hashes every entry
+    # at its place and lists the folder after the move, before the older folder is removed (it is put back on any
+    # failure); a separate check after write_folder came too late (the older folder was already gone)
+    keep = sorted({Path(n).suffix.lower() for n in names} | {".txt"})
+    return progwrite.write_folder(folder, [(n, res.files[n]) for n in names] + [(sim, note)], name or folder.name,
+                                  check, keep_suffixes=keep, subdirs=True)
+
+def _write_files(path, files: Sequence[str], dialect: str, name: str = "") -> List[str]:
+    """Write a posted program (_program_entries) through the one program writer (progwrite.write_files: all files or
+    none, read back before they are moved into place). Returns the paths. Raises program.PostRefused."""
+    from . import progwrite
+    return progwrite.write_files(_program_entries(path, files, dialect), name)
 
 
 def _result(ex) -> Result:
@@ -1021,6 +1544,19 @@ def _num(v, name) -> float:
     if not math.isfinite(float(v)):
         raise ApiError("{} must be finite".format(name))
     return float(v)
+
+
+# Step parameters (catalog.STEP_PARAMS): finite and over 0, 0 only where the parameter's text states it. The same
+# rule guards station files (program.Station.load), expansion (program.expand) and the generators (cam).
+STEP_PARAMS = catalog.STEP_PARAMS
+
+
+def _check_step(spec, name: str, v: float, param=None) -> None:
+    """Refuse a step parameter (STEP_PARAMS) not finite and over 0, naming the step and the field
+    (catalog.step_param_error)."""
+    err = catalog.step_param_error(spec, name, v)
+    if err:
+        raise ApiError(err)
 
 
 def _vec(v, n, name) -> List[float]:
@@ -1191,6 +1727,19 @@ def main(argv=None) -> int:
                    "--allow-placeholder-cog" in flags, allow_unverified_controller=
                    "--allow-unverified-controller" in flags, allow_unsplit="--allow-unsplit" in flags, options=opts)
             print(json.dumps({"written": a[4]}))
+        elif a[0] == "export-simulation":               # STATION OUT_DIR [DIALECT] --collisions|--no-collisions
+            flags = [x for x in a[2:] if x.startswith("--")]
+            pos = [x for x in a[2:] if not x.startswith("--")]
+            if len(pos) < 1 or ("--collisions" in flags) == ("--no-collisions" in flags):
+                raise ApiError("export-simulation needs STATION OUT_DIR [DIALECT] and --collisions or --no-collisions")
+            s = Session.open(a[1])
+            files = s.export_simulation(pos[0], pos[1] if len(pos) > 1 else "", collisions="--collisions" in flags,
+                                        allow_no_collisions="--no-collisions" in flags,
+                                        allow_unknown_payload="--allow-unknown-payload" in flags,
+                                        allow_placeholder_cog="--allow-placeholder-cog" in flags,
+                                        allow_unsplit="--allow-unsplit" in flags)
+            print(json.dumps({"written": files, "note": "SIMULATION ONLY - NOT FOR MACHINING" if files else
+                              "nothing simulation-only (machine_until is not set)"}))
         elif a[0] == "sheet":
             if len(a) != 4:
                 raise ApiError("sheet needs STATION PROGRAM OUT.md")

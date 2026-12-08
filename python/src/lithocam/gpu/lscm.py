@@ -20,7 +20,7 @@ from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import DEVICE, available, warp
+from . import available, device, warp
 
 TOL32 = 1e-5
 
@@ -39,7 +39,7 @@ class WarpCGNR:
         import warp.sparse as sp
         from warp.optim import linear as L
         t0 = time.perf_counter()
-        d = DEVICE
+        d = device()
         rows, cols = np.asarray(rows, np.int32), np.asarray(cols, np.int32)
         A = sp.bsr_from_triplets(nrows, ncols, wp.array(rows, dtype=wp.int32, device=d),
                                  wp.array(cols, dtype=wp.int32, device=d),

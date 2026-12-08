@@ -1,0 +1,155 @@
+{
+ "title": "Twisted column on a turntable, ABB IRB 6700 + v3 truss bow (wire saw)",
+ "robot": "irb6700",
+ "work_xyz": [
+  2.25,
+  -0.45,
+  -0.1
+ ],
+ "work_rpy": [
+  0.0,
+  0.0,
+  0.0
+ ],
+ "part_path": "../data/wire_pipeline/twisted_column.stl",
+ "stock": {
+  "xmin": -244.904,
+  "xmax": 244.904,
+  "ymin": -244.904,
+  "ymax": 244.904,
+  "zmin": 0.0,
+  "zmax": 940.0
+ },
+ "tool_library": "../data/statue_tools.csv",
+ "tool_length": 0.0,
+ "spindle": null,
+ "end_effector": "../../python/src/lithocam/endeffector/library/bow_saw_truss_v3.json",
+ "body_clearance": {
+  "wire": 25.0
+ },
+ "material": "granite",
+ "turntable": {
+  "diameter": 0.9565,
+  "height": 0.04
+ },
+ "cell_io": "default",
+ "cable_allowance": null,
+ "ruled_path": "../data/wire_pipeline/twisted_column_ruled.json",
+ "targets": [
+  {
+   "name": "park",
+   "joints": [
+    0.0,
+    -45.0,
+    20.0,
+    0.0,
+    25.0,
+    0.0
+   ],
+   "pose": [
+    [
+     6.030029094451847e-17,
+     0.0,
+     1.0,
+     0.6754378655063666
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     -1.0,
+     0.0,
+     6.55545251173164e-17,
+     2.239598050280945
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "tool": ""
+  }
+ ],
+ "programs": [
+  {
+   "name": "WireCut",
+   "steps": [
+    {
+     "kind": "comment",
+     "params": {
+      "text": "EXAMPLE values: 489.8 x 489.8 x 940 mm granite blank placed 450 mm to the side of the robot (the bow clears it at the home pose), 60 mm/min wire feed, v3 1210 mm truss bow, top face cut with the table at 0 deg | EXAMPLE wire saw values (task 3b): wire-and-bow to stock clearance 25 mm (body_clearance.wire), lead-in/out 30 mm outside the stock, approach/retract 60 mm"
+     },
+     "label": ""
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "WIRE7"
+     },
+     "label": ""
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "target": "park",
+      "speed": 40.0
+     },
+     "label": "Home"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0
+     },
+     "label": "Turntable setup"
+    },
+    {
+     "kind": "wire_ruled",
+     "params": {
+      "tool": "WIRE7",
+      "faces": "0,1,2,3",
+      "feed": 60.0,
+      "max_step_deg": 25.0,
+      "lead_clearance_mm": 30.0,
+      "retract_mm": 60.0
+     },
+     "label": "Wire: twisted side faces 0 to 3 (EXAMPLE feed)"
+    },
+    {
+     "kind": "setup",
+     "params": {
+      "stock_margin": 0.0,
+      "yaw": 0.0
+     },
+     "label": "Turntable to 0 deg for the top face (EXAMPLE angle)"
+    },
+    {
+     "kind": "wire_ruled",
+     "params": {
+      "tool": "WIRE7",
+      "faces": "5",
+      "feed": 60.0,
+      "max_step_deg": 25.0,
+      "lead_clearance_mm": 30.0,
+      "retract_mm": 60.0
+     },
+     "label": "Wire: top face 5 (EXAMPLE feed)"
+    },
+    {
+     "kind": "movej",
+     "params": {
+      "target": "park",
+      "speed": 40.0
+     },
+     "label": "Home"
+    }
+   ]
+  }
+ ]
+}

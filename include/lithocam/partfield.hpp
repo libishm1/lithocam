@@ -66,6 +66,46 @@ struct FieldParams {
 // verts: all piece vertices (x, y, z) back to back; vert_off[k] .. vert_off[k + 1] are piece k's.
 // faces: Tesseract face lists (count, i0, ..., i_{count-1}, count, ...) of each piece back to back, vertex indices
 // local to the piece; face_off[k] .. face_off[k + 1] delimit piece k's list (may be empty: axes only).
+// Exact squared Euclidean distance transform in place of a float32 grid, x fastest (index i + nx*(j + ny*k)), over all three axes
+// (Felzenszwalb and Huttenlocher lower envelope per line, threaded over lines). Values at or above 5e29 count as infinite.
+void edt_sq_3d(float* data, std::size_t nx, std::size_t ny, std::size_t nz, int threads = 0);
+
+// The stone guard's trilinear lower bound (python/src/lithocam/studio/stock_guard.py, StockModel._grid_bound) at the
+// points P (n, 3) on the float32 node grid g (shape[0], shape[1], shape[2], C order, origin og, spacing cell) with
+// the hot cells hot (shape - 1 per axis, C order, 0 or 1): for a point whose cell lies in the grid, inside[k] = 1 and
+// out[k] = -h in a hot cell, else the trilinear value less cell * sqrt(sum t (1 - t)), computed with the numpy code's
+// operations in its order (the same doubles); inside[k] = 0 and out[k] = 0 otherwise (the caller reads those).
+// Threaded over the points (disjoint outputs: the same bytes for every thread count).
+void stone_grid_bound(const double* P, std::size_t n, const float* g, const std::uint8_t* hot,
+                      const std::int64_t shape[3], const double og[3], double cell, double h, double* out,
+                      std::uint8_t* inside, int threads = 0);
+
+// The stone nodes of a voxel stock by blocks (stock_guard._stone_blocks): has0 (m0, blocks of b0 nodes per side)
+// and has1 (m1, blocks of b1 = b0 / 2^k) flag the blocks holding a stone node; nodes (int32 x3 grid indices) are
+// ordered by fine block, start[L] .. start[L + 1] the nodes of fine block L.
+struct CylinderGrid {
+    double origin[3] = {0, 0, 0};
+    double cell = 1.0;
+    std::int64_t shape[3] = {0, 0, 0};
+    std::int64_t b0 = 4, b1 = 2;
+    std::int64_t m0[3] = {0, 0, 0}, m1[3] = {0, 0, 0};
+    const std::uint8_t* has0 = nullptr;
+    const std::uint8_t* has1 = nullptr;
+    const std::int32_t* nodes = nullptr;
+    const std::int64_t* start = nullptr;
+};
+
+// Candidate nodes of the stone guard's exact cylinder read (stock_guard.cylinder_gaps): per cylinder j (tip, unit
+// axis, radius r, t in [t0, t1], node box [box[6j..6j+2], box[6j+3..6j+5]) ), the stone nodes of the box that may
+// be asked or least: blocks culled as cylinder_gaps does (d(centre) - hd > U + h + eps, U the least d(centre) + hd of
+// the blocks wholly in the box), then nodes with d - h > dmin + eps left out (d - h >= dmin for every node left
+// out, eps far above the rounding). A distance that is not a number keeps every node of the box. count[j] nodes per
+// cylinder, nodes (3 per node) in cylinder order. Threaded over the cylinders; the output does not depend on it.
+void cylinder_candidates(const CylinderGrid& grid, std::size_t n, const double* tips, const double* axes,
+                         const double* r, const double* t0, const double* t1, const std::int64_t* box, double h,
+                         double eps, std::vector<std::int64_t>& count, std::vector<std::int32_t>& nodes,
+                         int threads = 0);
+
 PartField build_part_field(const double* verts, const std::int64_t* vert_off, const std::int32_t* faces,
                            const std::int64_t* face_off, std::size_t npieces, const FieldParams& params,
                            int threads = 0);

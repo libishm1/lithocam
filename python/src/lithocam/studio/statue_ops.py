@@ -21,21 +21,26 @@ the planner's numbers of the last call per step (leftover, refusals, stickout, g
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
+import pickle
 import time
 import weakref
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .. import decisions as _dec
 from .. import statue as S
 from ..sdfstock import SdfStock
 from . import cam
+from . import stock_guard as _stock_guard
 
 REPORTS: Dict[str, dict] = {}
 _CACHE: Dict[str, object] = {}
@@ -195,14 +200,12 @@ def _shared(key: str, fn, dump, load):
 
 
 def _file_stamp(path: str) -> list:
-    """[size, time] of a file a plan depends on ([] without one)."""
+    """[SHA-256 of the bytes] of a file a plan depends on ([] without one, [path] when it cannot be read): a file
+    rewritten under its name, even with its size and time kept, is another stamp."""
     if not path:
         return []
-    try:
-        st = Path(path).stat()
-        return [int(st.st_size), int(st.st_mtime_ns)]
-    except OSError:
-        return [path]
+    sha = file_sha256(path)
+    return [path] if sha == "unreadable" else [sha]
 
 
 def _dump_passes(val) -> dict:
@@ -319,12 +322,11 @@ def _reference_path(p) -> str:
 
 def _reference_model(path: str, args):
     """(key, model) of the reference mesh at `path` with the step's model arguments (the table, the field cell);
-    cached on the path, its size and time stamp."""
+    cached on the path and its bytes (SHA-256)."""
     f = Path(path)
     if not f.is_file():
         raise ValueError("statue step: the reference mesh '{}' is not a file".format(path))
-    st = f.stat()
-    k = _key("refmodel", str(f.resolve()), int(st.st_size), int(st.st_mtime_ns), list(args))
+    k = _key("refmodel", str(f.resolve()), file_sha256(str(f)), list(args))
 
     def run():
         V, F = S.weld(np.asarray(cam.load_stl(str(f)), float).reshape(-1, 3, 3))
@@ -370,7 +372,10 @@ def _spindle(key):
     return spindles.preset(str(key))
 
 
-SETUP_OPTIONS = ("floor", "stepdown")      # the options a setup of the roughing chain may state, in their text order
+# the options a setup of the roughing chain may state, in their text order
+SETUP_OPTIONS = ("floor", "stepdown", "leadin", "retract", "plane", "lift")
+SETUP_LENGTHS = {"stepdown": False, "leadin": True, "retract": True, "plane": True,     # a length in mm: may it be 0?
+                 "lift": True}
 
 
 def floor_text(path, sha: str = "") -> str:
@@ -406,19 +411,28 @@ def load_floor(spec: str):
 
 
 def parse_setups(text) -> List[tuple]:
-    """'table,tilt; table,tilt,floor=<file>#<sha256>,stepdown=<mm>; ...' (deg) -> one tuple per setup: (table,
-    tilt), or (table, tilt, (("floor", "<file>#<sha256>"), ("stepdown", mm))) holding the options the setup states
-    (SETUP_OPTIONS order). floor: a height map in the setup frame the tool tip never goes under (statue.Floor,
-    statue.rough_setup); stepdown: this setup's own, in place of the step's. The tuples are plain data: the chain's
-    cache key and the roughing record read them as they are."""
+    """'table,tilt; table,tilt,floor=<file>#<sha256>,stepdown=<mm>,leadin=<mm>,retract=<mm>,plane=<mm>,lift=<mm>; ...'
+    (deg) -> one tuple
+    per setup: (table, tilt), or (table, tilt, (("floor", "<file>#<sha256>"), ("stepdown", mm), ...)) holding the
+    options the setup states (SETUP_OPTIONS order). floor: a height map in the setup frame the tool tip never goes
+    under (statue.Floor, statue.rough_setup); stepdown: this setup's own, in place of the step's; leadin: the
+    setup's first move starts this far over its first cut along the tool axis; retract: the length of the retract
+    after its last cut (both in place of the setup's safe height, never beyond it: statue.rough_setup; what moves
+    the tool on from the retract's end, or to the lead-in's start, is a planned link with every check of one);
+    plane: the local retract plane, this far outside everything standing (O67(a): the last retract and the lead-in
+    end there unless retract or leadin is stated); lift: a link between two runs longer than this goes up to the
+    plane, a shorter one stays low (needs plane). plane and lift are job data, EXAMPLE values where a job states
+    them; statue.rough_setup assumes none. The tuples are plain data: the chain's cache key and the roughing record read them as they are."""
     out = []
     for s in str(text or "").replace("\n", ";").split(";"):
         if not s.strip():
             continue
         parts = [x.strip() for x in s.split(",")]
         if len(parts) < 2 or any("=" in x for x in parts[:2]) or any("=" not in x for x in parts[2:]):
-            raise ValueError("a setup is 'table_deg,tilt_deg' with the options 'floor=<file>#<sha256>' and "
-                             "'stepdown=<mm>' after it (got '{}')".format(s.strip()))
+            raise ValueError("a setup is 'table_deg,tilt_deg' with the options 'floor=<file>#<sha256>', "
+                             "'stepdown=<mm>', 'leadin=<mm>', 'retract=<mm>', 'plane=<mm>' and 'lift=<mm>' after it "
+                             "(got '{}')".format(
+                                 s.strip()))
         v = [float(x) for x in parts[:2]]
         if len(parts) == 2:
             out.append((v[0], v[1]))
@@ -433,8 +447,9 @@ def parse_setups(text) -> List[tuple]:
                 d[k] = "{}#{}".format(*_floor_parts(val))
             else:
                 x = float(val)
-                if not (math.isfinite(x) and x > 0):
-                    raise ValueError("a setup's stepdown is a length over 0 mm (got '{}')".format(val))
+                if not (math.isfinite(x) and (x > 0 or (x == 0 and SETUP_LENGTHS[k]))):
+                    raise ValueError("a setup's {} is a length {} mm (got '{}')".format(
+                        k, "of at least 0" if SETUP_LENGTHS[k] else "over 0", val))
                 d[k] = x
         out.append((v[0], v[1], tuple((k, d[k]) for k in SETUP_OPTIONS if k in d)))
     return out
@@ -452,8 +467,9 @@ def setups_text(setups) -> str:
         t = "{:g},{:g}".format(round(tb, 3), round(tl, 3))
         if "floor" in opt:
             t += ",floor=" + floor_text(*_floor_parts(opt["floor"]))
-        if "stepdown" in opt:
-            t += ",stepdown={!r}".format(float(opt["stepdown"]))
+        for o in SETUP_LENGTHS:
+            if o in opt:
+                t += ",{}={!r}".format(o, float(opt[o]))
         out.append(t)
     return "; ".join(out)
 
@@ -613,18 +629,104 @@ def indexed_program(steps, tris, tools, n: int, kinds=("statue_finish5",)) -> Li
 
 
 # ---------------------------------------------------------------- roughing
+# The chain shared between processes (2026-12-04). Every worker that plans or checks a roughing step needs the whole
+# chain (statue_rough, rough_stone, the stone guard, the closure), and each computed it again: on the statue Rough
+# program about 35 s per process, slower as more workers run at once. The chain is kept as a plan file (_shared)
+# like the pass plans, written with pickle (the chain holds RoughResult, SdfStock, SweptBoxes and the move tuples:
+# every field is kept as it is, arrays bit for bit) and read with _ChainUnpickler, which builds lithocam's own classes
+# and numpy arrays only. The file key: the in-process key (_rough_key: part digest, stock, setups with their floor
+# hashes, every step value, the cutter as rough_setup gets it, the blank's path and stamp), the blank's bytes
+# (sha256) and the code (_chain_stamp: every .py file of the lithocam package, numpy's version, the core module).
+class _ChainUnpickler(pickle.Unpickler):
+    """Only what a roughing chain holds: lithocam's own classes and numpy's array and scalar rebuild. Any other name
+    (a function, another module) is refused, so a file in the plan folder cannot run code; _shared then computes."""
+    _NP = {("numpy", "dtype"), ("numpy", "ndarray"), ("numpy._core.numeric", "_frombuffer"),
+           ("numpy.core.numeric", "_frombuffer"), ("numpy._core.multiarray", "_reconstruct"),
+           ("numpy.core.multiarray", "_reconstruct"), ("numpy._core.multiarray", "scalar"),
+           ("numpy.core.multiarray", "scalar")}
+
+    def find_class(self, module, name):
+        if (module, name) in self._NP:
+            return super().find_class(module, name)
+        if module.startswith("lithocam.") and "." not in name:
+            obj = super().find_class(module, name)
+            if isinstance(obj, type):
+                return obj
+        raise pickle.UnpicklingError("a roughing chain file names {}.{}: refused".format(module, name))
+
+
+def _chain_stamp() -> str:
+    """The code a roughing chain depends on: _code_stamp, every .py file of the lithocam package and numpy's version.
+    A change of any of them makes every stored chain unreachable."""
+    if "chain_stamp" not in _plan_state:
+        h = hashlib.sha1(_code_stamp().encode())
+        root = Path(S.__file__).parent
+        for f in sorted(root.rglob("*.py")):
+            h.update(f.relative_to(root).as_posix().encode())
+            h.update(f.read_bytes())
+        h.update(np.__version__.encode())
+        _plan_state["chain_stamp"] = h.hexdigest()
+    return _plan_state["chain_stamp"]
+
+
+def _blank_path(blank) -> str:
+    return S.expand_data_path(str(blank)) if blank else ""
+
+
+def file_sha256(path) -> str:
+    """SHA-256 of a file's bytes: what a cache or reuse key holds for a file a plan reads (a file rewritten in place,
+    even with its size and time kept, is another key). "" without a path, "unreadable" when it cannot be read."""
+    if not path:
+        return ""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 22), b""):      # 4 MB at a time (a scan file may be large)
+                h.update(chunk)
+    except OSError:
+        return "unreadable"
+    return h.hexdigest()
+
+
+def blank_sha256(blank) -> str:
+    """file_sha256 of a roughing step's blank STL (its `blank` parameter as written; "" without one)."""
+    return file_sha256(_blank_path(blank)) if blank else ""
+
+
+def _rough_key(mk, tool, cutter, stock, setups, stepdown, stepover, allowance, cell, spindle, table_radius,
+               table_height, clearance, stock_cell, facing_deg, blank="") -> str:
+    """The in-process key of a roughing chain: every input of _rough_chain's run (the cutter as rough_setup gets it:
+    tool and spindle; the tool's diameter for the default stock cell; the blank's path and bytes)."""
+    return _key("rough", mk, stock, setups, stepdown, stepover, allowance, cell, spindle, table_radius, table_height,
+                clearance, stock_cell, facing_deg, getattr(tool, "id", ""), float(tool.diameter), str(blank or ""),
+                dataclasses.asdict(cutter), blank_sha256(blank))
+
+
+def _rough_file_key(k: str, blank="") -> str:
+    """The plan-file key of the chain of in-process key k: k, the blank's bytes and the code (_chain_stamp)."""
+    return _key("rough-chain", k, blank_sha256(blank), _chain_stamp())
+
+
+def _dump_chain(ch) -> dict:
+    return {"chain": np.frombuffer(pickle.dumps(ch, protocol=5), np.uint8)}
+
+
+def _load_chain(z: dict):
+    return _ChainUnpickler(io.BytesIO(z["chain"].tobytes())).load()
+
+
 def _rough_chain(tris, tool, stock, setups, stepdown, stepover, allowance, cell, spindle, table_radius,
                  table_height, clearance, stock_cell, facing_deg, blank=""):
     mk, (V, F) = _mesh(tris)
-    k = _key("rough", mk, stock, setups, stepdown, stepover, allowance, cell, spindle, table_radius, table_height,
-             clearance, stock_cell, facing_deg, getattr(tool, "id", ""), float(tool.diameter), str(blank or ""))
+    cutter = S.cutter_from_tool(tool, _spindle(spindle))
+    k = _rough_key(mk, tool, cutter, stock, setups, stepdown, stepover, allowance, cell, spindle, table_radius,
+                   table_height, clearance, stock_cell, facing_deg, blank)
     # the floors the setups name (their file and hash are in `setups`, so in the key above): read and checked on
     # every call, also when the chain is in the cache, so a missing or changed file is an error at once
     floors = {j: load_floor(dict(su[2])["floor"]) for j, su in enumerate(setups)
               if len(su) > 2 and "floor" in dict(su[2])}
 
     def run():
-        cutter = S.cutter_from_tool(tool, _spindle(spindle))
         sc = float(stock_cell) if stock_cell and stock_cell > 0 else max(2.0, float(tool.diameter) / 4)
         if blank:                     # the blank the wire cuts left (a closed mesh, mm, part frame)
             Vb, Fb = S.weld(cam.load_stl(S.expand_data_path(str(blank))))
@@ -637,20 +739,25 @@ def _rough_chain(tris, tool, stock, setups, stepdown, stepover, allowance, cell,
         q = S.MeshQuery(V, F, max(float(cell or sc), 1.0) * 2)
         fld = S.mesh_field(V, F, sc, cutter.radius + cutter.flute + 4 * sc)
         out = []
+        undo = []                     # per setup: the stock nodes it changed and their values before it
         for j, s_ in enumerate(setups):
             tb, tl = float(s_[0]), float(s_[1])
             opt = dict(s_[2]) if len(s_) > 2 else {}
             ax = S.facing_axis(tb, tl, float(facing_deg))
             su = S.Setup(tb, tl, ax, S.frame_z(ax))
+            was = st.sdf.copy()
             out.append(S.rough_setup(V, F, su, st, cutter, float(opt.get("stepdown", stepdown)), float(stepover),
                                      float(allowance), float(clearance), float(cell or sc), obst, q, part_field=fld,
-                                     floor=floors.get(j)))
+                                     floor=floors.get(j), leadin=opt.get("leadin"), retract=opt.get("retract"),
+                                     plane=opt.get("plane"), lift=opt.get("lift")))
+            ch_ = np.flatnonzero(was.ravel() != st.sdf.ravel())
+            undo.append((ch_, was.ravel()[ch_].copy()))
         part_occ = S.occupancy(V, F, st.origin, st.cell, st.shape)
         left = (st.sdf < 0) & ~part_occ
         return {"results": out, "stock_before_mm3": v0, "stock_after_mm3": st.volume(),
                 "leftover_outside_part_mm3": float(left.sum()) * st.cell ** 3,
-                "part_mm3": float(part_occ.sum()) * st.cell ** 3, "stock": st}
-    return _cached(k, run)
+                "part_mm3": float(part_occ.sum()) * st.cell ** 3, "stock": st, "undo": undo, "key": k}
+    return _cached(k, lambda: _shared(_rough_file_key(k, blank), run, _dump_chain, _load_chain))
 
 
 def statue_rough(tris, mesh, tool, stock, setups="", index=0, stepdown=10.0, stepover=8.0, allowance=2.0, cell=0.0,
@@ -680,6 +787,1087 @@ def statue_rough(tris, mesh, tool, stock, setups="", index=0, stepdown=10.0, ste
     return _tag(r.moves, su[int(index)][0] + float(facing_offset or 0.0))   # the setup step turns the table there
 
 
+# ---------------------------------------------------------------- the stone at a roughing step's two ends
+# O61 (planner round 11, 2026-11-29). Until now the moves into and out of a roughing step were checked against the
+# cell only (the finished part, the table): a short retract followed by a joint move through the pocket would have
+# been posted. The stone present at the step's two ends is the chain's own stock, exact in time: before the setup's
+# first cut it is the stock the setups before it leave (nothing else cuts in between), after its last cut the stock
+# it leaves. Both count every cut the chain generates for those setups as made: a cut left out leaves more stone
+# than this model holds (the roughing record counts it; a record that is not clean refuses every finishing step).
+# What is checked against it (RoughStoneGuard): the rigid tool bodies and the robot's links as studio.stock_guard
+# checks them for the finishing steps (the station's body clearances against "stock"), and the cutting part: the
+# cylinder of the tool radius over the flute length, covered by a lattice of balls, which keeps the station's
+# rough_cutter_clearance from the modelled stone (cutter_clearance; O61 clearance, 2026-11-30: a value from job data,
+# never from code; not set = 0 mm, contact only, with a warning, as an unset body clearance; the model counts a node
+# within half a cell diagonal of the stone as stone).
+# Where (studio.program): the first sample of the step when it is not a cut (the lead-in's start; stone before) and
+# the last when it is not a cut (the retract's end; stone after), every body; the robot's links on the motion from
+# the first sample to the first cut and from the last cut to the last sample; the joint move into the step (stone
+# before) and every joint or linear move after it up to the next other step (stone after), with the links planned
+# for them. NOT checked against the stone: the tool bodies on the straight lead-in and retract between those two
+# samples and the cut (they stand in the column the cuts leave: the holder and shank rule of statue.rough_setup; the
+# voxel model cannot show that column clear, its stone reaches half a cell diagonal past every stone node), and the
+# links between cuts inside the setup (the stone changes with every cut there; statue.rough_setup's link rule reads
+# its height map at the start of each level).
+ROUGH_STONE_KEY = "_rough_stone"     # step parameter: a roughing step whose ends are checked (program, parallel)
+ROUGH_MODELS_KEPT = 3                # stone models kept per process (each a padded grid of the whole stock)
+_ROUGH_MODELS: Dict[tuple, object] = {}
+
+
+def rough_stock_at(ch: dict, j: int) -> np.ndarray:
+    """The stock values of a roughing chain (_rough_chain) before its setup j (0 .. number of setups; the number of
+    setups = after the last), as a new array: the chain's final stock with the changes of setups j .. last undone."""
+    sdf = np.array(ch["stock"].sdf, dtype=np.float32, copy=True)
+    flat = sdf.reshape(-1)
+    for idx, old in reversed(ch["undo"][int(j):]):
+        flat[idx] = old
+    return sdf
+
+
+def rough_stone(tris, tool, stock, when: str, setups="", index=0, stepdown=10.0, stepover=8.0, allowance=2.0,
+                cell=0.0, facing_deg=180.0, spindle="", table_radius=0.0, table_height=40.0, clearance=20.0,
+                stock_cell=0.0, blank="", **_):
+    """The stone present (studio.stock_guard.StockModel; voxels only, the part is stone in it) before ("before") or
+    after ("after") setup `index` of the chain that statue_rough plans with the same arguments."""
+    if when not in ("before", "after"):
+        raise ValueError("when is 'before' or 'after' (got {!r})".format(when))
+    su = parse_setups(setups)
+    ch = _rough_chain(tris, tool, stock, su, stepdown, stepover, allowance, cell, spindle, table_radius, table_height,
+                      clearance, stock_cell, facing_deg, blank)
+    j = int(index) + (1 if when == "after" else 0)
+    key = (ch["key"], j)
+    if key not in _ROUGH_MODELS:
+        st = ch["stock"]
+        m = _stock_guard.StockModel(rough_stock_at(ch, j), st.origin, st.cell, st.band,
+                                    "the stock {} roughing setup {} of {}".format(when, int(index) + 1, len(su)))
+        while len(_ROUGH_MODELS) >= ROUGH_MODELS_KEPT:
+            _ROUGH_MODELS.pop(next(iter(_ROUGH_MODELS)))
+        _ROUGH_MODELS[key] = m
+    return _ROUGH_MODELS[key]
+
+
+class RoughStoneGuard(_stock_guard.StockGuard):
+    """studio.stock_guard.StockGuard with the cutting part checked too (section text). The cutting part is the
+    cylinder of radius r over t = 0 .. flute from the tip, covered by balls: squares of side CUT_LATTICE_MM that meet
+    the tool's disc, in slices of at most CUT_LATTICE_MM along the axis; the ball about the centre of a square's slice
+    holds its box (cover radius sqrt(a^2 / 2 + dt^2 / 4)). A flat bottom is read at the tip, not a tool radius under
+    it as a chain of balls on the axis reads it. The cylinder is round about the axis, so the lattice's turn about the
+    axis does not matter; between two checked samples of a motion a point of it moves at most SWEPT_MM + (t + r)
+    SWEPT_DEG (rad), and its balls grow by half of that, as the bodies' balls do."""
+
+    CUT_LATTICE_MM = 4.0      # lattice spacing (a resolution, not a physical value: the cover radius is added)
+
+    def __init__(self, inner, robot, work, F, yaw0: float, model, stack, clearance, arm_caps, radius: float,
+                 flute: float, cut_clearance: float, arm_mesh=None):
+        super().__init__(inner, robot, work, F, yaw0, model, stack, clearance, arm_caps, arm_mesh)
+        r, fl, a = float(radius), float(flute), float(self.CUT_LATTICE_MM)
+        if not (r > 0 and fl > 0):
+            raise ValueError("the cutting part needs a radius and a flute length over 0 (got {}, {})".format(r, fl))
+        cc = float(cut_clearance)
+        if not (cc >= 0 and math.isfinite(cc)):
+            raise ValueError("the cutting part's clearance is {} mm (must be 0 or more)".format(cc))
+        self.cut_clearance = cc           # mm the cutting part keeps from the stone (station rough_cutter_clearance)
+        n = int(math.ceil(r / a))
+        c = (np.arange(-n, n) + 0.5) * a
+        X, Y = np.meshgrid(c, c, indexing="ij")
+        keep = np.hypot(np.clip(0.0, X - a / 2, X + a / 2), np.clip(0.0, Y - a / 2, Y + a / 2)) <= r
+        ns = max(int(math.ceil(fl / a - 1e-9)), 1)
+        dt = fl / ns
+        tc = (np.arange(ns) + 0.5) * dt
+        xy = np.c_[X[keep], Y[keep]]
+        self._cut = np.c_[np.tile(xy, (ns, 1)), np.repeat(tc, len(xy))]          # (m, 3): x, y, t
+        self._cut_cover = math.sqrt(a * a / 2.0 + dt * dt / 4.0)
+        self._cut_reach = np.repeat(tc + dt / 2.0, len(xy)) + r                   # a bound of t + r per ball
+        self.cut_radius, self.cut_flute = r, fl
+
+    def cutter_margins(self, tips, axes) -> np.ndarray:
+        """Per pose (tips mm, tool axes from the tip towards the flange, part frame): the least lower bound of the
+        distance from the cutting part to the stone less the cutting part's clearance (mm); under 0 or NaN: not known
+        to keep the clearance."""
+        tips = np.atleast_2d(np.asarray(tips, float))
+        A = np.atleast_2d(np.asarray(axes, float))
+        A = A / np.linalg.norm(A, axis=1, keepdims=True)
+        ref = np.where(np.abs(A[:, :1]) < 0.9, np.array([[1.0, 0.0, 0.0]]), np.array([[0.0, 1.0, 0.0]]))
+        U = np.cross(A, ref)
+        U /= np.linalg.norm(U, axis=1, keepdims=True)
+        W = np.cross(A, U)
+        grow = 0.5 * (self.SWEPT_MM + self._cut_reach * math.radians(self.SWEPT_DEG)) * self._pad
+        need = self._cut_cover + grow + self.cut_clearance
+        x, y, t = self._cut[:, 0], self._cut[:, 1], self._cut[:, 2]
+        out = np.empty(len(tips))
+        for s in range(0, len(tips), 2000):
+            e = s + 2000
+            P = (tips[s:e, None, :] + A[s:e, None, :] * t[None, :, None] + U[s:e, None, :] * x[None, :, None] +
+                 W[s:e, None, :] * y[None, :, None])
+            d = self.model.lower_bound(P) - need[None, :]
+            out[s:e] = np.min(np.where(np.isnan(d), -np.inf, d), axis=1)
+        return out
+
+    def _hits_at(self, tips, axes) -> np.ndarray:
+        bad = super()._hits_at(tips, axes)
+        rest = np.nonzero(~bad)[0]
+        if len(rest):
+            hit = ~(self.cutter_margins(np.atleast_2d(tips)[rest], np.atleast_2d(axes)[rest]) >= 0)
+            bad[rest] = hit
+            self.hit_count += int(hit.sum())
+        return bad
+
+
+def cutter_clearance(station) -> Tuple[float, str]:
+    """(mm, note) the cutting part keeps from the stone on a roughing step's non-cutting moves, from the station's
+    rough_cutter_clearance: a number of mm, or {"mm": number, "note": text}. Not set (None): (0.0, "") and the caller
+    warns (contact only, as before the field existed). Anything else raises ValueError: nothing is assumed."""
+    v = getattr(station, "rough_cutter_clearance", None)
+    if v is None:
+        return 0.0, ""
+    note = ""
+    if isinstance(v, dict):
+        if set(v) - {"mm", "note"} or "mm" not in v:
+            raise ValueError('rough_cutter_clearance: a number of mm or {{"mm": number, "note": text}} (got keys '
+                             '{})'.format(", ".join(sorted(map(str, v))) or "none"))
+        note, v = str(v.get("note") or ""), v["mm"]
+    if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.integer, np.floating)):
+        raise ValueError("rough_cutter_clearance: {!r} is not a number of mm".format(v))
+    mm = float(v)
+    if not (mm >= 0 and math.isfinite(mm)):
+        raise ValueError("rough_cutter_clearance: {} mm (must be 0 or more)".format(mm))
+    return mm, note
+
+
+def rough_guards(backend, robot, work, F, yaw0: float, station, part, tool, p: dict):
+    """(guard before, guard after, why): RoughStoneGuard around `backend` with the stone present before and after the
+    roughing setup of the step parameters `p` (section text), or (None, None, the reason it cannot be checked)."""
+    if backend is None or not getattr(backend, "checks_collision", False):
+        return None, None, "the cell checks no collision"
+    if part is None or station is None or getattr(station, "stock", None) is None or tool is None:
+        return None, None, "no part, stock or tool"
+    if not np.allclose(np.asarray(F, float), np.eye(4)):
+        return None, None, "a tilted setup frame (the chain is planned in the part frame)"
+    cc, cc_note = cutter_clearance(station)          # a bad value raises: the step is refused, nothing is assumed
+    from . import cell_limits, spindles
+    tris = part[0] if isinstance(part, (tuple, list)) else part
+    gp = {k: v for k, v in p.items() if k not in ("tool", ROUGH_STONE_KEY, _stock_guard.REF_KEY)}
+    rest = REST_KEY in gp                             # a rest roughing step: the rest chain's stone (rest_rough)
+    if rest:
+        mb, ma = rest_models(tris, tool, station.stock, gp)
+    else:
+        mb = rough_stone(tris, tool, station.stock, "before", **gp)
+        ma = rough_stone(tris, tool, station.stock, "after", **gp)
+    table, _ = _stock_guard.apply_clearance(backend, station, 0.0)
+    st = backend.cutter_state() if hasattr(backend, "cutter_state") else None
+    body = None
+    if st is not None and not st[3]:
+        body = spindles.collision_cutter(tool, spindles.stickout(tool), st[1], list(st[2]))
+    stack = _stock_guard.tool_stack(getattr(backend, "spindle", None), body, robot.tcp_offset)
+    if stack is None:
+        return None, None, "a tool body is not coaxial with the tool axis"
+    need = {c: table[(c, "stock")] for c in cell_limits.BODY_CLASSES}
+    cl = _stock_guard._cell_of(backend)
+    caps = (_stock_guard.arm_capsules(cl, robot) if cl is not None else None) or None
+    mesh = _stock_guard.arm_meshes(cl, robot) if caps else None      # the real link meshes decide (O61)
+    cutter = S.cutter_from_tool(tool, _spindle(p.get("spindle", "")))
+    # the stone the cuts beyond the tool's reach would remove stays (reach_chain, 2026-12-02): in this setup and in
+    # every one after the setup that left it
+    rr = None if rest else reach_chain(tris, tool, station.stock, gp, stack, need, cutter.radius, cutter.flute)
+    if rr is not None:
+        mb, ma = rr["before"], rr["after"]
+    out = [RoughStoneGuard(backend, robot, work, F, yaw0, m, stack, need, caps, cutter.radius, cutter.flute, cc,
+                           mesh) for m in (mb, ma)]
+    why = [] if caps else ["the robot's links have no capsule cover (not checked against the stone)"]
+    if getattr(station, "rough_cutter_clearance", None) is None:
+        why.append("WARNING: the station sets no rough_cutter_clearance: the cutting part keeps 0 mm from the stone "
+                   "(contact only)")
+    else:
+        why.append("cutting part clearance {:g} mm{}".format(cc, " ({})".format(cc_note) if cc_note else ""))
+    return out[0], out[1], "; ".join(why)
+
+
+# ---------------------------------------------------------------- reach-aware roughing depth (owner, 2026-12-02)
+# A roughing cut sample whose rigid tool bodies (shank, holder, spindle: the stack and body clearances the O71 check
+# reads, rough_end_check) are under their clearance from the stone after the setup is not planned: the tool cannot
+# reach that deep from this setup's axis, and no spin, posture or table angle changes that (the bodies are coaxial
+# with the tool axis). Such a sample is "beyond_tool_reach" (studio.causes): left out of the step's moves before the
+# ladder, its stone kept in the stone model (the stone its cut moves would remove: no credit), so it is held for a
+# later stage (rest machining). Keeping stone adds stone after the setup, which can put more samples under the
+# clearance: the check runs again on the samples left until no sample is added (a fixed point: the stone only grows
+# and the samples are finite). The kept stone stays in the stone before and after every later setup of the chain
+# (their cuts were generated on the stock without it, so none of them removes it). The check is the O71 check of
+# the bodies, with REACH_EPS_MM more (never less): a pose solved by the ladder sits on the move within the IK
+# tolerance. The robot's links are not read here (the arm check of O71 is unchanged).
+REACH_EPS_MM = 0.01            # a kept sample has every body at least this over its clearance (move poses, not IK)
+REACH_ROUNDS_MAX = 200         # fixed point: rounds at most (each adds a sample at least; more = an error)
+_REACH: Dict[tuple, dict] = {}
+REACH_KEPT = 4
+
+
+def _chain_of(tris, tool, stock, gp: dict):
+    """The roughing chain (_rough_chain) of the statue_rough step parameters gp, and its setups."""
+    keys = ("setups", "stepdown", "stepover", "allowance", "cell", "spindle", "table_radius", "table_height",
+            "clearance", "stock_cell", "facing_deg", "blank")
+    d = dict(setups="", stepdown=10.0, stepover=8.0, allowance=2.0, cell=0.0, facing_deg=180.0, spindle="",
+             table_radius=0.0, table_height=40.0, clearance=20.0, stock_cell=0.0, blank="")
+    d.update({k: gp[k] for k in keys if k in gp})
+    su = parse_setups(d["setups"])
+    return _rough_chain(tris, tool, stock, su, d["stepdown"], d["stepover"], d["allowance"], d["cell"], d["spindle"],
+                        d["table_radius"], d["table_height"], d["clearance"], d["stock_cell"], d["facing_deg"],
+                        d["blank"]), su
+
+
+def _mark_cylinders(hit, origin, cell: float, P, a, r: float, t0: float, t1: float) -> None:
+    """Mark in `hit` (bool grid, node k at origin + k cell) the nodes within r of the axis segment t0..t1 along the
+    unit axis `a` from each point of P."""
+    shape = np.array(hit.shape)
+    a = np.asarray(a, float)
+    for q in np.atleast_2d(P):
+        e0, e1 = q + a * t0, q + a * t1
+        lo_ = np.maximum(np.floor((np.minimum(e0, e1) - r - origin) / cell).astype(int), 0)
+        hi_ = np.minimum(np.ceil((np.maximum(e0, e1) + r - origin) / cell).astype(int) + 1, shape)
+        if np.any(hi_ <= lo_):
+            continue
+        X, Y, Z = np.meshgrid(*[np.arange(lo_[d], hi_[d]) for d in range(3)], indexing="ij")
+        D = np.stack([X, Y, Z], -1) * cell + origin - q
+        t = np.clip(D @ a, t0, t1)
+        sub = hit[lo_[0]:hi_[0], lo_[1]:hi_[1], lo_[2]:hi_[2]]
+        sub |= np.linalg.norm(D - t[..., None] * a, axis=-1) <= r
+
+
+def reach_region(shape, origin, cell: float, moves, drop, radius: float, flute: float) -> np.ndarray:
+    """The nodes the cut moves into and out of the dropped cut samples `drop` (indexes into moves) may sweep: within
+    radius + cell of the cutting part (tip .. flute along the axis, one cell more at both ends) at points of each
+    such move at most half a cell apart. A cover (more nodes than the cut removes, never fewer)."""
+    hit = np.zeros(tuple(int(v) for v in shape), bool)
+    n = len(moves)
+    for k in sorted(set(int(v) for v in drop)):
+        a = np.asarray(moves[k][2], float)
+        a = a / np.linalg.norm(a)
+        segs = [k - 1] if k > 0 else []
+        if k + 1 < n and moves[k + 1][0] in CUT_KINDS:
+            segs.append(k)
+        pk = np.asarray(moves[k][1], float)
+        pts = [pk[None]]
+        for s in segs:
+            p0, p1 = np.asarray(moves[s][1], float), np.asarray(moves[s + 1][1], float)
+            ns = max(int(math.ceil(float(np.linalg.norm(p1 - p0)) / (0.5 * cell))), 1)
+            pts.append(p0 + np.linspace(0.0, 1.0, ns + 1)[:, None] * (p1 - p0))
+        _mark_cylinders(hit, np.asarray(origin, float), float(cell), np.unique(np.concatenate(pts), axis=0), a,
+                        float(radius) + float(cell), -float(cell), float(flute) + float(cell))
+    return hit
+
+
+def _stone_model(sdf, st, source: str):
+    return _stock_guard.StockModel(sdf, st.origin, st.cell, st.band, source)
+
+
+def _reach_setup(moves, sdf_b, sdf_a, st, stack, need, radius, flute, label) -> dict:
+    """The fixed point of one setup (section text). sdf_b, sdf_a: the stock values before and after the setup with
+    the stone kept by the setups before it. Returns {"drop": sorted indexes, "kept": bool grid, "model": the stone
+    after the setup with the kept stone, "rounds", "rows": [[index, body name, body class, margin mm], ...]}."""
+    h = st.cell * math.sqrt(3.0) / 2
+    cut = np.array([k for k, m in enumerate(moves) if m[0] in CUT_KINDS], int)
+    sdf_a = np.array(sdf_a, np.float32, copy=True)
+    gone = (sdf_b < h) & ~(sdf_a < h)                # the stone this setup's generated cuts remove
+    model = _stone_model(sdf_a, st, label)
+    drop = np.zeros(len(moves), bool)
+    kept = np.zeros(sdf_a.shape, bool)
+    rows: Dict[int, list] = {}
+    rounds = 0
+    tips = np.array([np.asarray(moves[k][1], float)[:3] for k in cut]).reshape(-1, 3)
+    axes = np.array([np.asarray(moves[k][2], float)[:3] for k in cut]).reshape(-1, 3)
+    if len(axes):
+        axes = axes / np.linalg.norm(axes, axis=1, keepdims=True)
+    while len(cut):
+        g = _stock_guard.StockGuard(None, None, np.eye(4), np.eye(4), 0.0, model, stack, need)
+        live = np.nonzero(~drop[cut])[0]
+        if not len(live):
+            break
+        m, b = g.body_margins(tips[live], axes[live])
+        new = live[~(m >= REACH_EPS_MM)]
+        if not len(new):
+            break
+        rounds += 1
+        if rounds > REACH_ROUNDS_MAX:
+            raise RuntimeError("{}: the reach check found no fixed point in {} rounds".format(label, REACH_ROUNDS_MAX))
+        for j, mm, bb in zip(live, m, b):
+            if not (mm >= REACH_EPS_MM):
+                nm, cls = (stack[int(bb)][0], stack[int(bb)][1]) if 0 <= int(bb) < len(stack) else ("", "spindle")
+                rows[int(cut[j])] = [int(cut[j]), str(nm), str(cls), _num_or_none(mm)]
+        drop[cut[new]] = True
+        reg = reach_region(sdf_a.shape, st.origin, st.cell, moves, cut[new], radius, flute)
+        add = gone & reg & ~kept
+        if add.any():
+            kept |= add
+            sdf_a[add] = np.minimum(sdf_a[add], 0.0)
+            model = _stone_model(sdf_a, st, label)
+    return {"drop": [int(k) for k in np.nonzero(drop)[0]], "kept": kept, "model": model, "rounds": rounds,
+            "rows": [rows[k] for k in sorted(rows)]}
+
+
+def _reach_base(ch, stack, need: dict, radius: float, flute: float) -> tuple:
+    return (ch["key"], tuple(tuple(s) for s in stack), tuple(sorted((str(k), float(v)) for k, v in need.items())),
+            round(float(radius), 6), round(float(flute), 6), REACH_EPS_MM)
+
+
+def reach_chain(tris, tool, stock, gp: dict, stack, need: dict, radius: float, flute: float) -> Optional[dict]:
+    """The reach check (section text) of setup gp["index"] of the chain, with the stone kept by it and by every setup
+    before it. Returns None when no setup up to it drops a sample (the chain's own models stand), else {"before",
+    "after": StockModel, "drop": indexes into the setup's moves, "rows", "rounds", "stone_left_mm3" (this setup's
+    kept nodes, one cell cube each), "setup"}."""
+    ch, su = _chain_of(tris, tool, stock, gp)
+    j = int(gp.get("index", 0) or 0)
+    if not su or not 0 <= j < len(su):
+        return None
+    base = _reach_base(ch, stack, need, radius, flute)
+    if base not in _REACH:
+        while len(_REACH) >= REACH_KEPT:
+            _REACH.pop(next(iter(_REACH)))
+        _REACH[base] = {"setups": [], "K": np.zeros(ch["stock"].sdf.shape, bool), "out": {}}
+    c = _REACH[base]
+    if j in c["out"]:
+        return c["out"][j]
+    st = ch["stock"]
+    lab = "the stock {} roughing setup {} of {} (with the stone beyond the tool's reach)"
+    while len(c["setups"]) <= j:                     # the setups in order: each keeps the stone of those before it
+        i = len(c["setups"])
+        sb, sa = rough_stock_at(ch, i), rough_stock_at(ch, i + 1)
+        K = c["K"]
+        sb[K] = np.minimum(sb[K], 0.0)
+        sa[K] = np.minimum(sa[K], 0.0)
+        mv_i, lab_i = ch["results"][i].moves, lab.format("after", i + 1, len(su))
+        from . import reuse as _reuse
+        # the fixed point is a function of its arguments alone (the stone before and after the setup with the stone
+        # kept so far, the moves, the bodies): through the reuse store when it is on (its model is not read here)
+        r = _reuse.stage("reach_setup", lambda: _reuse.stage_key(
+            "reach_setup", None, [], [sb, sa, np.asarray(st.origin, float), float(st.cell), float(st.band),
+                                      [list(s) for s in stack], sorted((str(k), float(v)) for k, v in need.items()),
+                                      float(radius), float(flute), lab_i, REACH_EPS_MM, REACH_ROUNDS_MAX],
+            moves=mv_i), lambda: {k: v for k, v in _reach_setup(mv_i, sb, sa, st, stack, need, radius, flute,
+                                                                lab_i).items() if k != "model"})
+        c["setups"].append({"K_before": K.copy(), "kept": r["kept"], "drop": r["drop"], "rows": r["rows"],
+                            "rounds": r["rounds"]})
+        c["K"] = K | r["kept"]
+    s_ = c["setups"][j]
+    if not s_["K_before"].any() and not s_["drop"]:
+        out = None                                  # nothing kept up to here: the chain's own models stand
+    else:
+        sb, sa = rough_stock_at(ch, j), rough_stock_at(ch, j + 1)
+        Ka = s_["K_before"] | s_["kept"]
+        sb[s_["K_before"]] = np.minimum(sb[s_["K_before"]], 0.0)
+        sa[Ka] = np.minimum(sa[Ka], 0.0)
+        out = {"before": _stone_model(sb, st, lab.format("before", j + 1, len(su))),
+               "after": _stone_model(sa, st, lab.format("after", j + 1, len(su))),
+               "drop": s_["drop"], "rows": s_["rows"], "rounds": s_["rounds"],
+               "stone_left_mm3": float(s_["kept"].sum()) * st.cell ** 3, "setup": j}
+    if len(c["out"]) >= 2:                          # two models per entry: keep the last few
+        c["out"].pop(next(iter(c["out"])))
+    c["out"][j] = out
+    return out
+
+
+def reach_bodies(backend, robot, station, tool, p: dict):
+    """(stack, need, radius, flute) of a roughing step as rough_guards reads them, or None when they are not known
+    (no collision cell, a body not coaxial)."""
+    if backend is None or not getattr(backend, "checks_collision", False) or tool is None:
+        return None
+    from . import cell_limits, spindles
+    table, _ = _stock_guard.apply_clearance(backend, station, 0.0)
+    st = backend.cutter_state() if hasattr(backend, "cutter_state") else None
+    body = None
+    if st is not None and not st[3]:
+        body = spindles.collision_cutter(tool, spindles.stickout(tool), st[1], list(st[2]))
+    stack = _stock_guard.tool_stack(getattr(backend, "spindle", None), body, robot.tcp_offset)
+    if stack is None:
+        return None
+    need = {c: table[(c, "stock")] for c in cell_limits.BODY_CLASSES}
+    cutter = S.cutter_from_tool(tool, _spindle(p.get("spindle", "")))
+    return stack, need, cutter.radius, cutter.flute
+
+
+def reach_cut(moves, drop, clearance: float = 15.0, entry: float = 2.0, floor_z: float = 1.0) -> list:
+    """The moves of a step with the cut samples `drop` (indexes) left out: after the last cut before a dropped run
+    a retract along the tool axis (`clearance` mm), and at the next cut kept an approach (`clearance` over it), an
+    entry (`entry` over it) and a plunge into it, as split_unfollowed makes them; the motion between the two is the
+    link planner's. A dropped run after a non-cutting move is left the same way (no cut is fed from a move that
+    ended over a dropped sample). The generator's non-cutting moves inside such a gap are left out too, the step's
+    last move excepted (2026-12-07)."""
+    dset = set(int(k) for k in drop)
+
+    def lifted(m, dist):
+        p = np.asarray(m[1], float) + S._away(m[2]) * dist
+        if p[2] < floor_z:
+            p = np.array([p[0], p[1], floor_z])
+        return p
+
+    def attrs(m):
+        return dict(m[3]) if len(m) > 3 and isinstance(m[3], dict) else {}
+
+    out: list = []
+    lifted_ = False
+    for k, m in enumerate(moves):
+        if m[0] in CUT_KINDS and k in dset:
+            if not lifted_ and out:
+                out.append(("rapid", lifted(out[-1], clearance), np.asarray(out[-1][2], float), attrs(out[-1])))
+            lifted_ = True
+            continue
+        if m[0] in CUT_KINDS and lifted_:
+            a = np.asarray(m[2], float)
+            out.append(("rapid", lifted(m, clearance), a, attrs(m)))
+            out.append(("rapid", lifted(m, entry), a, attrs(m)))
+            out.append(("plunge",) + tuple(m[1:]))
+            lifted_ = False
+            continue
+        if lifted_ and k < len(moves) - 1:
+            # the generator's own non-cutting moves inside a gap (the links of passes whose cuts are all beyond the
+            # reach) are not posted: the link planner joins the retract to the next approach (2026-12-07: thousands
+            # of such moves after the last kept cut of a setup summed the wrist travel of one free run past
+            # UNWIND_DEG, which the gates refuse). The step's last move is kept: the step ends where it did.
+            continue
+        out.append(m)
+        lifted_ = False               # a kept cut, or the generator's own non-cutting move: the pass goes on from it
+    return out
+
+
+def reach_report(moves, plan: dict, stack) -> dict:
+    """The record of a setup's cut samples beyond the tool's reach (studio.causes "beyond_tool_reach"): count, the
+    bodies that limit (by name and class), the least margin, the depth reached and wanted along the tool axis from
+    the setup's highest cut sample (mm), the stone left (voxel estimate, mm3) and rows [x, y, z, body, margin]."""
+    cut = [k for k, m in enumerate(moves) if m[0] in CUT_KINDS]
+    drop = set(plan["drop"])
+    a = np.asarray(moves[cut[0]][2], float) if cut else np.array([0.0, 0.0, 1.0])
+    a = a / np.linalg.norm(a)
+    h = {k: float(np.dot(np.asarray(moves[k][1], float)[:3], a)) for k in cut}
+    top = max(h.values()) if h else 0.0
+    kept = [k for k in cut if k not in drop]
+    bodies: Dict[str, int] = {}
+    classes: Dict[str, int] = {}
+    for r in plan["rows"]:
+        bodies[r[1]] = bodies.get(r[1], 0) + 1
+        classes[r[2]] = classes.get(r[2], 0) + 1
+    marg = [r[3] for r in plan["rows"] if r[3] is not None]
+    return {"samples": len(drop), "cut_samples": len(cut), "bodies": bodies, "classes": classes,
+            "margin_mm": round(float(min(marg)), 3) if marg else None,
+            "depth_reached_mm": round(top - min(h[k] for k in kept), 3) if kept else 0.0,
+            "depth_wanted_mm": round(top - min(h.values()), 3) if h else 0.0,
+            "stone_left_mm3": round(float(plan["stone_left_mm3"]), 1), "rounds": int(plan["rounds"]),
+            "all": bool(cut) and len(drop) >= len(cut),
+            "rows": [[round(float(v), 6) for v in np.asarray(moves[r[0]][1], float)[:3]] + [r[1], r[3]]
+                     for r in plan["rows"]]}
+
+
+def reach_text(rep: dict) -> str:
+    """The step message of a setup's samples beyond the tool's reach: the limiting body and the depth."""
+    lim = max(rep["bodies"].items(), key=lambda kv: kv[1])[0] if rep["bodies"] else "?"
+    return ("{} of {} cut samples beyond the tool's reach (cause beyond_tool_reach), not planned: limited by the {} "
+            "({}); least body margin {} mm; depth reached {:g} mm of {:g} mm wanted along the tool axis; stone left "
+            "{:.3f} dm3 (voxel estimate) held by the stone model for rest machining").format(
+                rep["samples"], rep["cut_samples"], lim,
+                ", ".join("{} {}".format(c, n) for c, n in sorted(rep["classes"].items())),
+                "-" if rep["margin_mm"] is None else "{:.2f}".format(rep["margin_mm"]), rep["depth_reached_mm"],
+                rep["depth_wanted_mm"], rep["stone_left_mm3"] / 1e6)
+
+
+# ---------------------------------------------------------------- rest roughing with a long-reach tool (owner 2026-12-02)
+# Step 2 after the reach-aware roughing: a statue_rest_rough step cuts ONLY the stone the roughing chain left beyond its
+# tool's reach (reach_chain: the stone kept, K), with a long-reach tool, from the stone the model holds after the whole
+# chain (its final stock with K kept). Re-planning the whole roughing with the long tool is the trap the what-if found
+# (the planner then cuts deeper everywhere and the spindle meets the stone again): the long tool's z-level cuts are
+# generated per setup on that stone (statue.rough_setup, depth per pass "rest_stepdown" from job data, no default in
+# code), and a cut sample is kept only when the long tool's cutting part (tip .. flute along the axis) comes within its
+# radius + one cell of a node of K still standing ("in region"). The long tool's rigid bodies get the same reach check
+# as the roughing (fixed point, REACH_EPS_MM over each body clearance from the stone after the rest setup); the stone
+# of every sample not kept stays (the stone after is the stone before carved by the kept cut moves only, so no stone
+# is credited that no kept move sweeps). Stone of K the long tool cannot reach either stays and is reported. The kept
+# cuts run in runs of consecutive kept cut samples; each run is entered from a safe plane (the stone before the setup's
+# highest node along the setup axis + clearance + half a cell diagonal) straight down the tool axis to flute + entry
+# over its first sample, plunged, and left back up to the plane, so no move of the step crosses stone the generator
+# did not see cut. The rest setups run in the chain's order ("rest_order": setup indexes; empty = all), each on the
+# stone the rest setups before it leave.
+REST_KIND = "statue_rest_rough"
+REST_KEY = "_rest"          # step parameter: {"rough_tool": tool_spec, "rough": bodies, "long": bodies} (program)
+REST_PARAMS = (REST_KEY, "rest_stepdown", "rest_order", "rest_setups", "tool")   # the rest step's own: not the chain's
+REST_ENTRY_MM = 2.0         # the plunge starts this far over the flute top of a run's first sample
+CAUSE_DESCENT = "rest_descent_in_stone"   # studio.causes: a rest run whose rapid down the axis meets stone (dropped)
+REST_KEPT = 2
+_REST: Dict[tuple, dict] = {}
+REST_LAST: Dict[int, dict] = {}     # per setup index: {"result" (statue.RoughResult), "intended", "stepdown"} of the last
+#                                     statue_rest_rough step generated here (studio.rough_closure reads it, rest mode)
+
+
+def rest_bodies(backend, robot, station, tool, rough_tool, p: dict) -> Optional[dict]:
+    """The REST_KEY data of a rest roughing step with `tool` (the long-reach tool) mounted: the roughing tool's spec
+    and both tools' (stack, need, radius, flute) as plain lists. The roughing tool's bodies are the same spindle's
+    with the tip moved by the difference of the two tools' lengths out of the spindle (extension + stickout), as the
+    station mounts each. None when the bodies are not known (no collision cell, a body not coaxial)."""
+    from . import spindles
+    lb = reach_bodies(backend, robot, station, tool, p)
+    if lb is None or rough_tool is None:
+        return None
+    st = backend.cutter_state() if hasattr(backend, "cutter_state") else None
+    if st is None or st[3]:
+        return None
+    ext = getattr(station, "tool_extensions", None) or {}
+    e_r = float(ext.get(str(getattr(rough_tool, "id", "")), 0.0) or 0.0)
+    d = (float(st[1]) + spindles.stickout(tool)) - (e_r + spindles.stickout(rough_tool))
+    T = np.asarray(robot.tcp_offset, float).copy()
+    T[:3, 3] = T[:3, 3] - T[:3, 2] * (d / 1000.0)        # the shorter tool's tip is nearer the flange
+    body = spindles.collision_cutter(rough_tool, spindles.stickout(rough_tool), e_r, ())
+    stack = _stock_guard.tool_stack(getattr(backend, "spindle", None), body, T)
+    if stack is None:
+        return None
+    cr = S.cutter_from_tool(rough_tool, _spindle(p.get("spindle", "")))
+
+    def plain(stk, need, r, fl):
+        return [[list(s) for s in stk], {str(k): float(v) for k, v in need.items()}, float(r), float(fl)]
+    return {"rough_tool": tool_spec(rough_tool), "rough": plain(stack, lb[1], cr.radius, cr.flute),
+            "long": plain(*lb)}
+
+
+def _bodies(b):
+    stk, need, r, fl = b
+    return [(str(s[0]), str(s[1]), float(s[2]), float(s[3]), float(s[4])) for s in stk], dict(need), float(r), \
+        float(fl)
+
+
+def reach_kept(tris, tool, stock, gp: dict, stack, need: dict, radius: float, flute: float):
+    """(chain, setups, K): the nodes of the chain's stock kept as stone beyond the tool's reach by all its setups
+    (reach_chain run to the last setup; all False when nothing is beyond the reach)."""
+    ch, su = _chain_of(tris, tool, stock, gp)
+    if not su:
+        raise ValueError("the rest roughing needs the roughing chain's setups")
+    reach_chain(tris, tool, stock, dict(gp, index=len(su) - 1), stack, need, radius, flute)
+    c = _REACH.get(_reach_base(ch, stack, need, radius, flute))
+    K = c["K"].copy() if c is not None and len(c["setups"]) >= len(su) else np.zeros(ch["stock"].sdf.shape, bool)
+    return ch, su, K
+
+
+def _dilate(mask, steps: int) -> np.ndarray:
+    """mask grown by every node within `steps` cells (a ball stencil, by slicing)."""
+    out = mask.copy()
+    n = int(steps)
+    sh = mask.shape
+    for dx in range(-n, n + 1):
+        for dy in range(-n, n + 1):
+            for dz in range(-n, n + 1):
+                if dx * dx + dy * dy + dz * dz > n * n or not (dx or dy or dz):
+                    continue
+                src = tuple(slice(max(0, -d), s - max(0, d)) for d, s in zip((dx, dy, dz), sh))
+                dst = tuple(slice(max(0, d), s - max(0, -d)) for d, s in zip((dx, dy, dz), sh))
+                out[dst] |= mask[src]
+    return out
+
+
+def rest_region(moves, K, origin, cell: float, radius: float, flute: float) -> np.ndarray:
+    """Per move: True for a cut sample whose cutting part (axis points tip .. flute, half a cell apart) comes within
+    radius + one cell of a node of K (the nearest node of an axis point in K grown by that much)."""
+    out = np.zeros(len(moves), bool)
+    if not K.any():
+        return out
+    Kd = _dilate(K, int(math.ceil((float(radius) + float(cell)) / float(cell))))
+    ts = np.linspace(0.0, float(flute), max(int(math.ceil(float(flute) / (0.5 * cell))), 1) + 1)
+    sh = np.array(K.shape)
+    o = np.asarray(origin, float)
+    for k, m in enumerate(moves):
+        if m[0] not in CUT_KINDS:
+            continue
+        a = np.asarray(m[2], float)[:3]
+        a = a / np.linalg.norm(a)
+        P = np.asarray(m[1], float)[:3] + ts[:, None] * a
+        g = np.rint((P - o) / cell).astype(int)
+        inside = np.all((g >= 0) & (g < sh), axis=1)
+        if inside.any():
+            gi = g[inside]
+            out[k] = bool(Kd[gi[:, 0], gi[:, 1], gi[:, 2]].any())
+    return out
+
+
+def rest_stone_reach(stone, origin, cell: float, radius: float) -> np.ndarray:
+    """The nodes within the cutting part's radius of a node of `stone` (a bool grid): a tool axis over one of them
+    has stone within its cutting part. The ball stencil of _dilate, radius rounded up to whole cells."""
+    return _dilate(np.asarray(stone, bool), int(math.ceil(float(radius) / float(cell))))
+
+
+def rest_entry_over(reach, stone, origin, cell: float, radius: float, p, a, lo: float, hi: float) -> Optional[float]:
+    """The highest axial offset s in [lo, hi] of a node of `stone` (a bool grid) that lies within `radius` of the axis
+    through the point `p` along the unit vector `a` (the cutting part, a cylinder over the offsets of the axis up
+    to the flute, meets it), or None when no node does. `reach` (rest_stone_reach of `stone`) tells where to look:
+    the axis points half a cell apart outside it have no stone within the radius, so only the stretch that touches it
+    is read node by node. Outside the grid is clear."""
+    ts = np.arange(float(lo), float(hi) + 0.5 * float(cell), 0.5 * float(cell))
+    P = np.asarray(p, float)[:3] + ts[:, None] * np.asarray(a, float)[None, :]
+    g = np.rint((P - np.asarray(origin, float)) / float(cell)).astype(int)
+    ok = np.all((g >= 0) & (g < np.array(reach.shape)), axis=1)
+    hit = np.zeros(len(ts), bool)
+    if ok.any():
+        gi = g[ok]
+        hit[ok] = reach[gi[:, 0], gi[:, 1], gi[:, 2]]
+    if not hit.any():
+        return None
+    n = int(math.ceil(float(radius) / float(cell))) + 1
+    lo_i = np.maximum(g[hit].min(axis=0) - n, 0)
+    hi_i = np.minimum(g[hit].max(axis=0) + n + 1, np.array(stone.shape))
+    idx = np.argwhere(np.asarray(stone)[lo_i[0]:hi_i[0], lo_i[1]:hi_i[1], lo_i[2]:hi_i[2]]) + lo_i
+    if not len(idx):
+        return None
+    d = np.asarray(origin, float) + idx * float(cell) - np.asarray(p, float)[:3]
+    s = d @ np.asarray(a, float)
+    perp = np.linalg.norm(d - s[:, None] * np.asarray(a, float)[None, :], axis=1)
+    m = (perp <= float(radius)) & (s >= float(lo)) & (s <= float(hi))
+    return float(s[m].max()) if m.any() else None
+
+def rest_moves(moves, keep, top: float, entry: float = REST_ENTRY_MM, flute: float = 0.0, stone=None,
+               report: Optional[dict] = None) -> list:
+    """The moves of a rest setup: each run of consecutive kept cut samples (keep[k]) entered from the safe plane at
+    `top` along its tool axis (a rapid over its first sample on the plane, a rapid down to flute + entry over it, a
+    plunge into it), its cuts as generated, a rapid back up to the plane.
+
+    `stone` (2026-12-03, per-tool floors P2): (reach, stone, origin, cell, radius) of the stone present before the setup
+    (stone: its nodes; reach: rest_stone_reach of them for the cutting part's radius). The rapid down the axis over a run's first sample
+    is checked for the cutting part: its cylinder, from the tip up the flute, over the whole way from the plane to the
+    height where the rapid ends. On contact the entry starts at the first height whose cutting part stands over all of
+    the stone on the column (half a cell over the highest stone node within the part's radius of the axis; the plunge
+    then starts there), and a run for which no such height lies under the plane is dropped: it is not in the moves.
+    `report` (a dict, with `stone`) gets "dropped": (first, last) indexes into `moves` of each run dropped, and
+    "raised": (index of the run's first sample, height over it before, after) of each run entered higher."""
+    out: list = []
+
+    def attrs(m):
+        return dict(m[3]) if len(m) > 3 and isinstance(m[3], dict) else {}
+
+    def at(p, a, h):
+        return np.asarray(p, float)[:3] + a * h
+
+    run_open = None
+    skip_to = -1                       # the samples up to this index belong to a run that is dropped
+    for k, m in enumerate(moves):
+        if k <= skip_to:
+            continue
+        if m[0] in CUT_KINDS and keep[k]:
+            a = np.asarray(m[2], float)[:3]
+            a = a / np.linalg.norm(a)
+            if run_open is None:
+                p = np.asarray(m[1], float)[:3]
+                up = max(top - float(p @ a), 0.0)
+                h0 = min(float(flute) + float(entry), up)
+                h1 = h0
+                if stone is not None:
+                    reach, snodes, origin, cell, radius = stone
+                    over = rest_entry_over(reach, snodes, origin, cell, radius, p, a, h0, up + float(flute))
+                    if over is not None:
+                        h1 = over + 0.5 * float(cell)
+                        if report is not None and h1 <= up:
+                            report.setdefault("raised", []).append((k, h0, h1))
+                if h1 > up:                       # no height under the plane clears the stone: the run is dropped
+                    b = k
+                    while b + 1 < len(moves) and moves[b + 1][0] in CUT_KINDS and keep[b + 1]:
+                        b += 1
+                    if report is not None:
+                        report.setdefault("dropped", []).append((k, b))
+                    skip_to = b
+                    continue
+                out.append(("rapid", at(p, a, up), a, attrs(m)))
+                out.append(("rapid", at(p, a, h1), a, attrs(m)))
+                out.append(("plunge",) + tuple(m[1:]))
+            else:
+                out.append(m)
+            run_open = m
+            continue
+        if run_open is not None:
+            p, a = np.asarray(run_open[1], float)[:3], np.asarray(run_open[2], float)[:3]
+            a = a / np.linalg.norm(a)
+            out.append(("rapid", at(p, a, max(top - float(p @ a), 0.0)), a, attrs(run_open)))
+            run_open = None
+    if run_open is not None:
+        p, a = np.asarray(run_open[1], float)[:3], np.asarray(run_open[2], float)[:3]
+        a = a / np.linalg.norm(a)
+        out.append(("rapid", at(p, a, max(top - float(p @ a), 0.0)), a, attrs(run_open)))
+    return out
+
+def _carve(sdf, st, moves, radius: float, flute: float, corner: float = 0.0) -> np.ndarray:
+    """The stock values `sdf` carved by the cut moves of `moves` only (from each move's start to its end)."""
+    s = SdfStock(np.array(sdf, np.float32, copy=True), st.origin, st.cell, st.band)
+    for k in range(1, len(moves)):
+        if moves[k][0] in CUT_KINDS:
+            s.cut_cylinder(np.asarray(moves[k - 1][1], float)[:3], np.asarray(moves[k][1], float)[:3],
+                           np.asarray(moves[k][2], float)[:3], float(radius), float(flute), corner)
+    return s.sdf
+
+
+REST_TARGET_CHUNK = 400000     # stone nodes per distance query of rest_target
+
+
+def rest_target(V, F, sdf, st, allowance: float, K=None) -> np.ndarray:
+    """The rest target T (2026-12-03, per-tool floors P2): the nodes of the stone the chain leaves (`sdf`, the stock
+    values after it; stone where the value is under half a cell diagonal, as everywhere here) that lie more than the
+    allowance over the part, plus one cell: the stone the finishing stage was not meant to take (the allowance is
+    what it takes). One cell is the voxel stock's own resolution (a node of the allowance shell reads up to a cell
+    over it and the distance field is good to about a third of one): the shell itself is not a target. Whatever
+    held the stone (the roughing tool's reach, a floor of the chain, a collision, a link) does not matter: it is stone
+    over the allowance. `K`, the stone beyond the roughing tool's reach (reach_kept), is part of T when given (it
+    lies over the allowance by construction; the union keeps it whatever the cell term decides)."""
+    h = st.cell * math.sqrt(3.0) / 2
+    stone = np.asarray(sdf) < h
+    T = np.zeros(stone.shape, bool)
+    idx = np.argwhere(stone)
+    if len(idx):
+        # a grid that reaches beyond the stone: the field reads a lower bound outside its grid (statue.Field)
+        f = S.mesh_field(V, F, st.cell, float(allowance) + 4 * st.cell, margin=float(allowance) + 4 * st.cell)
+        lim = float(allowance) + float(st.cell)
+        for a in range(0, len(idx), REST_TARGET_CHUNK):
+            ii = idx[a:a + REST_TARGET_CHUNK]
+            T[tuple(ii.T)] = f.dist(np.asarray(st.origin, float) + ii * float(st.cell)) > lim
+    return T if K is None else (T | np.asarray(K, bool))
+
+
+def rest_setup(V, F, su, opt: dict, sdf_before, st, cutter, stepdown, stepover, allowance, clearance, cell, obst, q,
+               fld, floor, K, stack, need, label: str, T=None) -> dict:
+    """One rest setup (section text). The cut samples kept are those whose cutting part comes within reach of the
+    stone target T (rest_target; K when none is given). Returns {"moves", "after" (stock values), "kept", "drop_region",
+    "drop_reach", "rows", "rounds", "cut_samples", "stone_removed_mm3", "stone_beyond_mm3", "beyond_samples"}."""
+    h = st.cell * math.sqrt(3.0) / 2
+    s = SdfStock(np.array(sdf_before, np.float32, copy=True), st.origin, st.cell, st.band)
+    res = S.rough_setup(V, F, su, s, cutter, float(stepdown), float(stepover), float(allowance), float(clearance),
+                        float(cell), obst, q, part_field=fld, floor=floor, leadin=opt.get("leadin"),
+                        retract=opt.get("retract"), plane=opt.get("plane"), lift=opt.get("lift"))
+    moves = list(res.moves)
+    stone_b = np.asarray(sdf_before) < h
+    Kn = K & stone_b
+    Tn = Kn if T is None else (np.asarray(T, bool) & stone_b)      # the stone the long tool is asked for
+    reg = rest_region(moves, Tn, st.origin, st.cell, cutter.radius, cutter.flute)
+    cut = np.array([k for k, m in enumerate(moves) if m[0] in CUT_KINDS], int)
+    keep = reg.copy()
+    ax = np.asarray(su.axis, float) if hasattr(su, "axis") else np.asarray(moves[cut[0]][2], float)[:3] \
+        if len(cut) else np.array([0.0, 0.0, 1.0])
+    ax = ax / np.linalg.norm(ax)
+    idx = np.argwhere(stone_b)
+    top = (float(np.max((st.origin + idx * st.cell) @ ax)) if len(idx) else 0.0) + float(clearance) + h
+    rows: Dict[int, list] = {}
+    rounds = 0
+    tips = np.array([np.asarray(moves[k][1], float)[:3] for k in cut]).reshape(-1, 3)
+    axes = np.array([np.asarray(moves[k][2], float)[:3] for k in cut]).reshape(-1, 3)
+    if len(axes):
+        axes = axes / np.linalg.norm(axes, axis=1, keepdims=True)
+    # the stone before the setup, as the descent check reads it: the cutting part's reach over the nodes of stone
+    reach = rest_stone_reach(stone_b, st.origin, st.cell, cutter.radius) if keep.any() else None
+    descent: List[int] = []           # kept samples of runs the descent check dropped (rest_descent_in_stone)
+    raised: list = []
+    while True:
+        rep_d: dict = {}
+        mv = rest_moves(moves, keep, top, flute=cutter.flute, report=rep_d,
+                        stone=None if reach is None else (reach, stone_b, st.origin, st.cell, cutter.radius))
+        if rep_d.get("dropped"):
+            for a_, b_ in rep_d["dropped"]:
+                for k_ in range(a_, b_ + 1):
+                    if keep[k_] and moves[k_][0] in CUT_KINDS:
+                        keep[k_] = False
+                        descent.append(k_)
+            continue                  # the moves again without them
+        raised = rep_d.get("raised", [])
+        after = _carve(sdf_before, st, mv, cutter.radius, cutter.flute)
+        live = np.nonzero(keep[cut])[0] if len(cut) else np.zeros(0, int)
+        if not len(live):
+            break
+        g = _stock_guard.StockGuard(None, None, np.eye(4), np.eye(4), 0.0, _stone_model(after, st, label), stack, need)
+        m, b = g.body_margins(tips[live], axes[live])
+        new = live[~(m >= REACH_EPS_MM)]
+        if not len(new):
+            break
+        rounds += 1
+        if rounds > REACH_ROUNDS_MAX:
+            raise RuntimeError("{}: the reach check found no fixed point in {} rounds".format(label, REACH_ROUNDS_MAX))
+        for j, mm, bb in zip(live, m, b):
+            if not (mm >= REACH_EPS_MM):
+                nm, cls = (stack[int(bb)][0], stack[int(bb)][1]) if 0 <= int(bb) < len(stack) else ("", "spindle")
+                rows[int(cut[j])] = [int(cut[j]), str(nm), str(cls), _num_or_none(mm),
+                                     [round(float(v), 6) for v in tips[j]]]
+        keep[cut[new]] = False
+    stone_a = after < h
+    cell3 = st.cell ** 3
+    # the cuts this setup means to make (the generated cut samples kept), as pieces: the closure takes out the ones
+    # of these that the plan does not post (studio.rough_closure, rest mode), not the ones given up here
+    meant = keep.copy()
+    meant[descent] = True                  # a run the descent check dropped was meant too: the closure floors it
+    intended = rough_posted(moves, [np.zeros(6)] * len(moves), [bool(v) for v in meant])
+    return {"moves": mv, "after": after, "result": res, "intended": intended, "kept": [int(k) for k in np.nonzero(keep)[0]],
+            "drop_region": int((~reg[cut]).sum()) if len(cut) else 0, "drop_reach": len(rows),
+            "drop_descent": len(descent), "descent_raised": len(raised),
+            "descent_raised_mm": round(max((b - a for _, a, b in raised), default=0.0), 3),
+            "descent_rows": [[round(float(v), 6) for v in np.asarray(moves[k][1], float)[:3]] +
+                             [CAUSE_DESCENT, LEDGER_ROW] for k in sorted(descent)],
+            "rows": [rows[k] for k in sorted(rows)], "rounds": rounds, "cut_samples": int(keep.sum()),
+            "generated_cut_samples": int(len(cut)),
+            "stone_removed_mm3": float((stone_b & ~stone_a).sum()) * cell3,
+            "stone_beyond_mm3": float((Kn & stone_a).sum()) * cell3,
+            "stone_beyond_before_mm3": float(Kn.sum()) * cell3,
+            "stone_target_before_mm3": float(Tn.sum()) * cell3, "stone_target_left_mm3": float((Tn & stone_a).sum()) * cell3,
+            "top_mm": top}
+
+
+def rest_setups_of(text, su) -> List[dict]:
+    """The options the rest step states per setup of the roughing chain `su` (parse_setups tuples): a list of dicts,
+    one per setup. `text` is a setups text of the same grammar as the chain's ("table,tilt,floor=<file>#<sha256>")
+    that holds the same setups in the same order (table and tilt equal): the rest tool's floors. Empty text = no rest
+    options, so no floor (the default). A different setup list is an error: a floor is read for the setup it is for."""
+    rs = parse_setups(text)
+    if not rs:
+        return [{} for _ in su]
+    if len(rs) != len(su) or any(abs(float(a[0]) - float(b[0])) > 1e-6 or abs(float(a[1]) - float(b[1])) > 1e-6
+                                 for a, b in zip(rs, su)):
+        raise ValueError("rest_setups holds {} setups ({}) where the roughing chain has {} ({}): the same setups in "
+                         "the same order, each with the rest tool's own floor".format(
+                             len(rs), setups_text(rs), len(su), setups_text([s[:2] for s in su])))
+    return [dict(r[2]) if len(r) > 2 else {} for r in rs]
+
+
+def rest_rough(tris, tool, stock, gp: dict) -> dict:
+    """The rest setup gp["index"] (section text), the rest setups before it in "rest_order" made first. Returns
+    rest_setup's dict for it with "before" (stock values), "setup" and "report" (plain data for the record)."""
+    data = gp.get(REST_KEY)
+    if not data:
+        raise ValueError("the rest roughing step needs the roughing tool's and the long tool's bodies (a collision "
+                         "cell and a roughing tool; studio.program fills them)")
+    sd = gp.get("rest_stepdown")
+    if sd is None or isinstance(sd, bool) or not (float(sd) > 0 and math.isfinite(float(sd))):
+        raise ValueError("rest_stepdown: the long-reach tool's depth per pass (mm > 0) from job data; not set "
+                         "(no default in code)")
+    rtool = _spec_tool(data["rough_tool"])
+    rstack, rneed, rrad, rfl = _bodies(data["rough"])
+    lstack, lneed, _lr, _lf = _bodies(data["long"])
+    cgp = {k: v for k, v in gp.items() if k not in REST_PARAMS}
+    ch, su, K = reach_kept(tris, rtool, stock, cgp, rstack, rneed, rrad, rfl)
+    n = len(su)
+    ropt = rest_setups_of(gp.get("rest_setups"), su)
+    order_t = str(gp.get("rest_order", "") or "").strip()
+    order = [int(v) for v in order_t.replace(";", ",").split(",") if v.strip()] if order_t else list(range(n))
+    if any(not 0 <= v < n for v in order) or len(set(order)) != len(order):
+        raise ValueError("rest_order {!r}: setup indexes 0..{} once each".format(order_t, n - 1))
+    j = int(gp.get("index", 0) or 0)
+    if j not in order:
+        raise ValueError("index {} is not in rest_order {}".format(j, order))
+    d = dict(stepover=8.0, allowance=2.0, cell=0.0, facing_deg=180.0, table_radius=0.0, table_height=40.0,
+             clearance=20.0)
+    d.update({k_: cgp[k_] for k_ in d if k_ in cgp})
+    spindle = str(gp.get("spindle", "") or "")
+    cutter = S.cutter_from_tool(tool, _spindle(spindle))
+    key = (_reach_base(ch, rstack, rneed, rrad, rfl), str(getattr(tool, "id", "")), float(tool.diameter),
+           round(float(cutter.flute), 6), round(float(cutter.stickout), 6), tuple(lstack),
+           tuple(sorted(lneed.items())), float(sd), float(gp.get("stepover", 8.0)), float(gp.get("allowance", 2.0)),
+           tuple(order), tuple(tuple(sorted(o.items())) for o in ropt))
+    if key not in _REST:
+        while len(_REST) >= REST_KEPT:
+            _REST.pop(next(iter(_REST)))
+        st = ch["stock"]
+        sdf0 = rough_stock_at(ch, n)
+        sdf0[K] = np.minimum(sdf0[K], 0.0)
+        _mk, (V0, F0) = _mesh(tris)
+        _REST[key] = {"sdf": sdf0, "out": {}, "K": K, "T": rest_target(V0, F0, sdf0, st, float(d["allowance"]), K)}
+    c = _REST[key]
+    if j in c["out"]:
+        return c["out"][j]
+    mk, (V, F) = _mesh(tris)
+    st = ch["stock"]
+    cell = float(d["cell"] or st.cell)
+    obst = [S.table_mesh(float(d["table_radius"]), float(d["table_height"]))] if float(d["table_radius"]) > 0 else []
+    qm = S.MeshQuery(V, F, max(cell, 1.0) * 2)
+    fld = S.mesh_field(V, F, st.cell, cutter.radius + cutter.flute + 4 * st.cell)
+    for i in order[:order.index(j) + 1]:
+        if i in c["out"]:
+            continue
+        s_ = su[i]
+        tb, tl = float(s_[0]), float(s_[1])
+        # floors belong to a tool (2026-12-03): the R20 chain's floor stays in the chain (it defines the stone after
+        # it) and the rest tool takes its own (rest_setups); the other options (lead-in, retract, plane, lift) are the
+        # chain's unless the rest setup states them
+        opt = dict(s_[2]) if len(s_) > 2 else {}
+        opt.pop("floor", None)
+        opt.update(ropt[i])
+        axv = S.facing_axis(tb, tl, float(d["facing_deg"]))
+        setup = S.Setup(tb, tl, axv, S.frame_z(axv))
+        floor = load_floor(opt["floor"]) if "floor" in opt else None
+        lab = "the stone after rest roughing setup {} of {}".format(i + 1, n)
+        before = c["sdf"]
+        r = rest_setup(V, F, setup, opt, before, st, cutter, sd, d["stepover"], d["allowance"], d["clearance"], cell,
+                       obst, qm, fld, floor, K, lstack, lneed, lab, T=c["T"])
+        r["before"], r["setup"] = before, i
+        r["report"] = {"setup": i, "cut_samples": r["cut_samples"], "generated_cut_samples": r["generated_cut_samples"],
+                       "outside_region": r["drop_region"], "beyond_long_tool_reach": r["drop_reach"],
+                       "stone_removed_mm3": round(r["stone_removed_mm3"], 1),
+                       "stone_still_beyond_reach_mm3": round(r["stone_beyond_mm3"], 1),
+                       "stone_beyond_reach_before_mm3": round(r["stone_beyond_before_mm3"], 1),
+                       "stone_target_before_mm3": round(r["stone_target_before_mm3"], 1),
+                       "stone_target_left_mm3": round(r["stone_target_left_mm3"], 1),
+                       "descent_raised_runs": r["descent_raised"], "descent_raised_mm": r["descent_raised_mm"],
+                       "descent_dropped_samples": r["drop_descent"],
+                       "rounds": r["rounds"], "stepdown_mm": float(sd), "tool": str(getattr(tool, "id", "")),
+                       "rows": [list(row[4]) + [row[1], row[3]] for row in r["rows"]]}
+        c["sdf"] = r["after"]
+        c["out"][i] = r
+    return c["out"][j]
+
+
+def rest_models(tris, tool, stock, gp: dict):
+    """(stone before, stone after) the rest setup gp["index"] (StockModel)."""
+    r = rest_rough(tris, tool, stock, gp)
+    st = _chain_of(tris, _spec_tool(gp[REST_KEY]["rough_tool"]), stock,
+                   {k: v for k, v in gp.items() if k not in REST_PARAMS})[0]["stock"]
+    n = r["setup"] + 1
+    return (_stone_model(r["before"], st, "the stone before rest roughing setup {}".format(n)),
+            _stone_model(r["after"], st, "the stone after rest roughing setup {}".format(n)))
+
+
+def statue_rest_rough(tris, mesh, tool, stock, setups="", index=0, facing_offset=0.0, **p):
+    """Rest roughing with a long-reach tool of setup `index` of the roughing chain's `setups` (section text): only the
+    stone the chain left beyond its tool's reach. The tool axis is the setup's axis (a setup step with its yaw)."""
+    su = parse_setups(setups)
+    if not su:
+        raise ValueError("statue_rest_rough needs the roughing chain's setups 'table,tilt; ...'")
+    if not 0 <= int(index) < len(su):
+        raise ValueError("index {} is outside 0..{}".format(index, len(su) - 1))
+    t0 = time.perf_counter()
+    r = rest_rough(tris, tool, stock, dict(p, setups=setups, index=int(index)))
+    REPORTS["statue_rest_rough[{}]".format(int(index))] = dict(r["report"], plan_s=round(time.perf_counter() - t0, 1))
+    REST_LAST[int(index)] = {"result": r["result"], "intended": r["intended"], "stepdown": float(p["rest_stepdown"]),
+                             "descent_rows": r["descent_rows"]}
+    _LAST_STEP["key"] = "statue_rest_rough[{}]".format(int(index))
+    _LAST_STEP["chord"] = None
+    _LAST_STEP["guard"] = None
+    return _tag(r["moves"], su[int(index)][0] + float(facing_offset or 0.0))
+
+
+def rough_end_check(gb, ga, kinds, qs, oks, e_rad, cut=("feed", "plunge")) -> dict:
+    """The stone present at a roughing step's two ends (section text), marked in place on oks: the first sample, when
+    it is not a cut, against the stone before the setup (gb), the last sample, when it is not a cut, against the stone
+    after it (ga), every tool body and the cutting part; the robot's links on the motion from the first sample to the
+    first cut (gb) and from the last cut to the last sample (ga). A sample that fails is marked not reached; the
+    step's ends are then trimmed and counted as left out (program._dead_ends), never passed.
+    Every cut sample (O71, owner 2026-11-30): the robot's links and the rigid tool bodies (not the cutting part)
+    against the stone after the setup (ga), with the same clearances. That stone stands at every cut of the setup
+    (the stone only gets less), so a cut under the clearance from it is in contact or too near; it is marked not
+    reached, as a cut the robot cannot reach, and left out (the links plan around it). Stone that a later cut of the
+    same setup removes is not in ga: this check is necessary, not complete. Returns the counts, and per cut sample it
+    marks (2026-12-02, the cause ledger of the unreachable samples) "cut_rows": [sample index, cause (studio.causes:
+    tool_body_stone_<class> of the body with the least margin, or arm_stone), body or link name, gap mm (a lower
+    bound), clearance mm] each."""
+    n = len(kinds)
+    rep = {"leadin_start": 0, "retract_end": 0, "arm_leadin": 0, "arm_retract": 0, "cut_arm": 0, "cut_body": 0,
+           "cut_swept": 0, "cut_rows": []}
+    cuts = [k for k in range(n) if kinds[k] in cut]
+    if not cuts:
+        return rep
+    f, l_ = cuts[0], cuts[-1]
+    Q = np.asarray(qs, float).reshape(n, -1)
+    E = np.asarray(e_rad, float).reshape(n)
+    ck = np.asarray([k for k in cuts if oks[k]], int)
+    if len(ck):
+        tips, axes = ga._part_poses_many(ga.robot.tcp_many(Q[ck]), E[ck])
+        bad_b = ~(ga.gaps_at(tips, axes)[0] >= 0)
+        bad_a = np.zeros(len(ck), bool)
+        rest = np.nonzero(~bad_b)[0]
+        am = ag = al = None
+        if len(rest):
+            am, ag, al = ga.arm_gaps(Q[ck[rest]], E[ck[rest]])
+            bad_a[rest] = ~(am >= 0)
+        for j in np.nonzero(bad_b | bad_a)[0]:
+            oks[int(ck[j])] = False
+        rep["cut_body"], rep["cut_arm"] = int(bad_b.sum()), int(bad_a.sum())
+        rep["cut_rows"] = _cut_rows(ga, ck, tips, axes, bad_b, bad_a, rest, ag, al)
+    if hasattr(ga, "cut_moves_hit"):
+        lim_r = math.radians(ROUGH_CUT_JUMP_DEG) + 1e-12
+        pairs = [j for j in range(1, n)
+                 if kinds[j] == "feed" and kinds[j - 1] in cut and oks[j - 1] and oks[j]
+                 and float(np.max(np.abs(Q[j] - Q[j - 1]))) <= lim_r]
+        if pairs:
+            pa = np.array([j - 1 for j in pairs], int)
+            pb = np.array(pairs, int)
+            hit_sw = ga.cut_moves_hit(Q[pa], Q[pb], E[pa], E[pb], endpoints_checked=True)
+            sw_rows = []
+            for j, h in zip(pairs, hit_sw):
+                if h and oks[j - 1]:
+                    oks[j] = False
+                    rep["cut_swept"] += 1
+                    sw_rows.append(_swept_cut_row(ga, j, Q[j - 1], Q[j], float(E[j - 1]), float(E[j])))
+            if sw_rows:
+                rep["cut_rows"] = sorted(rep["cut_rows"] + sw_rows, key=lambda r: r[0])
+    if f > 0 and oks[0] and gb.hits(Q[:1], E[:1])[0]:
+        oks[0] = False
+        rep["leadin_start"] = 1
+    if l_ < n - 1 and oks[n - 1] and ga.hits(Q[-1:], E[-1:])[0]:
+        oks[n - 1] = False
+        rep["retract_end"] = 1
+    for j in range(1, f + 1):                 # the lead-in: a failing motion takes the sample before it out
+        if oks[j - 1] and oks[j] and gb._arm_swept(Q[j - 1], Q[j], E[j - 1], E[j]):
+            oks[j - 1] = False
+            rep["arm_leadin"] += 1
+    for j in range(l_ + 1, n):                # the retract: a failing motion takes the sample after it out
+        if oks[j - 1] and oks[j] and ga._arm_swept(Q[j - 1], Q[j], E[j - 1], E[j]):
+            oks[j] = False
+            rep["arm_retract"] += 1
+    return rep
+
+
+def _num_or_none(v) -> Optional[float]:
+    v = float(v)
+    return round(v, 3) if math.isfinite(v) else None
+
+
+def _swept_cut_row(ga, idx: int, qa, qb, ea: float, eb: float) -> list:
+    """Typed cut_rows entry for a roughing cut move (idx - 1 -> idx) refused on its inter-sample sweep (O99)."""
+    ts = np.linspace(0.0, 1.0, 17)[1:-1]
+    Qs = np.asarray(qa, float)[None] + (np.asarray(qb, float) - np.asarray(qa, float))[None] * ts[:, None]
+    Es = float(ea) + (float(eb) - float(ea)) * ts
+    tips, axes = ga._part_poses_many(ga.robot.tcp_many(Qs), Es)
+    stack = list(getattr(ga, "stack", None) or [])
+    clear = dict(getattr(ga, "clearance", None) or {})
+    if len(stack) and hasattr(ga, "body_margins") and hasattr(ga, "_body_need"):
+        marg, body = ga.body_margins(tips, axes)
+        k = int(np.argmin(np.where(np.isnan(marg), -np.inf, marg)))
+        if not (marg[k] >= 0):
+            b = int(body[k])
+            need = np.asarray(ga._body_need(), float)
+            nm, cls = (stack[b][0], stack[b][1]) if 0 <= b < len(stack) else ("", "spindle")
+            cause = "tool_body_stone_" + (cls if cls in ("shank", "holder", "spindle") else "spindle")
+            c = float(need[b]) if 0 <= b < len(need) else None
+            return [int(idx), cause, str(nm), None if c is None else _num_or_none(float(marg[k]) + c),
+                    None if c is None else round(c, 3)]
+    if getattr(ga, "arm", None) is not None:
+        am, ag, al = ga.arm_gaps(Qs, Es)
+        k = int(np.argmin(np.where(np.isnan(am), -np.inf, am)))
+        if not (am[k] >= 0):
+            arm_c = round(float(clear["arm"]), 3) if "arm" in clear else None
+            return [int(idx), "arm_stone", str(al[k]), _num_or_none(ag[k]), arm_c]
+    nm, cls = (stack[0][0], stack[0][1]) if stack else ("", "spindle")
+    cause = "tool_body_stone_" + (cls if cls in ("shank", "holder", "spindle") else "spindle")
+    c = round(float(clear[cls]), 3) if cls in clear else None
+    return [int(idx), cause, str(nm), None, c]
+
+
+def _cut_rows(ga, ck, tips, axes, bad_b, bad_a, rest, ag, al) -> list:
+    """The rows of rough_end_check's "cut_rows": per cut sample it marks, its cause, body, gap and clearance (a
+    report of the check as it ran; no check is added). A NaN gap (not known to be clear) is None. A guard without
+    the body detail (body_margins, stack, clearance) gives the cause with no body, gap or clearance."""
+    rows = []
+    jb = np.nonzero(bad_b)[0]
+    stack = list(getattr(ga, "stack", None) or [])
+    clear = dict(getattr(ga, "clearance", None) or {})
+    if len(jb):
+        if hasattr(ga, "body_margins") and hasattr(ga, "_body_need"):
+            marg, body = ga.body_margins(tips[jb], axes[jb])
+            need = np.asarray(ga._body_need(), float)
+        else:
+            marg, body, need = np.full(len(jb), np.nan), np.full(len(jb), -1), np.zeros(0)
+        for j, m, b in zip(jb, marg, body):
+            b = int(b)
+            nm, cls = (stack[b][0], stack[b][1]) if 0 <= b < len(stack) else ("", "spindle")
+            cause = "tool_body_stone_" + (cls if cls in ("shank", "holder", "spindle") else "spindle")
+            c = float(need[b]) if 0 <= b < len(need) else None
+            rows.append([int(ck[j]), cause, str(nm), None if c is None else _num_or_none(float(m) + c),
+                         None if c is None else round(c, 3)])
+    if len(rest) and ag is not None:
+        arm_c = round(float(clear["arm"]), 3) if "arm" in clear else None
+        for r_, j in enumerate(rest):
+            if bad_a[j]:
+                rows.append([int(ck[j]), "arm_stone", str(al[r_]), _num_or_none(ag[r_]), arm_c])
+    return sorted(rows, key=lambda r: r[0])
+
+
 # ---------------------------------------------------------------- the roughing cuts as posted
 # What a planned roughing step posts of its cuts, by position (planner round 10 stage 2). The stone model credits a
 # roughing cut only when it is in this list (studio.stock_guard.swept_of), and tools/rough_close.py takes out of the
@@ -689,6 +1877,393 @@ def statue_rough(tris, mesh, tool, stock, setups="", index=0, stepdown=10.0, ste
 ROUGH_ON_ROW_MM = 1e-4        # a posted tip is on a generated row line and level within this (the posted tips are the
 #                              generated points and points on the straight line between them; a numerical value)
 ROUGH_CUT_JUMP_DEG = 10.0     # studio.program add() marks a cut sample after a larger joint step unreachable
+LEDGER_ROW = "ledger"         # 5th item of a roughing record "left" row that rough_cut_report adds for a sample that
+#                               is not posted for a cause that no left_at row holds (beyond reach, O71, joint jump)
+
+# ---------------------------------------------------------------- the step's end postures and the links (2026-12-02)
+# PLANNER_MATH.md section 5: a link cannot leave a posture that already touches something. The spin and posture of a
+# step's last samples were chosen for the cut alone; the end posture must also keep the link-start clearance (the
+# clearances the link check uses: robot links, tool bodies, the cutting part's rough_cutter_clearance) from the
+# stone left after the setup, and the first posture the link-goal clearance from the stone before it.
+END_SPIN_STEP_DEG = 5.0       # spin change per sample while a changed end posture walks back to the step's own
+END_WALK_MAX = 400            # samples walked at most from a changed end before it meets the step's own postures
+
+
+def _ang(a: float) -> float:
+    return (float(a) + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def clear_step_ends(robot, moves, qs, oks, chosen, e_deg, yaw0: float, work, F, spins, lim: float, end_bad_last,
+                    end_bad_first, sample_bad, walk_max: int = END_WALK_MAX,
+                    spin_step: float = math.radians(END_SPIN_STEP_DEG), within_step: bool = False) -> dict:
+    """The end postures of a step (its last and first reached samples) chosen with the link clearance as a
+    constraint, in place on qs and chosen. An end that fails its link check (end_bad_last(q, e_rad): the link-start
+    check against the stone after the setup; end_bad_first: the link-goal check against the stone before it; None
+    = not checked) is solved again: every spin (the step's spins, nearest the chosen one first) and every
+    closed-form IK branch of its pose that passes the link check and sample_bad(q, e_rad, k) (the checks of a
+    sample of the step: cell, stone) is a candidate; from it the samples towards the inside of the step are solved
+    again, the spin turned back towards each sample's own by at most spin_step per sample, each sample within the
+    joint step `lim` of the one before and passing sample_bad, until a re-solved sample is within `lim` of the
+    step's own posture there (the step then continues as solved). A candidate that does not meet the step's own
+    postures within walk_max samples, or meets a sample not reached, is not taken. No clearance is loosened: an end
+    is changed only to a posture that passes every check, else it stays as it was (the link is then refused and
+    typed). `within_step`: every re-solved joint stays inside the range the step's own reached postures span (so the
+    wrist turn and cable allowance the step was planned with hold). Returns {"last" | "first": "clear" | "fixed" |
+    "not found", "<end>_tried": candidates, "<end>_samples": samples changed, "changed": [indexes]}."""
+    from . import analytic_ik
+    rep: dict = {"changed": []}
+    n = len(qs)
+    reached = [k for k in range(n) if oks[k]]
+    if not reached or chosen is None or len(chosen) != n:
+        return rep
+    Fr, wk = _frames(work, F, yaw0)
+    aik = analytic_ik.for_robot(robot) if robot.dof == 6 else None
+    lo, hi = np.asarray(robot.lower, float), np.asarray(robot.upper, float)
+    if within_step:
+        R = np.asarray([qs[k] for k in reached], float)
+        lo, hi = np.maximum(lo, R.min(axis=0)), np.minimum(hi, R.max(axis=0))
+    sp_all = sorted({float(s) for s in spins})
+
+    def pose(k, s):
+        return _pose_of(moves[k], e_deg[k], yaw0, Fr, wk, s)
+
+    def branches(T, near):
+        out = []
+        if aik is not None:
+            out = [np.asarray(b, float) for b in aik.branches(analytic_ik.tool0_targets(robot, T), near)]
+        qq, ok = robot.solve_pose(T, near)
+        if ok:
+            out.append(np.asarray(qq, float))
+        out = [b for b in out if np.all(b >= lo - 1e-9) and np.all(b <= hi + 1e-9)]
+        return sorted(out, key=lambda b: float(np.max(np.abs(b - near))))
+
+    for end, bad in (("last", end_bad_last), ("first", end_bad_first)):
+        if bad is None:
+            continue
+        L = reached[-1] if end == "last" else reached[0]
+        step = -1 if end == "last" else 1
+        eL = math.radians(float(e_deg[L]))
+        if not bad(np.asarray(qs[L], float), eL):
+            rep[end] = "clear"
+            continue
+        c0 = float(chosen[L])
+        order = sorted(set(sp_all) | {c0}, key=lambda s: abs(_ang(s - c0)))
+        tried, done = 0, None
+        tr_ = _dec.Trial("reach.end_spin")
+        for s in order:
+            for bi_, qb in enumerate(branches(pose(L, s), np.asarray(qs[L], float))):
+                tried += 1
+                tr_.next("s{:+.0f}b{}".format(math.degrees(_ang(s - c0)), bi_))
+                if bad(qb, eL) or sample_bad(qb, eL, L):
+                    continue
+                new = {L: (qb, s)}
+                cur, cs, k, ok = qb, s, L + step, False
+                while 0 <= k < n and abs(k - L) <= walk_max:
+                    if not oks[k]:
+                        break
+                    if float(np.max(np.abs(cur - np.asarray(qs[k], float)))) <= lim:
+                        ok = True                       # the step's own posture is one joint step away
+                        break
+                    d = _ang(float(chosen[k]) - cs)
+                    cs = cs + max(-spin_step, min(spin_step, d))
+                    qk, okk = robot.solve_pose(pose(k, cs), cur)
+                    qk = np.asarray(qk, float)
+                    ek = math.radians(float(e_deg[k]))
+                    if not okk or float(np.max(np.abs(qk - cur))) > lim or np.any(qk < lo - 1e-9) or \
+                            np.any(qk > hi + 1e-9) or sample_bad(qk, ek, k):
+                        break
+                    new[k] = (qk, cs)
+                    cur, k = qk, k + step
+                if not ok and not (0 <= k < n):
+                    ok = False                           # walked through the whole step: not taken (another plan)
+                if ok:
+                    done = new
+                    break
+            if done is not None:
+                break
+        tr_.finish(done is not None)
+        rep[end + "_tried"] = tried
+        if done is None:
+            rep[end] = "not found"
+            continue
+        for k, (qk, s) in done.items():
+            qs[k] = qk
+            chosen[k] = s
+        rep[end] = "fixed"
+        rep[end + "_samples"] = len(done)
+        rep["changed"] += sorted(done)
+    return rep
+
+
+# ---------------------------------------------------------------- end-of-cut tilt, then trim (owner, 2026-12-02)
+# Where clear_step_ends finds no spin or posture that clears an end (setups 5 and 1: the spindle body truly 4 to 5 mm
+# from the stone against a 10 mm clearance), the end is TILTED: the tool axis of the end sample turns about the tool
+# tip (the contact point stays where it is: lead along the feed, lean across it, and between), up to the station's
+# end_tilt_max_deg, and the tilt walks back into the step by at most END_TILT_STEP_DEG per sample, every sample within
+# the step's joint step limit and passing the checks of a sample of the step (the cell, the robot's links against the
+# stone) and, at a cut, the tool bodies against the stone (O71); the end then passes the link check itself. No value
+# in code: a station without end_tilt_max_deg tilts nothing. Where tilting fails or is off, the end is TRIMMED: the
+# fewest end samples are dropped so that the new end passes the link check; the cut samples dropped are left out with
+# the cause trimmed_near_miss (studio.causes) and counted with an estimate of the stone they leave, so the roughing
+# record and the rest machining see them. No clearance is loosened; a trimmed sample is never posted.
+END_TILT_STEP_DEG = 1.0       # tilt tried in steps of this; walked back into the step by at most this per sample
+END_TILT_DIRS = (0.0, 180.0, 90.0, 270.0, 45.0, 135.0, 225.0, 315.0)   # deg about the axis from the lead direction
+
+
+def end_tilt_max(station) -> Optional[float]:
+    """The station's end_tilt_max_deg (deg, the largest tilt of the tool axis at a step's end), or None (not set:
+    no tilt). Raises ValueError on a value that is not a number from 0 to under 90."""
+    v = getattr(station, "end_tilt_max_deg", None)
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError("end_tilt_max_deg: {!r} is not a number of degrees".format(v))
+    v = float(v)
+    if not (0.0 <= v < 90.0):
+        raise ValueError("end_tilt_max_deg: {} deg (must be from 0 to under 90)".format(v))
+    return v
+
+
+def _rot(n, t):
+    """Rotation matrix by t (rad) about the unit vector n."""
+    n = np.asarray(n, float)
+    K = np.array([[0.0, -n[2], n[1]], [n[2], 0.0, -n[0]], [-n[1], n[0], 0.0]])
+    return np.eye(3) + math.sin(t) * K + (1.0 - math.cos(t)) * (K @ K)
+
+
+def _with_axis(m, a):
+    return (m[0], m[1], [float(v) for v in a]) + tuple(m[3:])
+
+
+def tilt_step_ends(robot, moves, qs, oks, chosen, e_deg, yaw0: float, work, F, lim: float, ends, end_bad_last,
+                   end_bad_first, sample_bad, tilt_max_deg, cut_bad=None, step_deg: float = END_TILT_STEP_DEG,
+                   dirs=END_TILT_DIRS, walk_max: int = END_WALK_MAX, within_step: bool = False,
+                   cut=("feed", "plunge")) -> dict:
+    """Tilt the tool axis at the ends named in `ends` ("last", "first"; module text), in place on moves (the axis of
+    a tilted sample) and qs. The tilt is tried from step_deg up to tilt_max_deg in steps of step_deg, at each in the
+    directions `dirs` (deg about the end's tool axis from the lead direction: the feed direction at the end). A tilt
+    is taken when the end sample (same tip, same spin) solves, passes the link check (end_bad_last / end_bad_first,
+    as clear_step_ends), sample_bad(q, e_rad, k) and, at a cut, cut_bad(q, e_rad, k) (None = not asked), and
+    the samples towards the inside of the step, the tilt less by step_deg per sample, solve within the joint step
+    `lim` of the one before and pass the same sample checks until the tilt is 0 and the step's own posture there is
+    within `lim`. tilt_max_deg None or 0: nothing tilted. Returns {"<end>": "tilted" | "not found" | "off",
+    "<end>_tilt_deg", "<end>_tilt_dir_deg", "<end>_tilt_samples", "<end>_tilt_tried", "changed": [indexes]}."""
+    rep: dict = {"changed": []}
+    n = len(qs)
+    reached = [k for k in range(n) if oks[k]]
+    if not reached or chosen is None or len(chosen) != n:
+        return rep
+    if not tilt_max_deg or tilt_max_deg <= 0:
+        for end in ends:
+            rep[end] = "off"
+        return rep
+    Fr, wk = _frames(work, F, yaw0)
+    lo, hi = np.asarray(robot.lower, float), np.asarray(robot.upper, float)
+    if within_step:
+        R = np.asarray([qs[k] for k in reached], float)
+        lo, hi = np.maximum(lo, R.min(axis=0)), np.minimum(hi, R.max(axis=0))
+    nst = int(math.floor(float(tilt_max_deg) / step_deg + 1e-9))
+    tilts = [step_deg * (i + 1) for i in range(nst)]
+    if tilts and tilts[-1] < float(tilt_max_deg) - 1e-9:
+        tilts.append(float(tilt_max_deg))
+
+    def axis_of(k):
+        a = np.asarray(moves[k][2] if len(moves[k]) > 2 else [0.0, 0.0, 1.0], float)
+        return a / np.linalg.norm(a)
+
+    def try_sample(k, nrot, t, near):
+        """(q, move) of sample k tilted by t about nrot, solved near `near`, or None when a check fails."""
+        a = _rot(nrot, math.radians(t)) @ axis_of(k)
+        m = _with_axis(moves[k], a)
+        qk, okk = robot.solve_pose(_pose_of(m, e_deg[k], yaw0, Fr, wk, chosen[k]), near)
+        qk = np.asarray(qk, float)
+        ek = math.radians(float(e_deg[k]))
+        if not okk or np.any(qk < lo - 1e-9) or np.any(qk > hi + 1e-9) or sample_bad(qk, ek, k):
+            return None
+        if moves[k][0] in cut and cut_bad is not None and cut_bad(qk, ek, k):
+            return None
+        return qk, m
+
+    for end in ends:
+        bad = end_bad_last if end == "last" else end_bad_first
+        if bad is None:
+            continue
+        L = reached[-1] if end == "last" else reached[0]
+        step = -1 if end == "last" else 1
+        aL = axis_of(L)
+        nb = L + step if 0 <= L + step < n else L - step       # the lead direction: the feed at the end
+        lead = np.asarray(moves[L][1], float) - np.asarray(moves[nb][1], float) if 0 <= nb < n else np.zeros(3)
+        lead = lead if end == "last" else -lead                 # the feed direction at both ends
+        lead = lead - (lead @ aL) * aL
+        if float(np.linalg.norm(lead)) < 1e-9:
+            ref = np.array([1.0, 0.0, 0.0]) if abs(aL[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+            lead = ref - (ref @ aL) * aL
+        lead /= np.linalg.norm(lead)
+        side = np.cross(aL, lead)
+        eL = math.radians(float(e_deg[L]))
+        tried, done = 0, None
+        tr_ = _dec.Trial("reach.end_tilt")
+        for t in tilts:
+            for phi in dirs:
+                p = math.radians(phi)
+                u = math.cos(p) * lead + math.sin(p) * side       # the axis leans towards u
+                nrot = np.cross(aL, u)                            # rotation about nrot turns aL towards u
+                tried += 1
+                tr_.next("t{:g}p{:g}".format(t, phi))
+                got = try_sample(L, nrot, t, np.asarray(qs[L], float))
+                if got is None or bad(got[0], eL):
+                    continue
+                new = {L: got}
+                cur, k, j, ok = got[0], L + step, 1, False
+                while 0 <= k < n and abs(k - L) <= walk_max and oks[k]:
+                    tk = max(t - j * step_deg, 0.0)
+                    if tk <= 1e-9:
+                        ok = float(np.max(np.abs(cur - np.asarray(qs[k], float)))) <= lim
+                        break
+                    g = try_sample(k, nrot, tk, cur)
+                    if g is None or float(np.max(np.abs(g[0] - cur))) > lim:
+                        break
+                    new[k] = g
+                    cur, k, j = g[0], k + step, j + 1
+                if ok:
+                    done = (t, phi, new)
+                    break
+            if done is not None:
+                break
+        tr_.finish(done is not None)
+        rep[end + "_tilt_tried"] = tried
+        if done is None:
+            rep[end] = "not found"
+            continue
+        t, phi, new = done
+        for k, (qk, m) in new.items():
+            qs[k] = qk
+            moves[k] = m
+        rep[end] = "tilted"
+        rep[end + "_tilt_deg"] = float(t)
+        rep[end + "_tilt_dir_deg"] = float(phi)
+        rep[end + "_tilt_samples"] = len(new)
+        rep["changed"] += sorted(new)
+    return rep
+
+
+def trim_step_ends(qs, oks, e_deg, ends, end_bad_last, end_bad_first) -> dict:
+    """The fewest end samples to drop so that the new end passes the link check (module text): {"lo": first sample
+    kept, "hi": one past the last kept, "<end>": "trimmed" | "not found", "<end>_samples": samples dropped}. A new
+    end is a reached sample whose posture passes the check (end_bad_last: link start against the stone after the
+    setup; end_bad_first: link goal against the stone before it). "not found": no reached sample passes; that end
+    is kept as it was (its link is then refused and typed). Nothing is changed in place."""
+    n = len(qs)
+    rep: dict = {"lo": 0, "hi": n}
+    reached = [k for k in range(n) if oks[k]]
+    if not reached:
+        return rep
+    lo, hi = 0, n
+    if "first" in ends and end_bad_first is not None:
+        new = next((k for k in reached[1:] if not end_bad_first(np.asarray(qs[k], float),
+                                                                math.radians(float(e_deg[k])))), None)
+        if new is None:
+            rep["first"] = "not found"
+        else:
+            lo = new
+            rep["first"], rep["first_samples"] = "trimmed", new
+    if "last" in ends and end_bad_last is not None:
+        new = next((k for k in reversed(reached[:-1]) if k >= lo and not end_bad_last(
+            np.asarray(qs[k], float), math.radians(float(e_deg[k])))), None)
+        if new is None:
+            rep["last"] = "not found"
+        else:
+            hi = new + 1
+            rep["last"], rep["last_samples"] = "trimmed", n - hi
+    rep["lo"], rep["hi"] = lo, hi
+    return rep
+
+
+def stone_left_mm3(gb, ga, tips, axes, radius: float, flute: float) -> float:
+    """An estimate (mm3) of the stone that cuts at `tips` (part frame, tool axes `axes`) would remove: the stock
+    model's nodes that are stone before the setup (gb.model) and not after it (ga.model) within the cutting part
+    (radius, flute) of any of them, one cell cube each. A count of the voxel model, not a swept volume."""
+    mb, ma = gb.model, ga.model
+    if tuple(mb.shape) != tuple(ma.shape) or not len(tips):
+        return 0.0
+    from . import stock_guard as SG
+    if SG.READS is not None:            # whole-setup reuse: both node sets are read here (compared whole)
+        SG._read_other(mb)
+        SG._read_other(ma)
+    gone = mb.stone & ~ma.stone
+    hit = np.zeros(gone.shape, bool)
+    c = mb.cell
+    for p, a in zip(np.atleast_2d(tips), np.atleast_2d(axes)):
+        a = np.asarray(a, float) / np.linalg.norm(a)
+        q = np.asarray(p, float)
+        r = float(radius) + c
+        lo_ = np.floor((np.minimum(q, q + a * flute) - r - mb.origin) / c).astype(int)
+        hi_ = np.ceil((np.maximum(q, q + a * flute) + r - mb.origin) / c).astype(int) + 1
+        lo_, hi_ = np.maximum(lo_, 0), np.minimum(hi_, mb.shape)
+        if np.any(hi_ <= lo_):
+            continue
+        ix = [np.arange(lo_[d], hi_[d]) for d in range(3)]
+        X, Y, Z = np.meshgrid(*ix, indexing="ij")
+        P = np.stack([X, Y, Z], -1) * c + mb.origin - q
+        t = np.clip(P @ a, 0.0, float(flute))
+        d = np.linalg.norm(P - t[..., None] * a, axis=-1)
+        sub = hit[lo_[0]:hi_[0], lo_[1]:hi_[1], lo_[2]:hi_[2]]
+        sub |= d <= float(radius)
+    return float((hit & gone).sum()) * c ** 3
+
+
+def end_gap_text(guard, q, e_rad: float) -> str:
+    """Why an end posture fails its link check, as text: the tool body with the least gap to the stone and that gap
+    against its clearance, or the cutting part, or a robot link."""
+    try:
+        tips, axes = guard._part_poses_many(guard.robot.tcp_many(np.asarray(q, float)[None]),
+                                            np.array([float(e_rad)]))
+        m, k = guard.body_margins(tips, axes)
+        if not (m[0] >= 0) and int(k[0]) >= 0:
+            k = int(k[0])
+            need = float(guard._body_need()[k])
+            return "{} {:.1f} mm from the stone against its {:g} mm clearance".format(
+                guard.stack[k][0], float(m[0]) + need, need)
+        if hasattr(guard, "cutter_margins") and not (guard.cutter_margins(tips, axes)[0] >= 0):
+            return "the cutting part under its {:g} mm clearance from the stone".format(guard.cut_clearance)
+        return "a robot link under its clearance from the stone"
+    except Exception as e:  # noqa: BLE001 - the text only; the checks themselves decide
+        return "gap not read: {}".format(e)
+
+
+def rough_cut_bad(ga):
+    """cut_bad of tilt_step_ends for a roughing step: the rigid tool bodies (not the cutting part) against the stone
+    after the setup with their clearances, the O71 check of a cut sample (rough_end_check)."""
+    def bad(q, e, k):
+        tips, axes = ga._part_poses_many(ga.robot.tcp_many(np.asarray(q, float)[None]), np.array([float(e)]))
+        return not (ga.gaps_at(tips, axes)[0][0] >= 0)
+    return bad
+
+
+def rough_sample_bad(backend, ga, kinds=None, cut=("feed", "plunge")):
+    """sample_bad of clear_step_ends for a roughing step: the cell (backend) at the sample, and the robot's links
+    against the stone after the setup with the arm clearance (the O71 check of a cut sample, rough_end_check). The
+    tool bodies and the cutting part are coaxial with the tool axis: a spin or another IK branch of the same TCP
+    pose does not move them, so a re-solved sample keeps them where the step had them (rough_end_check and the
+    link checks still read them)."""
+    from .planner import collides
+
+    def bad(q, e, k):
+        q = np.asarray(q, float)
+        if backend is not None and getattr(backend, "checks_collision", False) and collides(backend, q, e):
+            return True
+        return not (ga.arm_gaps(q[None], np.array([float(e)]))[0][0] >= 0)
+    return bad
+
+
+def rough_jump_marks(moves, qs, oks, jump_deg: float = ROUGH_CUT_JUMP_DEG) -> List[int]:
+    """The indexes of the reached cut samples that rough_posted treats as not reached: a joint step over jump_deg
+    from the sample before (the rule of studio.program add()). The one place of the rule: rough_posted and the cause
+    bookkeeping of rough_cut_report ("joint_jump") both read it."""
+    lim = math.radians(jump_deg)
+    return [k for k in range(1, len(moves))
+            if moves[k][0] in CUT_KINDS and bool(oks[k]) and
+            float(np.max(np.abs(np.asarray(qs[k], float) - np.asarray(qs[k - 1], float)))) > lim]
 
 
 def rough_posted(moves, qs, oks, jump_deg: float = ROUGH_CUT_JUMP_DEG) -> List[list]:
@@ -698,13 +2273,10 @@ def rough_posted(moves, qs, oks, jump_deg: float = ROUGH_CUT_JUMP_DEG) -> List[l
     one after the other on one line are joined. `moves`, `qs`, `oks`: the plan's moves as posted (kind, tip, ...),
     their joints and whether each is reached (after the links are planned)."""
     n = len(moves)
-    lim = math.radians(jump_deg)
     P = [np.asarray(m[1], float) for m in moves]
     oks = [bool(v) for v in oks]
-    for k in range(1, n):           # a cut sample the joints reach only by a jump is not reached (program add())
-        if moves[k][0] in CUT_KINDS and oks[k] and \
-                float(np.max(np.abs(np.asarray(qs[k], float) - np.asarray(qs[k - 1], float)))) > lim:
-            oks[k] = False
+    for k in rough_jump_marks(moves, qs, oks, jump_deg):   # a cut sample the joints reach only by a jump is not reached
+        oks[k] = False                                     # (program add())
     out, in_piece = [], set()
     cur = None                      # [a, b, index of b]
     for k in range(1, n):
@@ -743,12 +2315,28 @@ def rough_cut_report(pl, entry_bad: bool = False, exit_bad: bool = False) -> dic
                 with the cause "link"."""
     moves = list(getattr(pl, "rmoves", None) or [])
     out = {"posted": [], "left": [list(a) for a in (getattr(pl, "left_at", None) or [])], "drop": []}
+    # the cut samples the plan does not post and that no left_at row names (2026-12-03, per-tool floors P1): their
+    # typed cause, so the closure's floor file does not read "no cause recorded". Rows [x, y, z, cause, LEDGER_ROW];
+    # a report only: which samples are posted is decided below as before (see inspect_mode.inspect_record).
+    have = {tuple(round(float(v), 6) for v in a[:3]) for a in out["left"]}
+
+    def ledger_row(xyz, cause):
+        key = tuple(round(float(v), 6) for v in xyz[:3])
+        if key not in have:
+            have.add(key)
+            out["left"].append(list(key) + [cause, LEDGER_ROW])
+    for r in (getattr(pl, "beyond_reach", None) or {}).get("rows") or []:      # not planned: the tool cannot reach them
+        ledger_row(r[:3], "beyond_tool_reach")
     if getattr(pl, "done", False) or not moves or len(getattr(pl, "qs", [])) != len(moves):
         return out
     qs, oks = list(pl.qs), [bool(v) for v in pl.oks]
     n = len(moves)
     iscut = [m[0] in CUT_KINDS for m in moves]
     out["posted"] = rough_posted(moves, qs, oks)
+    for r in getattr(pl, "unreachable_at", None) or []:            # the O71 check's typed drops (rough_end_check)
+        ledger_row(r[:3], str(r[3]))
+    for k in rough_jump_marks(moves, qs, oks):                     # the joint-jump rule of rough_posted
+        ledger_row(moves[k][1], "joint_jump")
     replaced = set()
     for s, g, _ in (getattr(pl, "spans", None) or []):
         replaced.update(range(int(s) + 1, int(g)))             # the inside of a planned link is the link's
@@ -1220,7 +2808,7 @@ def statue_trace(tris, mesh, tool, stock, **p):
 
 
 GENERATORS = {"statue_rough": statue_rough, "statue_finish5": statue_finish5, "statue_rest": statue_rest,
-              "statue_trace": statue_trace}
+              "statue_trace": statue_trace, REST_KIND: statue_rest_rough}
 
 cam.GENERATORS.update(GENERATORS)
 
@@ -1373,9 +2961,17 @@ def solve_e1_cl(robot, backend, work, F, rmoves, q, spins, e1_deg, yaw0: float, 
             for k in np.asarray(ck)[bad]:
                 oks[int(k)] = False
             erep["engage_refused"] = int(bad.sum())
-    moves, qs2, oks2, ch2, e2, rep = split_unfollowed(robot, backend if coll else None, work, F, yaw0, list(rmoves),
-                                                      [np.asarray(v, float) for v in qs], list(oks), list(chosen),
-                                                      e1d.copy(), lim, clearance)
+    from . import reuse as _reuse      # W4b: the split through the store (inputs: moves, joints, oks, backend, code)
+    su_in = (list(rmoves), [np.asarray(v, float) for v in qs], list(oks), list(chosen), e1d.copy())
+    moves, qs2, oks2, ch2, e2, rep = _reuse.stage(
+        "split_unfollowed", lambda: _reuse.stage_key(
+            "split_unfollowed", robot, [backend if coll else None], [np.asarray(work, float), np.asarray(F, float),
+                                                                     float(yaw0), su_in[1], su_in[2], su_in[3],
+                                                                     su_in[4], float(lim), float(clearance),
+                                                                     _LAST_STEP.get("guard")], moves=su_in[0]),
+        lambda: split_unfollowed(robot, backend if coll else None, work, F, yaw0, list(su_in[0]),
+                                 [np.asarray(v, float) for v in su_in[1]], list(su_in[2]), list(su_in[3]),
+                                 su_in[4].copy(), lim, clearance))
     rep.update(rrep)
     rep.update(erep)
     # one first cause per left-out cut sample (studio.causes); the samples are those of the moves as solved
@@ -1432,8 +3028,14 @@ def _left_out_causes(robot, backend, work, F, yaw0, spins, rmoves, e_deg, drop, 
     tw = None
     if posture is not None and "e1_min" in posture and "e1_max" in posture:
         tw = (float(posture["e1_min"]), float(posture["e1_max"]))
-    got = causes.first_causes(robot, backend, work, F, yaw0, spins, rmoves, e_deg, drop, branches=br,
-                              table_window=tw, max_step_deg=max_step_deg)
+    from . import reuse as _reuse      # W4b: the cause attribution through the store, keyed on its exact inputs
+    got = _reuse.stage(
+        "first_causes", lambda: _reuse.stage_key(
+            "first_causes", robot, [backend], [np.asarray(work, float), np.asarray(F, float), float(yaw0),
+                                               list(spins), np.asarray(e_deg, float), [int(k) for k in drop], br, tw,
+                                               float(max_step_deg)], moves=rmoves),
+        lambda: causes.first_causes(robot, backend, work, F, yaw0, spins, rmoves, e_deg, drop, branches=br,
+                                    table_window=tw, max_step_deg=max_step_deg))
     if at_out is not None:
         # where each left-out cut sample is (tool tip, part frame, mm) and its cause, for the step report
         # (studio.program: the roughing record; tools/rough_close.py names the cause of the area it then skips)
@@ -1649,8 +3251,9 @@ class CutterGuard:
         self._placed_yaw = None   # the table angle place_part last set (a part that is a fixed obstacle)
 
     def __getattr__(self, name):
+        if name.startswith("in_collision"):       # a batch check the guard lacks would skip its own checks (O96)
+            raise AttributeError(name)
         return getattr(self.inner, name)
-
     @property
     def checks_collision(self):
         return True
@@ -1659,17 +3262,125 @@ class CutterGuard:
         """The inner backend's place_part, and the angle is remembered: a check without an angle (in_collision(q))
         turns the part where the cell has it, not to the step's angle (2026-11-17: linkplan places a fixed-table
         part per sample and asks in_collision(q))."""
-        self._placed_yaw = float(yaw)
         f = getattr(self.inner, "place_part", None)
         if f is not None:
-            f(work, yaw)
+            f(work, yaw)                     # positioner fix 12: remembered only once the inner backend placed it
+        self._placed_yaw = float(yaw)
 
     def _angle_now(self) -> float:
-        """The table angle the cell holds now: the table joint's (table_axis) or the last place_part's, else the
-        step's."""
-        if getattr(self.inner, "table_axis", False) and getattr(self.inner, "e1", None) is not None:
+        """The table angle the cell holds now: the table joint's or the last place_part's, else the step's. Positioner
+        fix 11: the inner cell's axes decide (planner.ext_axes), never a cached flag; on a two-axis positioner the
+        guard's angle is the held E2 (e12[1], see _axis_rows)."""
+        from .planner import ext_axes
+        ne = ext_axes(self.inner)[0]
+        if ne == 1 and getattr(self.inner, "e1", None) is not None:
             return float(self.inner.e1)
-        return self.yaw0 if self._placed_yaw is None else self._placed_yaw
+        if ne == 2 and getattr(self.inner, "e12", None) is not None:
+            return float(self.inner.e12[1])
+        # positioner fix 12: read from the guard itself (a guard made without __init__ never borrows the inner's)
+        placed, yaw0 = vars(self).get("_placed_yaw"), vars(self).get("yaw0")
+        if placed is not None:
+            return placed
+        if yaw0 is None:
+            raise ValueError("the guard holds no step angle (yaw0): it was made without __init__")
+        return yaw0
+
+    tilt = None    # E1 (rad) the guard's frames hold on a two-axis positioner; None = the pair the inner backend holds
+
+    def _held_pair(self):
+        """(the (E1, E2) pair the inner backend holds, None) or (None, reason) (positioner.real_check)."""
+        from .. import positioner as pz
+        e12 = getattr(self.inner, "e12", None)
+        if e12 is None:
+            return None, "the inner backend holds no (E1, E2) pair (e12)"
+        return pz.real_check(e12, "the held E1/E2 pair (e12)", (2,))
+
+    def _tilt_ref(self):
+        """(the E1 the guard's frames hold, None) or (None, reason). Positioner fix 12: `tilt` checked with
+        positioner.real_check (NaN, inf, a bool refused, never cast); None = the inner's held E1."""
+        from .. import positioner as pz
+        if self.tilt is not None:
+            t, why = pz.real_check(self.tilt, "the guard's tilt", ())
+            return (None, why) if why else (float(t), None)
+        a, why = self._held_pair()
+        return (None, why) if why else (float(a[0]), None)
+
+    def _held_angle(self):
+        """(the guard's angle when no axis value is given, None) or (None, reason). Positioner fix 12: on a two-axis
+        positioner the held E2, and the held E1 must be the tilt the guard's frames hold (else refused); otherwise
+        _angle_now(). Positioner fix 13: refused flags of the inner (ext_axes) refuse; on one axis the held e1 is
+        checked with positioner.real_check (a bool, NaN or inf refused, never cast)."""
+        from .. import positioner as pz
+        from .planner import ext_axes
+        ne, why = ext_axes(self.inner)
+        if why:
+            return None, why
+        if ne == 1 and getattr(self.inner, "e1", None) is not None:
+            a, why = pz.real_check(self.inner.e1, "the held table angle (e1)", ())
+            return (None, why) if why else (float(a), None)
+        ev = getattr(getattr(self.inner, "cell", None), "ext_values", None) if ne == 1 else None
+        if ev is not None:      # positioner fix 14: a backend with no e1 (TesseractBackend): its cell's held value
+            a, why = pz.real_check(ev, "the held table angle (cell ext_values)")
+            if why or a.size != 1:
+                return None, why or "the cell holds {} values on a one-axis table, not one angle".format(a.size)
+        if ne != 2:
+            return self._angle_now(), None
+        a, why = self._held_pair()
+        if why:
+            return None, why
+        ref, why = self._tilt_ref()
+        if why:
+            return None, why
+        if float(a[0]) != ref:
+            return None, "the held E1 {!r} is not the tilt {!r} the guard's frames hold: refused".format(float(a[0]), ref)
+        return float(a[1]), None
+
+    def _axis_rows(self, E, n: int):
+        """(the axis values per row as given, the guard's own angle per row (n,), None) or (None, None, reason).
+        Positioner fix 11: on an inner cell with one table axis or none, one angle or n angles (as before, but checked
+        with positioner.real_check, never cast). On a two-axis positioner (planner.ext_axes of the inner) one (E1, E2)
+        pair or (n, 2) pairs: the guard models the part turning about the work frame's z, which is E2 while E1 stays at
+        the tilt the guard's frames hold (`tilt`, else the inner's held e12[0]); a pair with another E1 is refused,
+        the guard cannot follow a tilting part."""
+        from .. import positioner as pz
+        from .planner import ext_axes
+        a, why = pz.real_check(E, "the axis values")
+        if why:
+            return None, None, why
+        ne, why = ext_axes(self.inner)                  # positioner fix 13: refused flags refuse, never one axis
+        if why:
+            return None, None, why
+        if ne == 2:
+            # positioner fix 12: on a two-axis positioner only (E1, E2) pairs (a single angle is not its pose), and E1
+            # must equal the tilt exactly (no tolerance: symmetric, no rounding edge; the guard's frames hold that E1)
+            if a.ndim not in (1, 2) or a.shape[-1] != 2:
+                return None, None, "the axis values have shape {}: a two-axis positioner takes (E1, E2) pairs".format(
+                    a.shape)
+            rows = np.tile(a, (n, 1)) if a.shape == (2,) else a
+            if rows.shape != (n, 2):
+                return None, None, "the (E1, E2) rows have shape {}, not ({}, 2)".format(a.shape, n)
+            ref, why = self._tilt_ref()
+            if why:
+                return None, None, "an (E1, E2) pair, but no E1 the guard's frames hold: " + why
+            if np.any(rows[:, 0] != ref):
+                return None, None, "E1 {} is not the tilt {!r} the guard's frames hold: the guard cannot follow a " \
+                                   "tilting part, refused".format(rows[:, 0].tolist(), ref)
+            return rows, rows[:, 1].copy(), None
+        try:
+            rows = np.broadcast_to(a, (n,))
+        except ValueError:
+            return None, None, "the axis values have shape {}, not one angle or {} angles".format(a.shape, n)
+        return rows, np.array(rows, float), None
+
+    def _guard_angle(self, e):
+        """(the guard's own angle of one axis value (an angle, or an (E1, E2) pair: _axis_rows), None) or (None,
+        reason)."""
+        rows, ang, why = self._axis_rows(e, 1)
+        return (None, why) if why else (float(ang[0]), None)
+
+    def _refuse(self, why: str, n: Optional[int] = None):
+        from .planner import _axes_refused
+        return _axes_refused(self.inner, why, n)
 
     def _base(self):
         c, s = math.cos(self.yaw0), math.sin(self.yaw0)
@@ -1729,11 +3440,12 @@ class CutterGuard:
         p = np.einsum("nji,nj->ni", Mr, P[:, :3, 3])
         return p * 1000.0, -R[:, :, 2]
 
-    def _moves_hit(self, poses_at, m: int) -> np.ndarray:
+    def _moves_hit(self, poses_at, m: int, hits_fn=None) -> np.ndarray:
         """True per motion j < m where the cutter meets the part anywhere on it. poses_at(j, t) -> (tips mm, axes) in
         the part frame for motion indices j and parameters t in [0, 1]. Each motion is sampled until no two
         neighbouring samples are more than SWEPT_MM apart (tip) or SWEPT_DEG (axis); a motion that would need more
         than SWEPT_MAX samples is answered as a contact (never assumed free)."""
+        hits_fn = self._hits_at if hits_fn is None else hits_fn
         out = np.zeros(m, bool)
         if m == 0:
             return out
@@ -1755,7 +3467,8 @@ class CutterGuard:
             if not len(idx):
                 break
             cnt = n[idx] + 1
-            jj = np.repeat(idx, cnt)
+            pos = np.repeat(np.arange(len(idx)), cnt)
+            jj = idx[pos]
             off = np.repeat(np.cumsum(cnt) - cnt, cnt)
             t = (np.arange(int(cnt.sum())) - off) / np.repeat(n[idx], cnt)
             tips, axes = poses_at(jj, t)
@@ -1765,15 +3478,17 @@ class CutterGuard:
             need = np.zeros(m)
             np.maximum.at(need, jj[1:][same], np.maximum(gap[same] / self.SWEPT_MM, ang[same] / self.SWEPT_DEG))
             fine = need[idx] <= 1.0 + 1e-9
+            if fine.any():
+                # sampled finely enough: check and retire the converged motions at once
+                keep = fine[pos]
+                tk, ak, jk = tips[keep], axes[keep], jj[keep]
+                hit = np.zeros(len(jk), bool)
+                for a in range(0, len(jk), 50000):
+                    hit[a:a + 50000] = hits_fn(tk[a:a + 50000], ak[a:a + 50000])
+                np.logical_or.at(out, jk, hit)
+                live[idx[fine]] = False
             if fine.all():
-                # sampled finely enough: the cutter at every sample (in chunks: the sphere arrays are large)
-                hit = np.zeros(len(jj), bool)
-                for a in range(0, len(jj), 50000):
-                    hit[a:a + 50000] = self._hits_at(tips[a:a + 50000], axes[a:a + 50000])
-                np.logical_or.at(out, jj, hit)
-                live[idx] = False
                 break
-            # the coarse ones again with more samples (the fine ones keep theirs: they are checked in a later round)
             grow = idx[~fine]
             n[grow] = np.maximum(n[grow] + 1, np.ceil(n[grow] * need[grow] * 1.05)).astype(np.int64)
         if live.any():
@@ -2100,30 +3815,100 @@ class CutterGuard:
         return out
 
     def in_collision(self, q, e1=None) -> bool:
-        # no angle given: the part where the cell holds it (the table joint's angle, or where place_part put it)
-        if self.hits([q], [self._angle_now() if e1 is None else e1])[0]:
+        # no angle given: the part where the cell holds it (the table joint's angle, or where place_part put it);
+        # an (E1, E2) pair on a two-axis positioner: the guard's angle is E2 (_axis_rows), the inner gets the pair
+        ang, why = self._held_angle() if e1 is None else self._guard_angle(e1)
+        if why:
+            return self._refuse(why)
+        if self.hits([q], [ang])[0]:
             return True
         from .planner import collides
         return collides(self.inner, q, e1)
 
+    def in_collision_many(self, Q, e1=None, certify: bool = True) -> np.ndarray:
+        from .planner import collides_many
+        Q = np.asarray(Q, float).reshape(-1, self.robot.dof)
+        if e1 is None:
+            a0, why = self._held_angle()
+            if why:
+                return self._refuse(why, len(Q))
+            rows, E = None, np.full(len(Q), a0)
+        else:
+            rows, E, why = self._axis_rows(e1, len(Q))
+            if why:
+                return self._refuse(why, len(Q))
+        out = np.array(self.hits(Q, E), bool)
+        rest = np.nonzero(~out)[0]
+        if len(rest):
+            out[rest] = collides_many(self.inner, Q[rest], None if rows is None else np.asarray(rows)[rest])
+        return out
     def extra_swept(self, qa, qb, ea=None, eb=None) -> bool:
         """The cutter on the joint motion qa -> qb (table ea -> eb, linear), sampled at <= SWEPT_MM of tip travel and
         <= SWEPT_DEG of axis turn in the part frame (the table's turn included). Until 2026-11-17 this took at most
         60 samples, coarser than 1 mm on long motions."""
-        ea = self._angle_now() if ea is None else float(ea)
-        eb = ea if eb is None else float(eb)
-        if bool(self.joint_moves_hit([qa], [qb], [ea], [eb])[0]):
+        ab, why = self._swept_angles(ea, eb)
+        if why:
+            return self._refuse(why)
+        if bool(self.joint_moves_hit([qa], [qb], [ab[0]], [ab[1]])[0]):
             return True
         f = getattr(self.inner, "extra_swept", None)      # e.g. studio.stock_guard.StockGuard: the stone present
+        # positioner fix 12: the inner guard gets the axis values as given ((E1, E2) pairs stay pairs)
         return bool(f(qa, qb, ea, eb)) if f is not None else False
 
-    def in_collision_swept(self, qa, qb, ea=None, eb=None) -> bool:
-        ea_ = self._angle_now() if ea is None else float(ea)
-        eb_ = ea_ if eb is None else float(eb)
-        if bool(self.joint_moves_hit([qa], [qb], [ea_], [eb_])[0]):      # the cutter; the inner backend's own below
-            return True
-        return bool(self.inner.in_collision_swept(qa, qb, ea, eb))
+    def _swept_angles(self, ea, eb):
+        """((the guard's angle at the start, at the end), None) of a motion's axis values (None = the angle held; eb None
+        = the start's), or (None, reason) (_axis_rows: an (E1, E2) pair gives E2 at the guard's tilt)."""
+        a, why = self._held_angle() if ea is None else self._guard_angle(ea)
+        b, why_b = (a, None) if eb is None else self._guard_angle(eb)
+        return (None, why or why_b) if (why or why_b) else ((a, b), None)
 
+    def _swept_rows(self, EA, EB, n):
+        """(rows a, rows b, guard angles a, guard angles b, None) of a batch's axis values, or (..., reason)."""
+        if EA is None:
+            a0, why = self._held_angle()
+            ra, ea = None, (None if why else np.full(n, a0))
+        else:
+            ra, ea, why = self._axis_rows(EA, n)
+        if why:
+            return None, None, None, None, why
+        if EB is None:
+            return ra, None, ea, ea, None
+        rb, eb, why = self._axis_rows(EB, n)
+        return ra, rb, ea, eb, why
+
+    def in_collision_swept(self, qa, qb, ea=None, eb=None) -> bool:
+        ab, why = self._swept_angles(ea, eb)
+        if why:
+            return self._refuse(why)
+        if bool(self.joint_moves_hit([qa], [qb], [ab[0]], [ab[1]])[0]):      # the cutter; the inner backend's own below
+            return True
+        from .planner import collides_swept
+        return collides_swept(self.inner, qa, qb, ea, eb)
+
+    def in_collision_swept_many(self, A, B, EA=None, EB=None) -> np.ndarray:
+        """in_collision_swept of every segment A[k] -> B[k]: the guard's own checks on all, the inner batch check
+        only on the segments the guard passed (same verdicts as row by row). EA / EB: angles, or (E1, E2) pairs on a
+        two-axis positioner (_axis_rows); the inner backend gets them as given."""
+        A = np.asarray(A, float).reshape(-1, self.robot.dof)
+        B = np.asarray(B, float).reshape(-1, self.robot.dof)
+        n = len(A)
+        out = np.zeros(n, bool)
+        if not n:
+            return out
+        ra, rb, ea, eb, why = self._swept_rows(EA, EB, n)
+        if why:
+            return self._refuse(why, n)
+        out[:] = np.asarray(self.joint_moves_hit(A, B, ea, eb), bool)
+        rest = np.nonzero(~out)[0]
+        if len(rest):
+            many = getattr(self.inner, "in_collision_swept_many", None)
+            if many is not None and EA is None and EB is None:
+                out[rest] = np.asarray(many(A[rest], B[rest]), bool)
+            else:
+                from .planner import collides_swept
+                out[rest] = [collides_swept(
+                    self.inner, A[k], B[k], None if ra is None else ra[k], None if rb is None else rb[k]) for k in rest]
+        return out
 
 def link_guard(backend, robot, work, F, yaw0: float) -> Optional["CutterGuard"]:
     """The CutterGuard of the statue step generated last (its part model and cutter), around `backend`; None
@@ -2535,10 +4320,12 @@ def fix_link_ends(robot, guard, work, F, yaw0, moves, qs, oks, spins, e_deg, lim
             base = guard._base()
             base_i = np.linalg.inv(base)
             tried = 0
+            tr_ = _dec.Trial("reach.end_repair")
             for d in dists:
                 T = Tc.copy()
                 T[:3, 3] = Tc[:3, 3] - Tc[:3, 2] * (d / 1000.0)
                 for rung, value, cands in RP.end_levels(T, off_m, repair, ball):
+                    tr_.next("{}@{:g}:{:g}".format(rung, d, value))     # rung@lift:size, one label per arm
                     passing = []
                     for X, de in cands:
                         tried += 1
@@ -2582,7 +4369,9 @@ def fix_link_ends(robot, guard, work, F, yaw0, moves, qs, oks, spins, e_deg, lim
                             "tip": [round(float(v), 2) for v in tip], "joint_limit_margin": round(lm, 4),
                             "wrist_sin_q5": round(w, 4), "candidates": tried,
                             "joint_step_deg": round(math.degrees(float(np.max(np.abs(qq - qc)))), 2)})
+                        tr_.finish(True)
                         return
+            tr_.finish(False)
         e_deg[k] = e_keep
         rep["ends_unfixed"] += 1
 
@@ -2691,6 +4480,11 @@ def check_link_moves(guard, kinds, qs, oks, e_rad, poses, cell=None, table_e1: b
         if X:
             h = collides_many(cell, np.asarray(X, float), np.asarray(Xe, float) if table_e1 else None)
             np.logical_or.at(cellhit, np.asarray(rows), np.asarray(h, bool))
+        # the motion between the samples too (the continuous check, with the table angles when E1; fail closed without
+        # one). Until 2026-12-06 the tilted and E1 statue steps ran the discrete samples only
+        # (handoffs/tool_upright_fix4_audit.md, focus 2)
+        from .program import _swept_pairs
+        cellhit |= _swept_pairs(cell, Q[a], Q[b], E[a] if table_e1 else None, E[b] if table_e1 else None, True)
     bad = jump | line | joint | cellhit
     rep.update(jump=int(jump.sum()), cutter_line=int(line.sum()), cutter_joint=int(joint.sum()),
                cell=int(cellhit.sum()))
@@ -2726,10 +4520,11 @@ def check_plain_moves(backend, kinds, qs, oks, e_rad, cut=CUT_KINDS, step_deg: f
     held = [j for j in range(1, n) if kinds[j] not in cut and kinds[j - 1] in cut and oks[j - 1] and not oks[j]]
     Q, E = np.asarray(qs, float).reshape(n, -1), np.asarray(e_rad, float).reshape(n)
     lim = math.radians(step_deg)
-    X, Ex, own = [], [], []
+    X, Ex, own, js = [], [], [], []
     for j in range(1, n):
         if kinds[j] in cut or not (oks[j] and oks[j - 1]):
             continue
+        js.append(j)
         jump = max(float(np.max(np.abs(Q[j] - Q[j - 1]))), abs(float(E[j] - E[j - 1])))
         if jump <= lim + 1e-9:
             continue
@@ -2737,11 +4532,22 @@ def check_plain_moves(backend, kinds, qs, oks, e_rad, cut=CUT_KINDS, step_deg: f
         X.append(Q[j - 1][None] + (Q[j] - Q[j - 1])[None] * ts[:, None])
         Ex.append(E[j - 1] + (E[j] - E[j - 1]) * ts)
         own.append(np.full(len(ts), j))
-    if not X:
+    bad = set()
+    if X:
+        own = np.concatenate(own)
+        hit = np.asarray(collides_many(backend, np.concatenate(X), np.concatenate(Ex)), bool)
+        bad = {int(j) for j in own[hit]}
+    if js and backend is not None and getattr(backend, "checks_collision", False):
+        # every non-cutting motion between two samples on the continuous check, at its table angles (fail closed
+        # without one; until 2026-12-06 the samples only, handoffs/tool_upright_fix4_audit.md, focus 2)
+        from .program import _swept_pairs
+        ja = np.asarray(js)
+        tab = bool(getattr(backend, "table_axis", False))       # the angles as collides_many passes them
+        sw = _swept_pairs(backend, Q[ja - 1], Q[ja], E[ja - 1] if tab else None, E[ja] if tab else None, True)
+        bad |= {int(j) for j in ja[sw]}
+    if not bad:
         return 0, held
-    own = np.concatenate(own)
-    hit = np.asarray(collides_many(backend, np.concatenate(X), np.concatenate(Ex)), bool)
-    bad = sorted({int(j) for j in own[hit]})
+    bad = sorted(bad)
     exits = sorted(set(held) | {j for j in bad if kinds[j - 1] in cut})
     marks = [j for j in bad if kinds[j - 1] not in cut]
     for j in marks:
@@ -2806,7 +4612,9 @@ def shorten_exits(robot, backend, work, F, yaw0, moves, qs, oks, chosen, e_deg, 
             if L > 1e-9 and float(np.linalg.norm(np.cross(p1 - p0, ax))) <= 1e-6 * L and float((p1 - p0) @ ax) > 0:
                 q0 = np.asarray(qs[k], float)
                 e = float(e_deg[k])
+                tr_ = _dec.Trial("reach.exit_retreat")
                 for f in EXIT_RETREATS:
+                    tr_.next("f{:g}".format(f))
                     mv = (moves[s][0], p0 + (p1 - p0) * f, ax) + tuple(moves[s][3:])
                     T = _pose_of(mv, e, yaw0, Fr, wk, chosen[k])
                     qq, good = robot.solve_pose(T, q0)
@@ -2833,6 +4641,7 @@ def shorten_exits(robot, backend, work, F, yaw0, moves, qs, oks, chosen, e_deg, 
                     oks[s + 1] = False
                     done = True
                     break
+                tr_.finish(done)
         if not done:
             still.append(s)
     return still
@@ -2885,6 +4694,34 @@ def split_unfollowed(robot, backend, work, F, yaw0, moves, qs, oks, chosen, e_de
             p = np.array([p[0], p[1], floor_z])
         return p
 
+    from .causes import stone_guard as _sgf
+    sg_ = _sgf(backend) if backend is not None else None
+    cut_bad = set()
+    if sg_ is not None and n >= 2:
+        cand_k = [j for j in range(1, n)
+                  if iscut[j] and oks[j - 1] and oks[j]
+                  and float(np.max(np.abs(np.asarray(qs[j], float) - np.asarray(qs[j - 1], float)))) <= lim]
+        if cand_k:
+            pa = np.array([j - 1 for j in cand_k], int)
+            pb = np.array(cand_k, int)
+            Qa = np.asarray([qs[j] for j in pa], float)
+            Qb = np.asarray([qs[j] for j in pb], float)
+            Ea = np.radians(np.asarray([e_deg[j] for j in pa], float))
+            Eb = np.radians(np.asarray([e_deg[j] for j in pb], float))
+            Ta = np.asarray([_pose_of(moves[j], e_deg[j], yaw0, Fr, wk, chosen[j]) for j in pa], float)
+            Tb = np.asarray([_pose_of(moves[j], e_deg[j], yaw0, Fr, wk, chosen[j]) for j in pb], float)
+            hb = sg_.cut_moves_hit(Qa, Qb, Ea, Eb, Ta, Tb, endpoints_checked=True)
+            cut_bad = {cand_k[r] for r in np.nonzero(hb)[0]}
+
+    def cut_seg_bad(ma, qa, spa, ea_d, mb, qb, spb, eb_d) -> bool:
+        if sg_ is None:
+            return False
+        Ta = _pose_of(ma, ea_d, yaw0, Fr, wk, spa)
+        Tb = _pose_of(mb, eb_d, yaw0, Fr, wk, spb)
+        return bool(sg_.cut_moves_hit(
+            [qa], [qb], [math.radians(float(ea_d))], [math.radians(float(eb_d))], [Ta], [Tb],
+            endpoints_checked=True)[0])
+
     def subdivide(a, m, qk, spin_k, ek, max_pieces=16):
         """Cut samples on the straight line from the cut a to the cut m, each solved from the one before, every
         joint step under lim (0.8 lim aimed) and on the line; None when the line cannot be followed so."""
@@ -2910,6 +4747,16 @@ def split_unfollowed(robot, backend, work, F, yaw0, moves, qs, oks, chosen, e_de
             qc = qj
         if float(np.max(np.abs(np.asarray(qk) - qc))) >= lim:
             return None
+        if sg_ is not None:
+            chain = [a] + got + [[m, np.asarray(qk, float), True, float(spin_k), float(ek)]]
+            Qa = np.asarray([c[1] for c in chain[:-1]], float)
+            Qb = np.asarray([c[1] for c in chain[1:]], float)
+            Ea = np.radians(np.asarray([c[4] for c in chain[:-1]], float))
+            Eb = np.radians(np.asarray([c[4] for c in chain[1:]], float))
+            Ta = np.asarray([_pose_of(c[0], c[4], yaw0, Fr, wk, c[3]) for c in chain[:-1]], float)
+            Tb = np.asarray([_pose_of(c[0], c[4], yaw0, Fr, wk, c[3]) for c in chain[1:]], float)
+            if sg_.cut_moves_hit(Qa, Qb, Ea, Eb, Ta, Tb, endpoints_checked=True).any():
+                return None
         return got
 
     lo_guard: Dict[str, object] = {}
@@ -2946,7 +4793,7 @@ def split_unfollowed(robot, backend, work, F, yaw0, moves, qs, oks, chosen, e_de
             if oks[k]:
                 ent_m = ("rapid", lifted_point(m, entry), np.asarray(m[2], float), attrs(e_deg[k]))
                 qe = solve_near(ent_m, e_deg[k], chosen[k], qs[k])
-                if qe is not None:
+                if qe is not None and not cut_seg_bad(ent_m, qe, chosen[k], e_deg[k], m, qs[k], chosen[k], e_deg[k]):
                     app_m = ("rapid", lifted_point(m, clearance), np.asarray(m[2], float), attrs(e_deg[k]))
                     qa = solve_near(app_m, e_deg[k], chosen[k], qe)
                     out.append([app_m, qe if qa is None else qa, False, chosen[k], float(e_deg[k])])
@@ -2962,7 +4809,15 @@ def split_unfollowed(robot, backend, work, F, yaw0, moves, qs, oks, chosen, e_de
             k += 1
             continue
         jump = bool(out) and float(np.max(np.abs(np.asarray(qs[k]) - out[-1][1]))) > lim
-        if oks[k] and not jump:
+        seg_bad = False
+        if oks[k] and not jump and out and sg_ is not None:
+            prev = out[-1]
+            if k > 0 and prev[0] is moves[k - 1] and np.array_equal(prev[1], qs[k - 1]) and \
+                    float(prev[4]) == float(e_deg[k - 1]):
+                seg_bad = k in cut_bad
+            else:
+                seg_bad = cut_seg_bad(prev[0], prev[1], prev[3], prev[4], m, qs[k], chosen[k], e_deg[k])
+        if oks[k] and not jump and not seg_bad:
             out.append([m, qs[k], True, chosen[k], float(e_deg[k]), k])
             k += 1
             continue
@@ -2979,7 +4834,7 @@ def split_unfollowed(robot, backend, work, F, yaw0, moves, qs, oks, chosen, e_de
         if oks[k] and jump and not last_cut and out:
             # the entry before this cut was solved in another configuration: solve it again from the cut
             qe = solve_near(out[-1][0], out[-1][4], chosen[k], qs[k])
-            if qe is not None:
+            if qe is not None and not cut_seg_bad(out[-1][0], qe, chosen[k], out[-1][4], m, qs[k], chosen[k], e_deg[k]):
                 out[-1][1], out[-1][2], out[-1][3] = qe, True, chosen[k]
                 if len(out) > 1 and out[-2][0][0] not in CUT_KINDS:
                     out[-2][2] = False                 # the link up to the entry is planned again
@@ -2994,7 +4849,7 @@ def split_unfollowed(robot, backend, work, F, yaw0, moves, qs, oks, chosen, e_de
             if lo is not None:
                 lm = ("feed", lo, np.asarray(a[0][2], float), attrs(a[4]))
                 ql = solve_near(lm, a[4], a[3], a[1])
-                if ql is not None:
+                if ql is not None and not cut_seg_bad(a[0], a[1], a[3], a[4], lm, ql, a[3], a[4]):
                     out.append([lm, ql, True, a[3], a[4]])
                     rep["reach_lead_outs"] += 1
                     a = out[-1]

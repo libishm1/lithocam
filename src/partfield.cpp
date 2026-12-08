@@ -87,6 +87,215 @@ void edt_line(const float* f, std::size_t stride, int n, float* d, std::size_t d
 
 }  // namespace
 
+void edt_sq_3d(float* data, std::size_t nx, std::size_t ny, std::size_t nz, int threads) {
+    const std::size_t nxy = nx * ny;
+    if (nx * ny * nz == 0) return;
+    // x (fastest axis), then y, then z; lines in parallel, each by edt_line
+    detail::parallel_blocks(ny * nz, threads, [&](std::size_t b, std::size_t e, int) {
+        std::vector<int> v(nx + 1);
+        std::vector<double> z(nx + 2), fv(nx);
+        std::vector<float> out(nx);
+        for (std::size_t L = b; L < e; ++L) {
+            float* row = data + L * nx;
+            edt_line(row, 1, static_cast<int>(nx), out.data(), 1, v, z, fv);
+            std::copy(out.begin(), out.end(), row);
+        }
+    });
+    detail::parallel_blocks(nx * nz, threads, [&](std::size_t b, std::size_t e, int) {
+        std::vector<int> v(ny + 1);
+        std::vector<double> z(ny + 2), fv(ny);
+        std::vector<float> out(ny);
+        for (std::size_t L = b; L < e; ++L) {
+            const std::size_t k = L / nx, i = L % nx;
+            float* col = data + k * nxy + i;
+            edt_line(col, nx, static_cast<int>(ny), out.data(), 1, v, z, fv);
+            for (std::size_t j = 0; j < ny; ++j) col[j * nx] = out[j];
+        }
+    });
+    detail::parallel_blocks(nxy, threads, [&](std::size_t b, std::size_t e, int) {
+        std::vector<int> v(nz + 1);
+        std::vector<double> z(nz + 2), fv(nz);
+        std::vector<float> out(nz);
+        for (std::size_t L = b; L < e; ++L) {
+            float* col = data + L;
+            edt_line(col, nxy, static_cast<int>(nz), out.data(), 1, v, z, fv);
+            for (std::size_t k = 0; k < nz; ++k) col[k * nxy] = out[k];
+        }
+    });
+}
+
+void stone_grid_bound(const double* P, std::size_t n, const float* g, const std::uint8_t* hot,
+                      const std::int64_t shape[3], const double og[3], double cell, double h, double* out,
+                      std::uint8_t* inside, int threads) {
+    const std::int64_t n0 = shape[0], n1 = shape[1], n2 = shape[2];
+    const std::size_t sy = static_cast<std::size_t>(n1 * n2), sz = static_cast<std::size_t>(n2);
+    const std::size_t hy = static_cast<std::size_t>((n1 - 1) * (n2 - 1)), hz = static_cast<std::size_t>(n2 - 1);
+    const double lim[3] = {double(n0 - 1), double(n1 - 1), double(n2 - 1)};
+    detail::parallel_blocks(n, threads, [&](std::size_t b, std::size_t e, int) {
+        for (std::size_t k = b; k < e; ++k) {
+            const double* p = P + 3 * k;
+            double u[3], t[3];
+            std::int64_t i[3];
+            bool in = true;
+            for (int d = 0; d < 3; ++d) {
+                u[d] = (p[d] - og[d]) / cell;                                   // (P - og) / cell
+                const double fl = std::isfinite(u[d]) ? std::floor(u[d]) : -1.0;
+                // numpy: i0 = int64(fl), inside = 0 <= i0 < shape - 1 (fl is a whole number, so the same test)
+                if (!(fl >= 0.0 && fl < lim[d])) {
+                    in = false;
+                    break;
+                }
+                i[d] = static_cast<std::int64_t>(fl);
+            }
+            inside[k] = in ? 1 : 0;
+            if (!in) {
+                out[k] = 0.0;
+                continue;
+            }
+            for (int d = 0; d < 3; ++d) t[d] = u[d] - static_cast<double>(i[d]);
+            const double tx = t[0], ty = t[1], tz = t[2];
+            const std::size_t c = static_cast<std::size_t>(i[0]) * sy + static_cast<std::size_t>(i[1]) * sz +
+                                  static_cast<std::size_t>(i[2]);
+            const double mx = 1.0 - tx, my = 1.0 - ty, mz = 1.0 - tz;
+            const double c00 = double(g[c]) * mx + double(g[c + sy]) * tx;
+            const double c01 = double(g[c + 1]) * mx + double(g[c + sy + 1]) * tx;
+            const double c10 = double(g[c + sz]) * mx + double(g[c + sy + sz]) * tx;
+            const double c11 = double(g[c + sz + 1]) * mx + double(g[c + sy + sz + 1]) * tx;
+            const double v = (c00 * my + c10 * ty) * mz + (c01 * my + c11 * ty) * tz;
+            const double s = (t[0] * (1.0 - t[0]) + t[1] * (1.0 - t[1])) + t[2] * (1.0 - t[2]);   // numpy's order
+            const double err = cell * std::sqrt(s);
+            const std::size_t ch = static_cast<std::size_t>(i[0]) * hy + static_cast<std::size_t>(i[1]) * hz +
+                                   static_cast<std::size_t>(i[2]);
+            out[k] = hot[ch] ? -h : v - err;
+        }
+    });
+}
+
+namespace {
+
+// Distance from p to the solid finite cylinder (stock_guard._cyl_dist_rows; a bound for culling only).
+inline double cyl_dist(const double p[3], const double* tip, const double* a, double r, double t0, double t1) {
+    const double v0 = p[0] - tip[0], v1 = p[1] - tip[1], v2 = p[2] - tip[2];
+    const double t = v0 * a[0] + v1 * a[1] + v2 * a[2];
+    const double w0 = v0 - t * a[0], w1 = v1 - t * a[1], w2 = v2 - t * a[2];
+    const double dr = std::sqrt(w0 * w0 + w1 * w1 + w2 * w2) - r;
+    const double dt = std::max(t0 - t, t - t1);
+    if (std::isnan(dr) || std::isnan(dt)) return std::numeric_limits<double>::quiet_NaN();
+    if (dr <= 0 && dt <= 0) return std::max(dr, dt);
+    return std::hypot(std::max(dr, 0.0), std::max(dt, 0.0));
+}
+
+}  // namespace
+
+void cylinder_candidates(const CylinderGrid& G, std::size_t n, const double* tips, const double* axes, const double* r,
+                         const double* t0, const double* t1, const std::int64_t* box, double h, double eps,
+                         std::vector<std::int64_t>& count, std::vector<std::int32_t>& nodes, int threads) {
+    count.assign(n, 0);
+    nodes.clear();
+    const int nt = detail::thread_count(threads, n);
+    std::vector<std::vector<std::int32_t>> part(static_cast<std::size_t>(nt));
+    const std::int64_t b0 = G.b0, b1 = G.b1;
+    const double hd0 = (b0 - 1) / 2.0 * G.cell * kSqrt3, hd1 = (b1 - 1) / 2.0 * G.cell * kSqrt3;
+    const std::int64_t* m0 = G.m0;
+    const std::int64_t* m1 = G.m1;
+    detail::parallel_blocks(n, nt, [&](std::size_t b, std::size_t e, int w) {
+        std::vector<std::int32_t>& outv = part[static_cast<std::size_t>(w)];
+        std::vector<std::int64_t> B0, B1;     // block indices (linear) kept per level
+        std::vector<double> D0, D1, dn;
+        std::vector<std::int32_t> cand;
+        for (std::size_t j = b; j < e; ++j) {
+            const std::int64_t* lo = box + 6 * j;
+            const std::int64_t* hi = lo + 3;
+            if (hi[0] <= lo[0] || hi[1] <= lo[1] || hi[2] <= lo[2]) continue;
+            const double* tip = tips + 3 * j;
+            const double* a = axes + 3 * j;
+            double U = std::numeric_limits<double>::infinity();
+            bool nan = false;
+            auto level = [&](std::int64_t bs, double hd, const std::int64_t bx[3], std::vector<double>& D) {
+                const double c[3] = {G.origin[0] + (bx[0] * bs + (bs - 1) / 2.0) * G.cell,
+                                     G.origin[1] + (bx[1] * bs + (bs - 1) / 2.0) * G.cell,
+                                     G.origin[2] + (bx[2] * bs + (bs - 1) / 2.0) * G.cell};
+                const double d = cyl_dist(c, tip, a, r[j], t0[j], t1[j]);
+                if (std::isnan(d)) nan = true;
+                bool full = true;
+                for (int k = 0; k < 3; ++k)
+                    if (bx[k] * bs < lo[k] || std::min(bx[k] * bs + bs, G.shape[k]) > hi[k]) full = false;
+                if (full && d + hd < U) U = d + hd;
+                D.push_back(d);
+            };
+            auto keep = [&](double d, double hd) { return nan || !(d - hd > U + h + eps); };
+            // coarse blocks with stone in the box
+            B0.clear();
+            D0.clear();
+            std::int64_t q0[3], q1[3];
+            for (int k = 0; k < 3; ++k) {
+                q0[k] = lo[k] / b0;
+                q1[k] = (hi[k] - 1) / b0 + 1;
+            }
+            for (std::int64_t x = q0[0]; x < q1[0]; ++x)
+                for (std::int64_t y = q0[1]; y < q1[1]; ++y)
+                    for (std::int64_t z = q0[2]; z < q1[2]; ++z) {
+                        const std::int64_t L = (x * m0[1] + y) * m0[2] + z;
+                        if (!G.has0[L]) continue;
+                        const std::int64_t bx[3] = {x, y, z};
+                        B0.push_back(L);
+                        level(b0, hd0, bx, D0);
+                    }
+            if (B0.empty()) continue;
+            // their children (half the side) holding stone, of the coarse blocks kept
+            B1.clear();
+            D1.clear();
+            const std::int64_t f = b0 / b1;
+            for (std::size_t i = 0; i < B0.size(); ++i) {
+                if (!keep(D0[i], hd0)) continue;
+                const std::int64_t L = B0[i];
+                const std::int64_t X = L / (m0[1] * m0[2]), Y = (L / m0[2]) % m0[1], Z = L % m0[2];
+                for (std::int64_t dx = 0; dx < f; ++dx)
+                    for (std::int64_t dy = 0; dy < f; ++dy)
+                        for (std::int64_t dz = 0; dz < f; ++dz) {
+                            const std::int64_t bx[3] = {X * f + dx, Y * f + dy, Z * f + dz};
+                            const std::int64_t L1 = (bx[0] * m1[1] + bx[1]) * m1[2] + bx[2];
+                            if (!G.has1[L1]) continue;
+                            B1.push_back(L1);
+                            level(b1, hd1, bx, D1);
+                        }
+            }
+            // the stone nodes of the fine blocks kept, in the box, and their distances
+            cand.clear();
+            dn.clear();
+            double dmin = std::numeric_limits<double>::infinity();
+            for (std::size_t i = 0; i < B1.size(); ++i) {
+                if (!keep(D1[i], hd1)) continue;
+                const std::int64_t L1 = B1[i];
+                for (std::int64_t s = G.start[L1]; s < G.start[L1 + 1]; ++s) {
+                    const std::int32_t* g = G.nodes + 3 * s;
+                    if (g[0] < lo[0] || g[1] < lo[1] || g[2] < lo[2] || g[0] >= hi[0] || g[1] >= hi[1] ||
+                        g[2] >= hi[2])
+                        continue;
+                    const double p[3] = {G.origin[0] + g[0] * G.cell, G.origin[1] + g[1] * G.cell,
+                                         G.origin[2] + g[2] * G.cell};
+                    const double d = cyl_dist(p, tip, a, r[j], t0[j], t1[j]);
+                    if (std::isnan(d)) nan = true;
+                    else if (d < dmin) dmin = d;
+                    cand.insert(cand.end(), g, g + 3);
+                    dn.push_back(d);
+                }
+            }
+            // a node with d - h > dmin + eps is neither asked (d - h < dmin) nor the least one
+            std::int64_t c = 0;
+            for (std::size_t i = 0; i < dn.size(); ++i) {
+                if (!nan && dn[i] - h > dmin + eps) continue;
+                outv.insert(outv.end(), cand.begin() + 3 * i, cand.begin() + 3 * i + 3);
+                ++c;
+            }
+            count[j] = c;
+        }
+    });
+    std::size_t tot = 0;
+    for (const auto& p : part) tot += p.size();
+    nodes.reserve(tot);
+    for (const auto& p : part) nodes.insert(nodes.end(), p.begin(), p.end());
+}
 double PartField::error_bound() const { return kSqrt3 * cell + eps; }
 
 double PartField::lower_bound(const double* p) const {
@@ -254,39 +463,7 @@ PartField build_part_field(const double* verts, const std::int64_t* vert_off, co
     });
     for (auto c : marked_per) f.marked += c;
     // squared EDT along x, then y, then z (node units)
-    {
-        detail::parallel_blocks(ny * nz, threads, [&](std::size_t b, std::size_t e, int) {
-            std::vector<int> v(nx + 1);
-            std::vector<double> z(nx + 2), fv(nx);
-            std::vector<float> out(nx);
-            for (std::size_t L = b; L < e; ++L) {
-                float* row = f.dist.data() + L * nx;
-                edt_line(row, 1, static_cast<int>(nx), out.data(), 1, v, z, fv);
-                std::copy(out.begin(), out.end(), row);
-            }
-        });
-        detail::parallel_blocks(nx * nz, threads, [&](std::size_t b, std::size_t e, int) {
-            std::vector<int> v(ny + 1);
-            std::vector<double> z(ny + 2), fv(ny);
-            std::vector<float> out(ny);
-            for (std::size_t L = b; L < e; ++L) {
-                const std::size_t k = L / nx, i = L % nx;
-                float* col = f.dist.data() + k * nxy + i;
-                edt_line(col, nx, static_cast<int>(ny), out.data(), 1, v, z, fv);
-                for (std::size_t j = 0; j < ny; ++j) col[j * nx] = out[j];
-            }
-        });
-        detail::parallel_blocks(nxy, threads, [&](std::size_t b, std::size_t e, int) {
-            std::vector<int> v(nz + 1);
-            std::vector<double> z(nz + 2), fv(nz);
-            std::vector<float> out(nz);
-            for (std::size_t L = b; L < e; ++L) {
-                float* col = f.dist.data() + L;
-                edt_line(col, nxy, static_cast<int>(nz), out.data(), 1, v, z, fv);
-                for (std::size_t k = 0; k < nz; ++k) col[k * nxy] = out[k];
-            }
-        });
-    }
+    edt_sq_3d(f.dist.data(), nx, ny, nz, threads);
     // distances, rounded down to float
     detail::parallel_blocks(ntot, threads, [&](std::size_t b, std::size_t e, int) {
         for (std::size_t q = b; q < e; ++q) {

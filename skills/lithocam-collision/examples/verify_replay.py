@@ -24,6 +24,10 @@ PARAMS = {
 # five dressing measurements (docs/STATUE_MILLING.md, studio.cell_limits).
 EXAMPLE_CABLE = {"wrist": {"measured_deg": 270.0, "date": "EXAMPLE, not a measurement"},
                  "table": {"measured_deg": 360.0, "date": "EXAMPLE, not a measurement"}}
+# The body clearance per rigid body class (owner's ruling of 2026-12-05: without it nothing is posted for the
+# machine). EXAMPLE values: 0 mm = contact only, the gap the planner keeps when none is entered; enter the
+# least gaps of your cell (mm per class: shank, holder, spindle, arm).
+EXAMPLE_BODY_CLEARANCE = {"shank": 0.0, "holder": 0.0, "spindle": 0.0, "arm": 0.0}
 
 
 def _bootstrap():
@@ -78,6 +82,7 @@ def main():
     try:
         s = api.Session(P["ROBOT"], material="granite", tool_library=LIBRARY)
         s.set_cable_allowance(EXAMPLE_CABLE)            # EXAMPLE values, see EXAMPLE_CABLE
+        s.set_body_clearance(EXAMPLE_BODY_CLEARANCE)     # EXAMPLE values, see EXAMPLE_BODY_CLEARANCE
         if P["ROBOT"].startswith("kr"):
             s.set_generation(P["KUKA_GENERATION"], note="verify_replay PARAMS")
         if P["WORK_XYZ_M"] is not None:
@@ -87,13 +92,17 @@ def main():
         np.savez(out / "relief.npz", heights=np.clip(1.0 - (X ** 2 + Y ** 2), 0.0, None) * 8.0,
                  width_mm=np.float64(120.0), relief_mm=np.float64(8.0), base_mm=np.float64(20.0))
         s.load_part(str(out / "relief.npz"))
-        p = s.program("Main")
+        p = s.program("Program1")
         p.add("set_tool", tool=P["TOOL"])
         p.add("movej", joints=[math.degrees(v) for v in api.program.HOME[P["ROBOT"]]])
-        p.add("raster", tool=P["TOOL"], stepover=P["STEPOVER_MM"], feed=600.0, rpm=12000.0)
+        # the relief face only (the 120 mm panel): not down the slab's sides in the stock margin (a contact there)
+        p.add("raster", tool=P["TOOL"], stepover=P["STEPOVER_MM"], feed=600.0, rpm=12000.0, boundary="0,0,120,120")
 
         # 1. plan with collisions ON (the only plan that posts without an acknowledgement)
-        r = s.simulate("Main", collisions=True)
+        # EXAMPLE link limits, unwind data, safe height and approach (studio.link_limits; no default)
+        from lithocam.studio.link_limits import set_example_link_data
+        set_example_link_data(s.station)
+        r = s.simulate("Program1", collisions=True)
         print("1 plan:", r.summary())
         print("  collision path:", (r.collision or "none").split(";")[0][:120])
         for i in r.issues[:5]:
@@ -104,8 +113,8 @@ def main():
 
         # 2. post through the gate to a file; the read-back runs inside the gate
         ext = {"urscript": ".script", "krl": ".src", "rapid": ".mod"}[api.program.ROBOTS[P["ROBOT"]][2]]
-        prog_file = out / ("Main" + ext)
-        s.post("Main", path=str(prog_file))
+        prog_file = out / ("Program1" + ext)
+        s.post("Program1", path=str(prog_file), sim_only=True)
         rb = list(s.last_post.readback)
         print("2 post:", "; ".join(rb))
         if not rb or not all("PASS" in line for line in rb):
@@ -118,7 +127,7 @@ def main():
             raise SystemExit("FIX: the posted program replays with unreachable samples; post again from a fresh plan")
 
         # 4. save the solved plan and open it again (the studio replays it without planning)
-        res_path = s.save_result("Main")
+        res_path = s.save_result("Program1")
         loaded = s.open_result(res_path)
         print("4 result:", Path(res_path).name, "stale" if loaded.stale else "current")
         if loaded.stale:

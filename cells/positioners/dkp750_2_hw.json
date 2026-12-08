@@ -1,0 +1,352 @@
+{
+ "schema": "lithocam.positioner/1",
+ "id": "dkp750_2_hw",
+ "name": "KUKA DKP750-2 HW (two-axis tilt-turn positioner), simplified lithocam remodel",
+ "note": "Dimensions from KUKA public data, remodelled by lithocam: own boxes and cylinders, no KUKA CAD or mesh is shipped. Numbers measured once from the maker's STEP on the owner's PC (not in this repo) and checked against the data sheet; each number carries its source.",
+ "units": {
+  "length": "mm",
+  "angle": "deg",
+  "mass": "kg"
+ },
+ "frame": "base frame: origin on the floor under the turn axis (A2) at tilt 0; x, y as the STEP x, y (tilt axis along +x); z up. STEP z is shifted by +591.9 (STEP axis z = 0 is the tilt axis).",
+ "tilt_axis": {
+  "point": [
+   0.0,
+   0.0,
+   591.9
+  ],
+  "dir": [
+   1.0,
+   0.0,
+   0.0
+  ],
+  "source": "tilt axis height = loading height 850 (data sheet, Spez DKP-2 HW p31-39) - faceplate 258.1 above the tilt axis (STEP, plane z=258.1 with the tilt hub cylinders on z=0); the STEP lowest point is 595.8 below the tilt axis, 3.8 mm lower (feet), so the STEP alone gives 853.9"
+ },
+ "turn_axis": {
+  "point": [
+   0.0,
+   0.0,
+   0.0
+  ],
+  "dir": [
+   0.0,
+   0.0,
+   1.0
+  ],
+  "source": "in the tilt frame (origin on the tilt axis); the turn axis crosses the tilt axis (STEP: turn disc and shaft cylinders on x = 207, y = 0, tilt axis y = 0, z = 0)"
+ },
+ "faceplate": {
+  "offset_mm": 258.1,
+  "diameter_mm": 455.0,
+  "normal": [
+   0.0,
+   0.0,
+   1.0
+  ],
+  "source": "STEP solid turn plate: disc diameter 455 (cylinder radius 227.5), top face 258.1 above the tilt axis (data sheet loading height 850 mm)"
+ },
+ "hollow_shaft_mm": 60,
+ "loading_height_mm": 850.0,
+ "ranges_deg": {
+  "a1": [
+   -90.0,
+   90.0
+  ],
+  "a2": [
+   -210.0,
+   210.0
+  ],
+  "source": "A1 +/-90 (data sheet, tilt), A2 +/-210 with energy supply system (Spez DKP-2 HW; owner 2026-12-05: the lab's DKP750-2 HW has it fitted)"
+ },
+ "speeds_deg_s": {
+  "a1": 60.0,
+  "a2": 94.7,
+  "source": "turning times 90 deg A1 in 1.5 s, 180 deg A2 in 1.9 s (Spez DKP-2 HW); mean speed, not a controller limit"
+ },
+ "mass_kg": 357.7,
+ "bodies": [
+  {
+   "link": "base",
+   "name": "plinth",
+   "shape": "box",
+   "center": [
+    -172.5,
+    0.0,
+    96.0
+   ],
+   "size": [
+    855.0,
+    618.0,
+    192.0
+   ],
+   "source": "STEP vertices below tilt-axis z = -400: x -393..462, y +/-309 (shifted: x of turn axis 207 removed)"
+  },
+  {
+   "link": "base",
+   "name": "base_block",
+   "shape": "box",
+   "center": [
+    -290.0,
+    0.0,
+    217.0
+   ],
+   "size": [
+    620.0,
+    452.0,
+    50.0
+   ],
+   "source": "STEP vertices z -400..-350: x -393..227 (shifted -207: -600..20), y +/-226; top at -350 is 43 mm below the tilt arm's lowest sweep radius 306.5"
+  },
+  {
+   "link": "base",
+   "name": "hub_support",
+   "shape": "box",
+   "center": [
+    -486.0,
+    0.0,
+    303.9
+   ],
+   "size": [
+    228.0,
+    462.0,
+    224.0
+   ],
+   "source": "STEP vertices z -400..-176, x -393..-165, y +/-231: carries the hub; top 1.5 mm below the round hub's lowest point (-174.5)"
+  },
+  {
+   "link": "tilt",
+   "name": "tilt_hub",
+   "shape": "prism",
+   "axis": "x",
+   "polygon": [
+    [
+     174.5,
+     23.0
+    ],
+    [
+     162.6,
+     67.4
+    ],
+    [
+     139.6,
+     107.1
+    ],
+    [
+     107.1,
+     139.6
+    ],
+    [
+     67.4,
+     162.6
+    ],
+    [
+     23.0,
+     174.5
+    ],
+    [
+     -23.0,
+     174.5
+    ],
+    [
+     -67.4,
+     162.6
+    ],
+    [
+     -107.1,
+     139.6
+    ],
+    [
+     -139.6,
+     107.1
+    ],
+    [
+     -162.6,
+     67.4
+    ],
+    [
+     -174.5,
+     23.0
+    ],
+    [
+     -174.5,
+     -23.0
+    ],
+    [
+     -162.6,
+     -67.4
+    ],
+    [
+     -139.6,
+     -107.1
+    ],
+    [
+     -107.1,
+     -139.6
+    ],
+    [
+     -67.4,
+     -162.6
+    ],
+    [
+     -23.0,
+     -174.5
+    ],
+    [
+     23.0,
+     -174.5
+    ],
+    [
+     67.4,
+     -162.6
+    ],
+    [
+     107.1,
+     -139.6
+    ],
+    [
+     139.6,
+     -107.1
+    ],
+    [
+     162.6,
+     -67.4
+    ],
+    [
+     174.5,
+     -23.0
+    ]
+   ],
+   "x": [
+    -648.0,
+    -372.0
+   ],
+   "source": "STEP gear housing: vertices x -441..-165 lie on a circle of radius 174.5 about the tilt axis (hull radius 173.2..174.5); 24-gon circumscribed (shifted -207)"
+  },
+  {
+   "link": "tilt",
+   "name": "tilt_arm",
+   "shape": "prism",
+   "axis": "x",
+   "polygon": [
+    [
+     -212,
+     -164
+    ],
+    [
+     -211,
+     -180
+    ],
+    [
+     -55,
+     -195
+    ],
+    [
+     -37,
+     -195
+    ],
+    [
+     -14,
+     -195
+    ],
+    [
+     36,
+     -195
+    ],
+    [
+     55,
+     -195
+    ],
+    [
+     213,
+     -189
+    ],
+    [
+     213,
+     -186
+    ],
+    [
+     213,
+     -182
+    ],
+    [
+     212,
+     -164
+    ],
+    [
+     199,
+     14
+    ],
+    [
+     191,
+     59
+    ],
+    [
+     154,
+     205
+    ],
+    [
+     91,
+     220
+    ],
+    [
+     40,
+     221
+    ],
+    [
+     -27,
+     222
+    ],
+    [
+     -203,
+     221
+    ],
+    [
+     -213,
+     220
+    ],
+    [
+     -215,
+     211
+    ],
+    [
+     -220,
+     102
+    ],
+    [
+     -220,
+     99
+    ]
+   ],
+   "x": [
+    -372.0,
+    183.0
+   ],
+   "source": "convex hull (y, z about the tilt axis) of STEP vertices x -165..390, z -195..222, |y|<232 (the arm that carries the turn plate; flat bottom z=-195, corner radius 306.5)"
+  },
+  {
+   "link": "turn",
+   "name": "turn_plate",
+   "shape": "cylinder",
+   "center": [
+    0.0,
+    0.0,
+    233.0
+   ],
+   "diameter": 455.0,
+   "length": 50.0,
+   "source": "STEP turn plate: diameter 455, z 208..258.1 above the tilt axis"
+  }
+ ],
+ "load": {
+  "model": "DKP750-2 HW",
+  "see": "lithocam.loaddiagram"
+ },
+ "ranges_deg_no_energy": {
+  "a1": [
+   -90.0,
+   90.0
+  ],
+  "a2": null,
+  "source": "without the energy supply system A2 turns without end (owner 2026-12-05; modelled as +/-36000 deg = 100 turns); A1 as with"
+ }
+}

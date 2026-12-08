@@ -23,11 +23,15 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from .. import post
+from ..realnum import real_array
 
 KINDS = ("print_gcode", "print_planar", "print_spiral", "print_nonplanar")
 MATERIALS = ("plastic", "clay", "earth_cob", "concrete")
-# rated payloads by the robot model name (kg)
-PAYLOAD_KG = {"ur10e": 12.5, "kr120": 120.0, "irb6700": 200.0}
+# rated payloads by the robot model name (kg). UR20 and UR30: "Maximum Payload" of the UR20-1750 and UR30-1300
+# Technical Data Sheets (updated November 2026, page 1; the 25 / 35 kg values need the manual's boundary conditions
+# and are not used), https://www.universal-robots.com/manuals/EN/DataSheets/UR20-1750_techsheet_pdf_online/
+# UR20-1750_techsheet_en.pdf and .../UR30-1300_techsheet_pdf_online/UR30-1300_techsheet_en.pdf
+PAYLOAD_KG = {"ur10e": 12.5, "kr120": 120.0, "irb6700": 200.0, "ur20": 20.0, "ur30": 30.0}
 # nozzle bore of the printing end effectors in studio/spindles.py (example sizes)
 WRIST_MIN_DEG = 15.0                 # tilted nozzle: the least wrist angle from its singularity (|q5|)
 WRIST_MIN = math.sin(math.radians(WRIST_MIN_DEG))
@@ -252,11 +256,13 @@ def _gcode_job(p, b, speed, step, msgs, i):
     return job, summ
 
 
-def run(i, st, p, station, robot, backend, q, add, recs, msgs, errors, proc, part, ops_log):
-    """Expand one print step (called from program.expand). Returns the joints at the end."""
+def run(i, st, p, station, robot, backend, q, add, recs, msgs, errors, proc, part, ops_log, motion_hits=None):
+    """Expand one print step (called from program.expand). Returns the joints at the end. `motion_hits(Q)`: the
+    expansion's collision check of a motion (samples, the motion between them, the guards), bool per sample."""
     if st.kind == "print_trim":           # green-state trimming of the previous print (studio/trim_ops.py)
         from . import trim_ops
-        return trim_ops.run(i, st, p, station, robot, backend, q, add, recs, msgs, errors, proc, part, ops_log)
+        return trim_ops.run(i, st, p, station, robot, backend, q, add, recs, msgs, errors, proc, part, ops_log,
+                            motion_hits=motion_hits)
     from . import program, spindles
     from ..printing import buildability, deposit, materials
     from ..printing.extrusion import bead_area
@@ -303,11 +309,33 @@ def run(i, st, p, station, robot, backend, q, add, recs, msgs, errors, proc, par
     elif pay["robot_payload_kg"] and tot > pay["robot_payload_kg"]:
         errors.append("step {}: extruder {:.1f} kg (with material) exceeds the {} payload {:.1f} kg".format(
             i + 1, tot, station.robot, pay["robot_payload_kg"]))
-    recs.append(post.Rec("tool", {"id": sp_key or "extruder", "tcp": robot.tcp_offset.tolist(), "mass": tot}))
+    trec = {"id": sp_key or "extruder", "tcp": robot.tcp_offset.tolist(), "mass": tot,
+            "upright": False}                               # a nozzle: not a milling tool (studio.upright)
+    # the extruder's stated centre of gravity (Spindle.cog_mm, three finite numbers) goes on the tool record, as for a
+    # spindle (studio.cog, case "stated"): until 2026-12-07 it was dropped, and the robot load diagram (KUKA) refused
+    # the program as "cannot be checked" with the centre of gravity entered. Not with material in the head: the
+    # combined centre of gravity is not known then (no cog, the load check refuses as before)
+    sc = getattr(sp, "cog_mm", None)
+    if sc is not None and not pay.get("material_in_head_kg"):
+        cv, _why = real_array(sc, (3,))
+        if cv is not None:
+            trec.update(cog=[float(v) for v in cv], cog_case="stated",
+                        cog_text="the extruder states its centre of gravity [{:g}, {:g}, {:g}] mm".format(*cv))
+    recs.append(post.Rec("tool", trec))
     io = proc.io
     flow_kind = io.flow_kind() if io is not None else ""
     if flow_kind == "axis" and program.ROBOTS[station.robot][2] == "urscript":
         errors.append("step {}: the extruder as an external axis needs KRL or RAPID".format(i + 1))
+    if flow_kind == "axis":       # E2 carries the extruder only where the station declares that role (never guessed)
+        try:
+            role = program.station_axes(station).get("e2")
+        except ValueError as e:
+            role, why = None, str(e)
+        else:
+            why = "it declares {}".format("no role for E2" if role is None else "E2 the {!r} axis".format(role))
+        if role != "extruder":
+            errors.append("step {}: the cell I/O drives the extruder as the external axis E2, but the station does not "
+                          "declare E2 the extruder ({}): set Station.axes.e2 = \"extruder\"".format(i + 1, why))
     per_mm3 = float(((io.data.get("extruder") or {}).get("flow") or {}).get("per_mm3") or 1.0) if io else 1.0
     if io is None:
         msgs.append("WARNING: no cell I/O definition loaded: the extruder posts as comments")
@@ -437,11 +465,22 @@ def run(i, st, p, station, robot, backend, q, add, recs, msgs, errors, proc, par
                         "singularity".format(i + 1, n_red, WRIST_MIN_DEG))
     q = qs[-1] if qs else q
     if backend is not None and getattr(backend, "checks_collision", False):
-        hits = [k for k, qq in enumerate(qs) if backend.in_collision(qq)]
+        # the samples and the motion between them (swept; program.motion_hits when the expansion passes it, with the
+        # guards; until 2026-12-05 the samples only)
+        if motion_hits is not None:
+            mh = np.asarray(motion_hits(np.asarray(qs, float)), bool) if len(qs) else np.zeros(0, bool)
+        else:
+            # without the expansion's motion check (its table angle E1 and the guards) nothing here proves the moves:
+            # every sample is marked (fail closed). Until 2026-12-06 a fallback checked the samples and the swept
+            # motion without the table angle and without the guards (handoffs/tool_upright_fix4_audit.md, focus 5)
+            mh = np.ones(len(qs), bool)
+            msgs.append("step {}: no motion check was given for the print moves (the table angle and the guards): "
+                        "every sample marked not proven".format(i + 1))
+        hits = [int(k) for k in np.nonzero(mh)[0]]
         for k in hits:
             oks[k] = False
-        msgs.append("step {}: collision check ({}): {} of {} samples in contact".format(i + 1, backend.name, len(hits),
-                                                                                       len(qs)))
+        msgs.append("step {}: collision check ({}): {} of {} samples in contact (samples or the motion into them)"
+                    .format(i + 1, getattr(backend, "name", "cell"), len(hits), len(qs)))
     feeds = [m[0] in ("print",) for m in moves]
     add(i, st.title(), qs, feeds, oks)
     # ---- records and timing

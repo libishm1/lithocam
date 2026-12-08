@@ -28,6 +28,7 @@ ENV_FORCE_CPU = "LITHOCAM_FORCE_CPU"
 
 _wp = None
 _wp_error: Optional[str] = None
+_device: Optional[str] = None
 
 
 def forced_cpu(force_cpu: bool = False) -> bool:
@@ -39,16 +40,22 @@ def forced_cpu(force_cpu: bool = False) -> bool:
 
 def warp():
     """The imported and initialised `warp` module, or None when it is not installed or has no CUDA device."""
-    global _wp, _wp_error
+    global _wp, _wp_error, _device
     if _wp is not None or _wp_error is not None:
         return _wp
     try:
-        import warp as wp
-        wp.config.log_level = wp.LOG_WARNING      # no banner or per-module load lines
-        wp.init()
-        if not wp.is_cuda_available():
-            _wp_error = "warp has no CUDA device"
+        from . import devices as D
+        snap = D.snapshot()                       # imports and initialises warp (quiet) and lists the CUDA devices
+        if snap.error:
+            _wp_error = snap.error
             return None
+        c = D.chosen(snap)                        # LITHOCAM_GPU_DEVICE, else the most memory; then the checks
+        if c.device is None or c.refused:
+            _wp_error = c.refused or "warp has no CUDA device"
+            return None
+        import warp as wp
+        wp.config.log_level = wp.LOG_WARNING      # no per-module load lines
+        _device = D.alias(c.device)
         _wp = wp
     except Exception as e:  # ImportError, or a driver problem during init
         _wp_error = "warp unavailable: {}".format(e)
@@ -67,4 +74,17 @@ def available(force_cpu: bool = False) -> bool:
     return not forced_cpu(force_cpu) and warp() is not None
 
 
-DEVICE = "cuda:0"
+def device() -> str:
+    """The CUDA device the GPU path uses ("cuda:N"): the one lithocam.gpu.devices.choose picked, looked up on every
+    use (not at import, so a module that imports this name never opens Warp). "cuda:0" when none is usable."""
+    warp()
+    return _device or "cuda:0"
+
+
+def __getattr__(name: str):
+    """DEVICE: the chosen CUDA device ("cuda:N", lithocam.gpu.devices.choose), "cuda:0" when none is usable. Looked up on
+    use, so importing this package does not import Warp."""
+    if name == "DEVICE":
+        warp()
+        return _device or "cuda:0"
+    raise AttributeError("module {!r} has no attribute {!r}".format(__name__, name))

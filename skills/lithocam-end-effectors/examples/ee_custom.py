@@ -100,15 +100,20 @@ def main():
         np.savez(out / "relief.npz", heights=np.clip(1.0 - (X ** 2 + Y ** 2), 0.0, None) * 6.0,
                  width_mm=np.float64(100.0), relief_mm=np.float64(6.0), base_mm=np.float64(20.0))
         s.load_part(str(out / "relief.npz"))
-        p = s.program("Main")
+        p = s.program("Program1")
         p.add("set_tool", tool=P["TOOL"])
         p.add("movej", joints=[math.degrees(v) for v in api.program.HOME[P["ROBOT"]]])
-        p.add("raster", tool=P["TOOL"], stepover=P["STEPOVER_MM"], feed=600.0, rpm=12000.0)
-        r = s.simulate("Main", collisions=True)
+        # the relief face only (the 100 mm panel): not down the slab's sides in the stock margin (a contact there)
+        p.add("raster", tool=P["TOOL"], stepover=P["STEPOVER_MM"], feed=600.0, rpm=12000.0, boundary="0,0,100,100")
+        # EXAMPLE link limits, unwind data, safe height and approach (studio.link_limits; no default)
+        from lithocam.studio.link_limits import set_example_link_data
+        set_example_link_data(s.station)
+        r = s.simulate("Program1", collisions=True)
         print(r.summary())
         station = s.save(str(out / "ee_station.lcs.json"))
         if not r.ok:
-            raise SystemExit("FIX: plan with the end effector is not OK; run lc_check.py station {}".format(station))
+            raise SystemExit("FIX: plan with the end effector is not OK ({}); run lc_check.py station {}".format(
+                "; ".join(r.errors[:2]) or "{} unreachable samples".format(r.unreachable), station))
     except api.ApiError as e:
         raise SystemExit("FIX: " + str(e).splitlines()[0])
     print("PASS ee_custom: {} ({}) valid, self test home free, planned {} samples with collisions, {:.1f} s. Station {}"

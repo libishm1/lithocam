@@ -65,6 +65,10 @@ def round_cone(q: wp.vec3, a: wp.vec3, b: wp.vec3, r1: float, r2: float):
     l2 = wp.dot(ba, ba)
     rr = r1 - r2
     a2 = l2 - rr * rr
+    out = float(0.0)
+    if l2 <= 1.0e-12 or a2 <= 1.0e-12:
+        # degenerate (O91): the spheres coincide or one holds the other: the union of the two spheres, exactly
+        return wp.min(wp.length(q - a) - r1, wp.length(q - b) - r2)
     il2 = 1.0 / l2
     p = q - a
     y = wp.dot(p, ba)
@@ -74,7 +78,6 @@ def round_cone(q: wp.vec3, a: wp.vec3, b: wp.vec3, r1: float, r2: float):
     y2 = y * y * l2
     z2 = z * z * l2
     k = rr * wp.abs(rr) * x2
-    out = float(0.0)
     if sgn(z) * a2 * z2 > k:
         out = wp.sqrt(x2 + z2) * il2 - r2
     elif sgn(y) * a2 * y2 < k:

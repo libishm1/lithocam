@@ -49,6 +49,18 @@
    "module_naming": "{name}_p{k}",
    "source": "",
    "note": "lithocam posts URScript as one program and does not split it, so the profile is not used. The open UR posts state different values (Universal_Robots.py 250, Universal_Robots_Sync.py 1000, Universal_Robots_URP.py 5000), so there is no single suggestion."
+  },
+  "ur20": {
+   "dialect": "urscript", "family": "Universal Robots", "post": "", "max_lines": null, "max_bytes": null,
+   "module_naming": "{name}_p{k}",
+   "source": "",
+   "note": "As the UR10e: lithocam posts URScript as one program and does not split it, so the profile is not used. The open UR posts state different values (Universal_Robots.py 250, Universal_Robots_Sync.py 1000, Universal_Robots_URP.py 5000), so there is no single suggestion."
+  },
+  "ur30": {
+   "dialect": "urscript", "family": "Universal Robots", "post": "", "max_lines": null, "max_bytes": null,
+   "module_naming": "{name}_p{k}",
+   "source": "",
+   "note": "As the UR10e: lithocam posts URScript as one program and does not split it, so the profile is not used. The open UR posts state different values (Universal_Robots.py 250, Universal_Robots_Sync.py 1000, Universal_Robots_URP.py 5000), so there is no single suggestion."
   }
  }
 }

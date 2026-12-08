@@ -57,6 +57,10 @@ NO_STONE_MODEL = ("no stone model to measure the tool's engagement against (no r
 
 EXAMPLE_CABLE = {"wrist": {"measured_deg": 270.0, "date": "EXAMPLE, not a measurement"},
                  "table": {"measured_deg": 360.0, "date": "EXAMPLE, not a measurement"}}
+# The body clearance per rigid body class (owner's ruling of 2026-12-05: without it nothing is posted for the
+# machine). EXAMPLE values: 0 mm = contact only, the gap the planner keeps when none is entered; enter the
+# least gaps of your cell (mm per class: shank, holder, spindle, arm).
+EXAMPLE_BODY_CLEARANCE = {"shank": 0.0, "holder": 0.0, "spindle": 0.0, "arm": 0.0}
 
 
 def _bootstrap():
@@ -140,6 +144,7 @@ def main():
     try:
         s = api.Session(P["ROBOT"], material="granite")
         s.set_cable_allowance(EXAMPLE_CABLE)            # EXAMPLE values, see EXAMPLE_CABLE
+        s.set_body_clearance(EXAMPLE_BODY_CLEARANCE)     # EXAMPLE values, see EXAMPLE_BODY_CLEARANCE
         if P["ROBOT"].startswith("kr"):
             s.set_generation(P["KUKA_GENERATION"], note="ops_statue_small PARAMS")
         s.set_work_frame(P["WORK_XYZ_M"])
@@ -159,6 +164,9 @@ def main():
               table_deg=0.0, sector_deg=P["FINISH_SECTOR_DEG"], feed=P["FEED_MM_MIN"], rpm=P["RPM"],
               table_radius=P["TURNTABLE_DIAMETER_M"] * 500.0)
         p.add("movej", joints=home)
+        # EXAMPLE link limits, unwind data, safe height and approach (studio.link_limits; no default)
+        from lithocam.studio.link_limits import set_example_link_data
+        set_example_link_data(s.station)
         r = s.simulate("Statue", collisions=True)
         print(r.summary())
         for e in r.errors[:3]:
@@ -170,7 +178,7 @@ def main():
         codes = sorted({getattr(i, "code", "") for i in r.issues if getattr(i, "severity", "") == "error"})
         if not P["ROUGH"] and errs and all(NO_STONE_MODEL in e for e in errs) and codes == ["ERROR"]:
             try:
-                s.post("Statue", P["DIALECT"])
+                s.post("Statue", P["DIALECT"], sim_only=True)
             except api.ApiError as e:
                 if NO_STONE_MODEL not in str(e):
                     raise SystemExit("FIX: refused for another reason: " + str(e).splitlines()[0])
@@ -180,10 +188,15 @@ def main():
             raise SystemExit("FIX: the engagement rule refused every cut sample but the plan was posted")
         if not r.ok:
             raise SystemExit("FIX: statue plan not OK; run lc_check.py station {}".format(station))
-        text = s.post("Statue", P["DIALECT"])
+        text = s.post("Statue", P["DIALECT"], sim_only=True)
     except api.ApiError as e:
         raise SystemExit("FIX: " + str(e).splitlines()[0])
-    (out / "Statue.txt").write_text(text, encoding="utf-8")
+    # the one program writer: read back from disk before it is moved into place (round 7, decision 3)
+    from lithocam.studio import program as _program, progwrite
+    try:
+        progwrite.write_files([(out / "Statue.txt", text)], (out / "Statue.txt").stem)
+    except _program.PostRefused as e:
+        raise SystemExit("FIX: " + str(e).splitlines()[0])
     print("PASS ops_statue_small: " + ("statue_rough + " if P["ROUGH"] else "") + "statue_finish5 on {}, {} samples, {} posted lines, {:.1f} s. "
           "Station {}".format(P["ROBOT"], r.samples, len(text.splitlines()), time.perf_counter() - t0, station))
 

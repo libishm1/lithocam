@@ -229,7 +229,17 @@ def test_cell_io_extruder_flow_commands():
 def _session(robot, io_name, spindle, work):
     from lithocam.studio import api
     s = api.Session(robot)
-    s.station.spindle = spindle
+    # the extruder's sizes and mass entered as a user would (cell setup: EXAMPLE spindle sizes block a machine post,
+    # owner decision 2026-12-06), the preset's numbers labelled a TEST fixture; the KR120 load diagram also needs the
+    # centre of gravity (none is stated for the preset): a TEST fixture value, mid body on the flange axis
+    from cable_example import FIXTURE_NOTE
+    from lithocam.studio import spindles
+    d = dict(spindles.to_dict(spindles.preset(spindle)), source=FIXTURE_NOTE)
+    if robot == "kr120":
+        d["cog_mm"] = [0.0, 0.0, float(d["plate_thickness"]) + float(d["body_length"]) / 2.0]
+        # the KUKA controller generation (no default, owner): a TEST fixture choice
+        s.set_generation("KR C4", note=FIXTURE_NOTE)
+    s.station.spindle = d
     s.station.cell_io = str(Path(__file__).resolve().parents[2] / "examples" / "data" / io_name)
     s.set_work_frame(work)
     return example_cable(s)
@@ -261,8 +271,16 @@ def test_print_kr120_extruder_axis_e2_reads_back(tmp_path):
     s = _session("kr120", "print_kr120_clay_io.json", "kr120_clay_extruder", [1.6, 0.0, 0.3])
     s.load_part(str(stl))
     s.program("P").add("print_spiral", material="earth_cob", height=5.0, speed=50.0, check_samples=5)
+    r = s.simulate("P")              # positioner fix 5: E2 carries the extruder only where the station declares it
+    assert not r.ok and any("does not declare E2 the extruder" in e and "Station.axes.e2" in e for e in r.errors), r.errors
+    s.station.axes = {"e2": "extruder"}
     r = s.simulate("P")
     assert r.ok, r.errors
+    # the extruder's stated centre of gravity is on its tool record (2026-12-07: it was dropped, and the KR120 load
+    # diagram refused the program as "cannot be checked")
+    trec = [x.data for x in r.expansion.records if x.kind == "tool"]
+    assert trec and all(t["cog_case"] == "stated" and t["cog"] == [0.0, 0.0, 235.0] and t["mass"] == 35.0
+                        for t in trec), trec
     txt = s.post("P", collisions=False, allow_no_collisions=True)
     recs = [x for x in r.expansion.records if x.kind in ("movej", "movel")]
     want = [x.data.get("e2") for x in recs]
@@ -270,6 +288,83 @@ def test_print_kr120_extruder_axis_e2_reads_back(tmp_path):
     assert len(got) == len(want)
     assert all((g is None) == (w is None) and (g is None or abs(g - w) < 1e-3) for g, w in zip(got, want))
     assert max(v for v in want if v is not None) > 0
+
+
+@needs_core
+def test_save_run_writes_the_program_only_after_both_read_backs_pass(tmp_path, monkeypatch):
+    """Audit 2026-12-05 round 4: save_run (examples/print_*.py) wrote <name>.script before its joint read-back and
+    left it on FAIL, and a refused post left the program of an earlier run. The earlier program is removed first and
+    a new one is written (studio.progwrite) only when the read-backs PASS."""
+    from lithocam.printing import render
+    for k in ("layer_plot", "part_plot"):           # the documentation plots (matplotlib) are not under test
+        monkeypatch.setattr(render, k, lambda *a, **kw: "")
+    stl = tmp_path / "c.stl"
+    geom.write_stl(stl, geom.cylinder_mesh(30, 6, 32))
+    s = _session("ur10e", "print_ur10e_pellet_io.json", "ur10e_pellet_extruder", [0.6, 0.0, 0.0])
+    s.load_part(str(stl))
+    s.program("P").add("print_spiral", height=2.0, speed=20.0, temperature=200.0, material_source="test",
+                       check_samples=5)
+    out = tmp_path / "out"
+    out.mkdir()
+    prog = out / ("run" + post.EXTENSIONS["urscript"])
+    from lithocam.studio import progwrite
+
+    def full(path, data):
+        raise OSError(28, "No space left on device")
+    def crash(*a, **kw):
+        raise ZeroDivisionError("zd")
+    real_ur = post.WRITERS["urscript"]
+
+    def extra_do(recs, opt):        # a writer fault: a second run of the same writer agrees with it
+        return real_ur(recs, opt).replace("\n  movej(", "\n  set_standard_digital_out(7, True)\n  movej(", 1)
+    real_files = post.write_files
+    # audit ursim_round4_audit.md (round 5): save_run posts through program.write_checked (it skipped the URScript
+    # grammar, I/O, motion settings and statement read-backs)
+    for mod, k, f, why in ((post, "joint_targets", lambda *a, **kw: [], "joint targets do not read back equal"),
+                           (post, "write", lambda *a, **kw: [][1], "list index out of range"),
+                           (progwrite, "_put", full, "No space left on device"),
+                           (s, "simulate", crash, "ZeroDivisionError: zd"),     # audit round 5: raw from save_run
+                           (post.WRITERS, "urscript", extra_do, "posted I/O does not read back equal"),
+                           (post, "write_files", lambda *a, **kw: [t.replace("v=0.0200", "v=0.0400")
+                                                                   for t in real_files(*a, **kw)],
+                            "motion settings do not read back equal"),
+                           (post, "write_files", lambda *a, **kw: [t.replace("\n  # ", "\n  # edited ", 1)
+                                                                   for t in real_files(*a, **kw)],
+                            "not the writer's"),
+                           (post, "write_files", lambda *a, **kw: [t + "  powerdown()\n" for t in real_files(*a, **kw)],
+                            "not lithocam's URScript")):
+        prog.write_text("older program\n", encoding="utf-8")
+        with pytest.MonkeyPatch.context() as mp:
+            if isinstance(mod, dict):
+                mp.setitem(mod, k, f)
+            else:
+                mp.setattr(mod, k, f)
+            info = render.save_run(s, "P", out, "run", frames_n=0)
+        assert why in info["post"]["refused"] and not prog.exists(), info["post"]
+    info = render.save_run(s, "P", out, "run", frames_n=0)
+    assert info["post"]["joint_read_back"] == "PASS" and "refused" not in info["post"], info["post"]
+    assert {"URScript grammar", "I/O", "motion settings", "statements"} <= {
+        ln.split(":")[0] for ln in info["post"]["readback"]}, info["post"]["readback"]
+    assert info["post"]["file"] == str(prog) and "movep(" in prog.read_text(encoding="utf-8")
+    assert sorted(p.name for p in out.iterdir() if p.name.startswith(".lithocam_write_")) == []
+    # audit round 5 (N15): an E2 read-back FAIL alone refuses too. On the KR120 extruder station (E2 declared the
+    # extruder): since positioner fix 5 the gate refuses E2 values on the UR station before any read-back (no E2 role
+    # declared; URScript writes no external axis), so the UR records given E2 targets no longer reach the E2 read-back
+    stl2 = tmp_path / "c2.stl"
+    geom.write_stl(stl2, geom.cylinder_mesh(80, 15, 32))
+    k = _session("kr120", "print_kr120_clay_io.json", "kr120_clay_extruder", [1.6, 0.0, 0.3])
+    k.load_part(str(stl2))
+    k.station.axes = {"e2": "extruder"}
+    k.program("P").add("print_spiral", material="earth_cob", height=5.0, speed=50.0, check_samples=5)
+    kprog = out / ("krun" + post.EXTENSIONS["krl"])
+    info = render.save_run(k, "P", out, "krun", frames_n=0)
+    assert info["post"].get("joint_read_back") == "PASS" and info["post"].get("e2_read_back") == "PASS", info["post"]
+    assert kprog.exists()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(post, "external_axes", lambda *a, **kw: [])
+        info = render.save_run(k, "P", out, "krun", frames_n=0)
+    assert info["post"].get("joint_read_back") == "PASS" and info["post"].get("e2_read_back") == "FAIL", info["post"]
+    assert "read-back FAIL (e2_read_back)" in info["post"]["refused"] and not kprog.exists()
 
 
 @needs_core

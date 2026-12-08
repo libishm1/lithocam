@@ -41,9 +41,9 @@ Work from the repo root. Set `PYTHONPATH=python/src`. First run
 from lithocam.studio import api
 s = api.Session("ur10e", material="granite", tool_library="examples/data/temple_relief_tools.csv")
 s.load_part("part.stl")
-p = s.program("Main"); p.add("set_tool", tool="B6"); p.add("raster", tool="B6", stepover=4.0, feed=600.0)
-r = s.simulate("Main", collisions=True); print(r.summary())
-text = s.post("Main")            # own dialect, through the gate
+p = s.program("Program1"); p.add("set_tool", tool="B6"); p.add("raster", tool="B6", stepover=4.0, feed=600.0)
+r = s.simulate("Program1", collisions=True); print(r.summary())
+text = s.post("Program1")            # own dialect, through the gate
 s.save("station.lcs.json")
 ```
 
@@ -62,7 +62,7 @@ FIX.
 | station and program | `python skills/lithocam-check/scripts/lc_check.py station STATION.lcs.json [PROGRAM]` |
 | another dialect | add `--dialect cl` (or a plug-in post name) |
 | end-effector file | `python skills/lithocam-check/scripts/lc_check.py ee TOOL.json --robot ur10e` |
-| posted program | `python skills/lithocam-check/scripts/lc_check.py posted STATION.lcs.json Main.src` |
+| posted program | `python skills/lithocam-check/scripts/lc_check.py posted STATION.lcs.json Program1.src` |
 | a message you got | `python skills/lithocam-check/scripts/lc_check.py fix "MESSAGE"` |
 
 ### What `station` does
@@ -272,7 +272,7 @@ part. Joint moves are checked every 2 degrees. The cutting edge on the part is t
 
 1. Run `python skills/lithocam-posts/examples/post_dialects.py --set ROBOT=kr120`. It posts one plan to the native
    dialect, to `cl` and to a parsed plug-in post, prints the controller profile and writes a dry-run package.
-2. In your code: `s.simulate(name, collisions=True)`, then `s.post(name, path="Main.src")`.
+2. In your code: `s.simulate(name, collisions=True)`, then `s.post(name, path="Program1.src")`.
 3. Check: `python skills/lithocam-check/scripts/lc_check.py station STATION.lcs.json`.
 
 ### Decision table

@@ -91,6 +91,11 @@ class _TableFake:
     def in_collision(self, q, e1=None):
         return bool(np.allclose(q, self.hold, atol=1e-9) and 100.0 <= math.degrees(self.e) <= 200.0)
 
+    def in_collision_swept(self, qa, qb, ea=None, eb=None):
+        # the contact is the one configuration HOLD: a motion meets it only where it starts or ends there (a backend
+        # without a continuous check is refused since 2026-12-06: linkplan fails closed)
+        return self.in_collision(qa) or self.in_collision(qb)
+
 
 def _table_station(**kw):
     st = program.Station(robot="kr120", work_xyz=[1.4, 0.0, 0.3], tool_length=300.0,

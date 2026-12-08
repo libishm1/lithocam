@@ -127,12 +127,17 @@ def build(station, robot, dialect: Optional[str] = None) -> DryRun:
         raise controller.ControllerError(controller.generation_message(prof))
     if not prof.get("max_lines") and not prof.get("max_bytes"):
         raise controller.ControllerError("the profile has no limit to test: set max_lines or max_bytes first")
+    from . import pagebundle               # round 9: the dry run pages too, with or without a path: a cited source
+    why = pagebundle.source_refusal(dialect, *pagebundle.limit_source(station, dialect, {}))
+    if why:
+        raise controller.ControllerError(why.replace("not posted: ", "", 1))
     lim = int(prof.get("max_lines") or 0)
     n = max(int(MIN_PARTS * (lim or 400) * 1.1), 60)
     for _ in range(8):
         recs = records(station, robot, n)
         try:
-            done = program.write_checked(station, robot, recs, dialect, production=False)
+            # bundle_header: the package is saved as a program folder (studio.pagebundle) and keeps room for its header
+            done = program.write_checked(station, robot, recs, dialect, production=False, bundle_header=True)
         except program.PostRefused as e:
             raise controller.ControllerError("the dry run could not be posted: {}".format(e)) from None
         if len(done.files) - 1 >= MIN_PARTS:

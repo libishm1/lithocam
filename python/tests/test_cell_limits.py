@@ -7,8 +7,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from cable_example import EXAMPLE_BODY_CLEARANCE, EXAMPLE_E1, FIXTURE_LINK_LIMITS, example_cell  # noqa: E402
 from lithocam.studio import cell_limits as CL
 from lithocam.studio import posture
+
+# the other required cell data (owner 2026-12-05) for the post gate tests about the cable allowance: EXAMPLE values
+CLEAR = dict(EXAMPLE_BODY_CLEARANCE)
 
 
 # ------------------------------------------------------------------------------------------------ body clearance
@@ -25,7 +29,26 @@ def test_clearance_per_class_and_per_obstacle():
     assert table[("spindle", "stock")] == table[("spindle", "table")] == table[("spindle", "pedestal")] == 10.0
     assert table[("shank", "stock")] == 2.0 and table[("shank", "table")] == 5.0
     assert table[("shank", "pedestal")] == 0.0
-    assert sorted(unset) == ["arm", "holder"]
+    # shank has no pedestal value: it is not entered (audit 2026-12-05; was counted as entered before)
+    assert sorted(unset) == ["arm", "holder", "shank"]
+
+
+def test_a_body_class_is_entered_only_with_every_obstacle():
+    """Audit 2026-12-05: one obstacle given leaves the class unset (its other obstacles would plan at 0 mm); all
+    three entered, it is set; three classes set and one missing names that one."""
+    full = {"stock": 5.0, "table": 3.0, "pedestal": 2.0}
+    for part in ({"stock": 5.0}, {"stock": 5.0, "table": 3.0}, {"stock": 5.0, "table": 3.0, "pedestal": None}):
+        assert "shank" in CL.clearance_missing({"shank": part, "holder": 1.0, "spindle": 1.0, "arm": 1.0})
+    assert CL.clearance_missing({"shank": full, "holder": 1.0, "spindle": 1.0, "arm": 1.0}) == []
+    assert CL.clearance_missing({"shank": 1.0, "holder": 1.0, "spindle": 1.0}) == ["arm"]
+    assert CL.clearance_missing({"shank": 0.0, "holder": 0.0, "spindle": 0.0, "arm": 0.0}) == []   # 0 mm is a value
+
+
+@pytest.mark.parametrize("bad", [{"arm": math.inf}, {"arm": -math.inf}, {"arm": math.nan},
+                                 {"shank": {"stock": 1.0, "table": math.inf, "pedestal": 1.0}}])
+def test_clearance_refuses_non_finite_mm(bad):
+    with pytest.raises(ValueError):
+        CL.clearance_settings(bad)
 
 
 @pytest.mark.parametrize("bad", [{"nozzle": 1.0}, {"shank": {"floor": 1.0}}, {"arm": -1.0}, [1.0]])
@@ -212,28 +235,104 @@ def test_cable_report_peaks_ranges_named_moves_and_axis5():
     assert CL.cable_report([_seg(q, feed, e1)], cab2)["axes"]["table"]["over"] == 2
 
 
-def _ex(cable=None):
+# link-move limits entered by the test (studio.link_limits; without them a machine post is refused): TEST fixture values
+# for the gate tests here, no EXAMPLE label (owner 2026-12-06: an EXAMPLE value never satisfies a machine post)
+LINK_LIMITS = dict(FIXTURE_LINK_LIMITS)
+
+
+def _ex(st, cable=None):
+    """A plan of the station `st` as it is now (its station key), checked for collisions."""
     from lithocam.studio import program
-    return program.Expansion([], [], [], key="k", collisions=True, cable=cable)
+    return program.Expansion([], [], [], key=program.station_key(st, st.programs[0], True), collisions=True,
+                             cable=cable)
 
 
 def test_post_gate_refuses_without_cable_data():
     from lithocam.studio import program
     st = program.Station(turntable={"diameter": 0.8, "height": 0.04, "driven": "e1"})
     with pytest.raises(program.PostRefused) as e:
-        program.gate_records(st, _ex())
+        program.gate_records(st, _ex(st))
     assert "no cable allowance" in str(e.value) and "clamp_distance_m" in str(e.value)
     # the wrist entered, the table not: still refused
     st.cable_allowance = {"geometry": GEOM}
     with pytest.raises(program.PostRefused) as e:
-        program.gate_records(st, _ex())
+        program.gate_records(st, _ex(st))
     assert "turntable" in str(e.value)
+
+
+def test_cable_refusal_names_the_field_and_simulation_only_posts_with_a_warning():
+    from lithocam import post
+    from lithocam.studio import program
+    st = program.Station(body_clearance=CLEAR)
+    with pytest.raises(program.PostRefused) as e:
+        program.gate_records(st, _ex(st))
+    assert e.value.place == ("station", {"name": "cable_wrist_deg"})
+    ex = _ex(st)
+    ex.records = [post.Rec("start", {"name": "P1"})]
+    recs = program.gate_records(st, ex, cable_sim_only=True)
+    head = [r.data["text"] for r in recs if r.kind == "comment"]
+    assert head[0] == program.CABLE_SIM_BANNER and recs[0].data["name"] == "P1_SIMONLY"
+    assert any(CL.WARNINGS["cable_not_entered"] in t for t in head)
+    # a plan made with the placeholder: refused for the machine (place: Generate), a warning for simulation only
+    st.cable_allowance = {"axis46_sum": {"measured_deg": 220.0, "date": "2026-11-30"}}
+    with pytest.raises(program.PostRefused) as e:
+        program.gate_records(st, _ex(st, cable={"postable": False}))
+    assert e.value.place == ("process",)
+    head = [r.data["text"] for r in program.gate_records(st, _ex(st, cable={"postable": False}),
+                                                          cable_sim_only=True) if r.kind == "comment"]
+    assert head[0] == program.CABLE_SIM_BANNER and any("simulation placeholder" in t for t in head)
+    # with the allowance entered and a plan made with it, no banner and no SIMONLY name (the link-move limits entered
+    # too: without them the post is SIMULATION ONLY, studio.link_limits)
+    st.link_limits = LINK_LIMITS
+    example_cell(st)          # and the TEST fixture cell setup data (unwind, enclosure statement; owner 2026-12-06)
+    # with the allowance entered and a plan made with it, no banner and no SIMONLY name
+    ex.key = program.station_key(st, st.programs[0], True)
+    recs = program.gate_records(st, ex, cable_sim_only=True)
+    assert recs[0].data["name"] == "P1" and program.CABLE_SIM_BANNER not in [r.data.get("text") for r in recs]
+
+
+def test_simulation_only_export_warns_without_the_banner_and_errors_still_refuse():
+    """The explicit export path (simulation_only=True, Session.export_simulation) of a program marked simulated only:
+    a missing cable allowance is a header warning; the SIMULATION ONLY banner, the cable banner and the _SIMONLY name
+    mark it (until the audit of 2026-12-05 the export path carried neither banner nor name). Under cable_sim_only an
+    expansion with errors is still refused."""
+    from lithocam import post
+    from lithocam.studio import program
+    st = program.Station()
+    ex = _ex(st)
+    ex.records = [post.Rec("start", {"name": "P1"})]
+    ex.simulated_only = "P1 runs after machine_until: simulated only"
+    recs = program.gate_records(st, ex, simulation_only=True)
+    head = [r.data["text"] for r in recs if r.kind == "comment"]
+    # every simulation-only post carries the SIMULATION ONLY banner and the _SIMONLY name (audit 2026-12-05; merge audit
+    # 2026-12-07: the name and the banner together mark it), the export path too, and the cell data banners on either
+    # path (program.gate_records: the cable allowance is not entered here)
+    assert recs[0].data["name"] == "P1_SIMONLY" and program.SIMULATION_ONLY_BANNER in head
+    assert program.CABLE_SIM_BANNER in head
+    assert any(CL.WARNINGS["cable_not_entered"] in t for t in head)
+    bad = _ex(st)
+    bad.records = [post.Rec("start", {"name": "P1"})]
+    bad.errors.append("step 2: the tool T9 is not in the library")
+    assert bad.has_errors
+    with pytest.raises(program.PostRefused) as e:
+        program.gate_records(st, bad, cable_sim_only=True)
+    assert "fix first" in str(e.value) and "T9" in str(e.value)
+
+
+def test_refusal_field_per_flag():
+    assert CL.refusal_field({"flags": ["cable_not_entered", "table_turn_not_checked"]}) == "cable_wrist_deg"
+    assert CL.refusal_field({"flags": ["table_turn_not_checked"]}) == "cable_table_deg"
+    assert CL.refusal_field({"flags": ["torsion_not_entered"]}) == "cable_torsion_deg_per_m"
+    assert CL.refusal_field({"flags": []}) == "cable_wrist_deg"                  # nothing flagged: the first field
+    assert CL.refusal_field({"flags": ["axis5_not_counted"]}) == "cable_wrist_deg"   # a flag with no field of its own
 
 
 def test_post_gate_measured_limit_posts_with_the_source_in_the_header():
     from lithocam.studio import program
-    st = program.Station(cable_allowance={"axis46_sum": {"measured_deg": 220.0, "date": "2026-11-30"}})
-    head = [r.data["text"] for r in program.gate_records(st, _ex()) if r.kind == "comment"]
+    st = program.Station(cable_allowance={"axis46_sum": {"measured_deg": 220.0, "date": "2026-11-30"}},
+                         body_clearance=CLEAR, link_limits=LINK_LIMITS)
+    example_cell(st)          # the TEST fixture cell setup data a machine post needs (owner 2026-12-06)
+    head = [r.data["text"] for r in program.gate_records(st, _ex(st)) if r.kind == "comment"]
     assert any(t.startswith("cable allowance:") and "measured limit" in t for t in head)
     assert not any("Posting is refused" in t for t in head)
     assert any(CL.WARNINGS["axis5_not_counted"] in t for t in head)        # a flat measured limit
@@ -241,9 +340,11 @@ def test_post_gate_measured_limit_posts_with_the_source_in_the_header():
 
 def test_post_gate_geometry_rule_posts_and_names_the_derived_value():
     from lithocam.studio import program
-    st = program.Station(turntable={"diameter": 0.8, "height": 0.04, "driven": "e1"},
-                         cable_allowance={"geometry": TORS, "table": NO_CABLE_TABLE})
-    head = [r.data["text"] for r in program.gate_records(st, _ex()) if r.kind == "comment"]
+    st = program.Station(turntable=dict({"diameter": 0.8, "height": 0.04, "driven": "e1"}, **EXAMPLE_E1),
+                         cable_allowance={"geometry": TORS, "table": NO_CABLE_TABLE}, body_clearance=CLEAR,
+                         link_limits=LINK_LIMITS)
+    example_cell(st)          # the TEST fixture cell setup data a machine post needs (owner 2026-12-06)
+    head = [r.data["text"] for r in program.gate_records(st, _ex(st)) if r.kind == "comment"]
     A = float(CL.axis5_term(CL.cable_settings(st.cable_allowance), 0.0))
     assert any("derived from geometry" in t and "{:.1f}".format(A) in t for t in head)
     assert not any("torsion" in t and t.startswith("WARNING") for t in head)        # a rating entered: no warning
@@ -252,11 +353,13 @@ def test_post_gate_geometry_rule_posts_and_names_the_derived_value():
 def test_the_placeholder_never_posts():
     """A plan made with the simulation placeholder is refused even after cable data were entered later."""
     from lithocam.studio import program
-    placeholder_plan = _ex(cable={"postable": False, "allowance": {"axis46_sum": CL.SIMULATION_PLACEHOLDER_DEG}})
-    st = program.Station(cable_allowance={"axis46_sum": {"measured_deg": 220.0, "date": "2026-11-30"}})
+    st = program.Station(cable_allowance={"axis46_sum": {"measured_deg": 220.0, "date": "2026-11-30"}},
+                         body_clearance=CLEAR)
+    # the plan's key is the station's now, so the placeholder (not the station key) is what refuses it
+    placeholder_plan = _ex(st, cable={"postable": False, "allowance": {"axis46_sum": CL.SIMULATION_PLACEHOLDER_DEG}})
     with pytest.raises(program.PostRefused) as e:
         program.gate_records(st, placeholder_plan)
-    assert "placeholder" in str(e.value)
+    assert "placeholder" in str(e.value) and e.value.sim_only        # Post offers SIMULATION ONLY for it
 
 
 def test_limited_robot_solver_refuses_beyond_the_rule(monkeypatch):

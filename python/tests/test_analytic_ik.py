@@ -11,7 +11,8 @@ from lithocam.studio import analytic_ik, program  # noqa: E402
 from lithocam.studio.kinematics import load_urdf  # noqa: E402
 
 ROBOTS = list(program.ROBOTS)
-CLASS = {"ur10e": "ur", "kr120": "opw", "kr480_r3330_mt": "opw", "kr500_r2830_mt": "opw", "irb6700": "opw"}
+CLASS = {"ur10e": "ur", "kr120": "opw", "kr480_r3330_mt": "opw", "kr500_r2830_mt": "opw", "irb6700": "opw",
+         "ur20": "ur", "ur30": "ur"}
 
 
 def _random_q(robot, n, seed):

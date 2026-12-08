@@ -23,6 +23,10 @@ PARAMS = {
 # five dressing measurements (docs/STATUE_MILLING.md, studio.cell_limits).
 EXAMPLE_CABLE = {"wrist": {"measured_deg": 270.0, "date": "EXAMPLE, not a measurement"},
                  "table": {"measured_deg": 360.0, "date": "EXAMPLE, not a measurement"}}
+# The body clearance per rigid body class (owner's ruling of 2026-12-05: without it nothing is posted for the
+# machine). EXAMPLE values: 0 mm = contact only, the gap the planner keeps when none is entered; enter the
+# least gaps of your cell (mm per class: shank, holder, spindle, arm).
+EXAMPLE_BODY_CLEARANCE = {"shank": 0.0, "holder": 0.0, "spindle": 0.0, "arm": 0.0}
 
 
 def _bootstrap():
@@ -79,6 +83,7 @@ def main():
     try:
         s = api.Session(P["ROBOT"], material="granite", tool_library=LIBRARY)
         s.set_cable_allowance(EXAMPLE_CABLE)            # EXAMPLE values, see EXAMPLE_CABLE
+        s.set_body_clearance(EXAMPLE_BODY_CLEARANCE)     # EXAMPLE values, see EXAMPLE_BODY_CLEARANCE
         if native == "krl":
             s.set_generation(P["KUKA_GENERATION"], note="post_dialects PARAMS")
         x = np.linspace(-1.0, 1.0, 32)
@@ -86,11 +91,15 @@ def main():
         np.savez(out / "relief.npz", heights=np.clip(1.0 - (X ** 2 + Y ** 2), 0.0, None) * 6.0,
                  width_mm=np.float64(100.0), relief_mm=np.float64(6.0), base_mm=np.float64(20.0))
         s.load_part(str(out / "relief.npz"))
-        p = s.program("Main")
+        p = s.program("Program1")
         p.add("set_tool", tool="B8")
         p.add("movej", joints=[math.degrees(v) for v in api.program.HOME[P["ROBOT"]]])
-        p.add("raster", tool="B8", stepover=10.0, feed=600.0, rpm=12000.0)
-        r = s.simulate("Main", collisions=True)
+        # the relief face only (the 100 mm panel): not down the slab's sides in the stock margin (a contact there)
+        p.add("raster", tool="B8", stepover=10.0, feed=600.0, rpm=12000.0, boundary="0,0,100,100")
+        # EXAMPLE link limits, unwind data, safe height and approach (studio.link_limits; no default)
+        from lithocam.studio.link_limits import set_example_link_data
+        set_example_link_data(s.station)
+        r = s.simulate("Program1", collisions=True)
         print("plan:", r.summary())
         if not r.ok:
             raise SystemExit("FIX: plan not OK; run lc_check.py station on the saved station")
@@ -98,16 +107,18 @@ def main():
         opts = {"max_lines": int(P["MAX_LINES"])} if P["MAX_LINES"] else None
 
         ext = {"urscript": ".script", "krl": ".src", "rapid": ".mod"}[native]
-        s.post("Main", path=str(out / ("Main" + ext)), options=opts)          # native writer
+        s.post("Program1", path=str(out / ("Program1" + ext)), options=opts, sim_only=True)          # native writer
         print("native {}: {}".format(native, "; ".join(s.last_post.readback)))
-        cl = s.post("Main", "cl")                                              # neutral CL text
+        cl = s.post("Program1", "cl", sim_only=True)                                              # neutral CL text
         print("cl: {} lines".format(len(cl.splitlines())))
 
         parsed = [d for d in posts_compat.for_native(native) if posts_compat.info(d).validation == "parsed"
                   and (native != "krl" or posts_compat.info(d).generation == P["KUKA_GENERATION"])]
         plugin = P["PLUGIN"] or (parsed[0] if parsed else "")
         if plugin:
-            text = s.post("Main", plugin)                                      # refused if generated only
+            # a plug-in post is not yet verified for machine use: SIMULATION ONLY (round 9 post gate; refused if
+            # generated only)
+            text = s.post("Program1", plugin, sim_only=True, simulation_only=True)
             print("plug-in {}: {} lines (validation {})".format(plugin, len(text.splitlines()),
                                                                posts_compat.info(plugin).to_dict().get("validation")))
         prof = s.controller

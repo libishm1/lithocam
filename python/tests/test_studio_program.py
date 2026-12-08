@@ -13,7 +13,6 @@ except ImportError:
 
 from lithocam import post  # noqa: E402
 from lithocam.studio import cam, program  # noqa: E402
-from lithocam.studio.kinematics import rotation_error  # noqa: E402
 
 
 def dome(n=24, size=60.0, h=12.0):
@@ -72,7 +71,9 @@ def test_raster_program_expands_and_posts(robot_name, work, part, tools):
         T = robot.tcp(q)
         want = program.down_pose(W, p)
         assert np.linalg.norm(T[:3, 3] - want[:3, 3]) < 1e-5
-        assert np.linalg.norm(rotation_error(T[:3, :3], want[:3, :3])) < 1e-5
+        # the tool axis exactly down; the spin about it is the planner's (a spindle tool cuts the same at every spin:
+        # program.start_branch keeps the start's arm configuration by it, 2026-12-07)
+        assert np.linalg.norm(T[:3, 2] - want[:3, 2]) < 1e-5
     # posting: joint targets read back equal the records, for every dialect
     rec_q = [r.data["q"] for r in ex.records if r.kind in ("movej", "movel")]
     for dialect in ("urscript", "krl", "rapid", "cl"):
@@ -359,7 +360,11 @@ def test_disc_saw_links_stay_above_the_slab():
             z = (Wi[2, :3] @ sg.tcp.T + Wi[2, 3]) * 1000.0
             f = np.asarray(sg.feed, bool)
             assert z[~f].min() >= z[f].min() - 1.0          # no link goes lower than the deepest cut
-            links = [rr for rr in r.expansion.records if rr.kind == "movej"]
+            # joint moves, each counted once (a joint move over the link travel posts as pieces on its own path,
+            # studio.link_limits, every piece marked "split")
+            links = [rr for k_, rr in enumerate(r.expansion.records) if rr.kind == "movej" and not (
+                rr.data.get("split") and k_ + 1 < len(r.expansion.records) and
+                r.expansion.records[k_ + 1].kind == "movej" and r.expansion.records[k_ + 1].data.get("split"))]
             assert len(links) <= 3                          # links post as linear moves, not joint moves
     assert r.unreachable == 0
     # linear moves never change arm configuration. Links post as their corners (one straight move per leg, not

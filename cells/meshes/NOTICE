@@ -9,6 +9,8 @@ ur10e/        collision and visual meshes of the Universal Robots UR10e.
               meshes/ur10e/collision and meshes/ur10e/visual.
               Licence: BSD-3-Clause (ur10e/LICENSE). Files are unchanged.
 irb6700/      see irb6700/NOTICE (ROS-Industrial abb, Apache-2.0).
+(no ur20/, ur30/) the UR20 and UR30 meshes are not here (UR's Graphical Documentation terms, not open source);
+              tools/fetch_ur_meshes.py fetches them into the user's cache for display only.
 
 Check of the visual folders: every .dae file in kr120/visual and ur10e/visual is byte-identical to the file of the
 same name in a local copy of the upstream package visual folder (2026-11-28). The visual files carry no licence

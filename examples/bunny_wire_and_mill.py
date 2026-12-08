@@ -550,9 +550,49 @@ def _rotate_to(m, n):
     return m.transform(M.tolist())
 
 
-def run(out, stem="bunny", robots=("ur10e", "kr120")):
-    """Expand and post every program of OUT/<stem>_<robot>.lcs.json (Tesseract planning when installed)."""
+def post_gated(st, robot, ex, tools, out, stem):
+    """Post a plan through the post gate and the read-back (program.gate_records, then program.write_checked) and
+    write its files only when both passed (owner rule C3: no runnable file after a failed or missing read-back).
+    Choices stated, not hidden: a plan without collision checks posts with allow_no_collisions (recorded in the
+    header); the example spindles state no mass, so KRL and RAPID carry a PLACEHOLDER load (ruling D10). Returns
+    (paths written, "") or ([], the refusal) with nothing written."""
     from lithocam import post
+    from lithocam.studio import program
+    dialect = program.ROBOTS[st.robot][2]
+    ext = post.EXTENSIONS[dialect]
+    try:
+        for old in [Path(out) / (stem + ext)] + list(Path(out).glob(stem + "_p*" + ext)):
+            if old.exists():        # an older run's program is never left beside a refused one (audit 2026-12-05)
+                old.unlink()
+    except OSError as e:            # a read-only or locked older program: refused with the reason (audit round 5)
+        return [], "not posted: an older program could not be removed ({}: {})".format(type(e).__name__, e)
+    try:
+        recs = program.gate_records(st, ex, allow_no_collisions=not ex.collisions, tools=tools)
+        done = program.write_checked(st, robot, recs, dialect, allow_unknown_payload=True,
+                                     allow_placeholder_cog=True, bundle_header=True)
+    except Exception as e:          # noqa: BLE001 - a refusal, or any crash of the gate or writer (audit round 5)
+        # parts named after the routine (<program>_p<k>) are not this stem's: kept, and named in the reason
+        why = str(e) if isinstance(e, program.PostRefused) else "not posted: {}: {}".format(type(e).__name__, e)
+        name = next((r.data.get("name", "") for r in (getattr(ex, "records", None) or []) if r.kind == "start"), "")
+        note = program.older_program_note(Path(out) / (stem + ext), name)
+        return [], why + (" " + note if note else "")
+    # every file through the one program writer: all or none, read back before it is moved into place (round 4)
+    from lithocam.studio import pagebundle, progwrite
+    try:
+        if len(done.files) > 1:     # paged: one program folder <out>/<stem>/, read back whole (studio.pagebundle)
+            b = pagebundle.post_bundle(st, robot, recs, done, dialect, Path(out) / stem, getattr(ex, "key", "") or "",
+                                       {}, 0, stem)
+            return [Path(b.folder) / b.wrapper] + [Path(b.folder) / p.file for p in b.pages], ""
+        return [Path(p) for p in progwrite.write_files([(Path(out) / (stem + ext), done.files[0])], stem)], ""
+    except program.PostRefused as e:
+        return [], str(e)
+    except Exception as e:          # noqa: BLE001
+        return [], "not posted: {}: {}".format(type(e).__name__, e)
+
+
+def run(out, stem="bunny", robots=("ur10e", "kr120")):
+    """Expand and post every program of OUT/<stem>_<robot>.lcs.json (Tesseract planning when installed) through
+    the post gate and the read-back (post_gated): a refused program is printed with its reason, no file written."""
     from lithocam.studio import cam, planner, program
     from lithocam.studio.core import lc
     out = Path(out)
@@ -565,14 +605,13 @@ def run(out, stem="bunny", robots=("ur10e", "kr120")):
             robot = program.load_robot(name)
             be = planner.make_backend(st, program.CELLS)
             ex = program.expand(st, robot, prog, tools, part, backend=be)
-            dialect = program.ROBOTS[name][2]
-            # simulation programs: example spindles state no mass, so KRL/RAPID carry a PLACEHOLDER load (D10)
-            text = post.write(ex.records, dialect, allow_unknown_payload=True,
-                              **program.post_options(name, dialect))
-            fn = out / "{}_{}_{}{}".format(stem, prog.name, name, post.EXTENSIONS[dialect])
-            fn.write_text(text)
-            print("{} {}: {} samples, {} not converged or colliding; posted {} lines to {}".format(
-                name, prog.name, len(ex.joints()), ex.unreachable, text.count("\n"), fn.name))
+            paths, why = post_gated(st, robot, ex, tools, out, "{}_{}_{}".format(stem, prog.name, name))
+            if why:
+                print("{} {}: {} samples, {} not converged or colliding; NOT POSTED, no program file: {}".format(
+                    name, prog.name, len(ex.joints()), ex.unreachable, why))
+            else:
+                print("{} {}: {} samples; posted and read back to {}".format(
+                    name, prog.name, len(ex.joints()), ", ".join(p.name for p in paths)))
             for m in ex.messages:
                 print("   ", m)
 

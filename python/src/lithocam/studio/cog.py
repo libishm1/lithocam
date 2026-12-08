@@ -11,9 +11,10 @@ Which mass each body has comes from the data, never invented:
   volume share       a body has no mass of its own: the spindle's stated total (Spindle.mass_kg) less the masses given
                      is spread over the bodies without one by cylinder volume (uniform density). The text says so.
   stated             the spindle preset states its own centre of gravity (Spindle.cog_mm).
-  placeholder        the geometry is not enough (a side-mounted spindle without body sizes, or masses that do not add
-                     up): a point on the tool axis at half the stack length from the flange, marked PLACEHOLDER. The
-                     post needs an acknowledgement for it.
+  placeholder        the geometry is not enough (a side-mounted spindle without body sizes): a point on the tool axis
+                     at half the stack length from the flange, marked PLACEHOLDER. The post needs an acknowledgement
+                     for it. Body masses that reach or pass the stated total while a body has none contradict each
+                     other: the payload is not known (wiresaw fixes 9, finding 5).
 
 Inertia is posted only for per-body masses. Else it stays the controller-neutral default (a point mass, which the
 post marks). The cutter and holder enter the mass only when they have a mass of their own; the text lists what was
@@ -28,6 +29,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..load_diagram import _bad_inertia, _show
+from ..realnum import real_array, real_scalar
 from . import spindles
 
 SPINDLE_BODIES = ("plate", "column", "body", "nose")
@@ -47,12 +50,17 @@ def tool_mass_columns(path: str) -> Dict[str, Dict[str, float]]:
         if not tid:
             continue
         for k in ("mass_kg", "holder_mass_kg"):
-            try:
-                v = float(str(r.get(k) or "").strip())
-            except ValueError:
+            cell = str(r.get(k) or "").strip()
+            if not cell:
                 continue
-            if v > 0:
-                out.setdefault(tid, {})[k] = v
+            try:
+                v = float(cell)
+            except ValueError:
+                v = cell              # kept as written: tool_payload refuses it, never dropped as "not stated"
+            if v == 0.0 and any(ch in "123456789" for ch in cell.lower().split("e")[0]):
+                v = cell              # "1e-400" reads as 0.0 but is no 0: a bad value, kept (wiresaw fixes 9, finding 5)
+            if v != 0.0:              # 0 is not entered (ruling D10); a negative, NaN, inf or text is kept and refused
+                out.setdefault(tid, {})[k] = v                                  # (wiresaw fixes 8, finding 2)
     return out
 
 
@@ -98,14 +106,46 @@ def placeholder_cog(tcp: np.ndarray) -> np.ndarray:
     return p - T[:3, 2] * float(np.linalg.norm(p)) / 2.0
 
 
+def _payload_problems(sp, cutter_mass, holder_mass) -> List[str]:
+    """[reason] for each stated mass datum of a tool that is present but not a value: the spindle's mass_kg, a
+    body_masses_kg entry, the cutter or holder mass (a finite real number above 0), the spindle's cog_mm (three finite
+    real numbers). None and a real 0 are not entered (ruling D10) and are no problem."""
+    out: List[str] = []
+
+    def mass(name, v):
+        f, _ = real_scalar(v)
+        if v is not None and not (f is not None and f >= 0.0):
+            out.append("{} is not a finite number above 0 kg ({})".format(name, _show(v)))
+
+    mass("the spindle mass_kg", getattr(sp, "mass_kg", None))
+    bm = getattr(sp, "body_masses_kg", None)
+    if bm is not None and not isinstance(bm, dict):
+        out.append("the spindle body_masses_kg is not a table of masses ({})".format(_show(bm)))
+    for k, v in (bm if isinstance(bm, dict) else {}).items():
+        mass("the spindle body_masses_kg[{}]".format(k), v)
+    mass("the cutter mass_kg", cutter_mass)
+    mass("the holder_mass_kg", holder_mass)
+    c = getattr(sp, "cog_mm", None)
+    if c is not None and real_array(c, (3,))[0] is None:
+        out.append("the spindle cog_mm is not three finite numbers ({})".format(_show(c)))
+    return out
+
+
 def tool_payload(sp: "spindles.Spindle", tool, stickout_mm: float, ext_mm: float = 0.0, tcp=None,
                  cutter_mass: Optional[float] = None, holder_mass: Optional[float] = None) -> Dict[str, object]:
     """The load of one tool for its tool record: {"mass": None} when the mass is not known, else mass (kg), cog (mm
     in the flange frame), inertia (kg m2 or None), cog_case (one of CASES), cog_text, inertia_text. `tcp`: the tool's
     TCP in the flange frame (4x4, metres), for the placeholder; default the spindle's own. Odd geometry falls back to
-    the placeholder, never to an error."""
-    total = float(sp.mass_kg) if sp.mass_kg and sp.mass_kg > 0 else None
-    given = {k: float(v) for k, v in (getattr(sp, "body_masses_kg", None) or {}).items() if v and float(v) > 0}
+    the placeholder, never to an error. A stated mass datum that is present but not a value (realnum: a bool, a text,
+    NaN, inf, a negative, 10**400; a cog_mm that is not three finite numbers) makes the load not known:
+    {"mass": None, "mass_text": why}, never a fall back to another case (wiresaw fixes 8, finding 2). None and 0 are
+    "not entered" (ruling D10)."""
+    bad = _payload_problems(sp, cutter_mass, holder_mass)
+    if bad:
+        return {"mass": None, "mass_text": "the stated tool load data are not used: {}; the payload is not known "
+                                           "(ruling D10)".format("; ".join(bad))}
+    total = float(sp.mass_kg) if sp.mass_kg else None
+    given = {k: float(v) for k, v in (getattr(sp, "body_masses_kg", None) or {}).items() if v}
     extra_m = sum(float(m) for m in (holder_mass, cutter_mass) if m)
     if tcp is None:
         tcp = sp.tcp(stickout_mm + ext_mm)
@@ -125,6 +165,8 @@ def tool_payload(sp: "spindles.Spindle", tool, stickout_mm: float, ext_mm: float
 
     def placeholder(why: str) -> Dict[str, object]:
         m = (total or sum(given.values()) or 0.0) + extra_m
+        if not math.isfinite(m):                                    # 1e308 + 1e308 kg: not a load
+            return {"mass": None, "mass_text": "the tool load overflows a float: the payload is not known"}
         if m <= 0:
             return {"mass": None}
         c = placeholder_cog(tcp)
@@ -149,7 +191,11 @@ def tool_payload(sp: "spindles.Spindle", tool, stickout_mm: float, ext_mm: float
                 return placeholder("the mass of {} is not stated".format(", ".join(s[0] for s in short)))
             rem = total - sum(given.get(s[0], 0.0) for s in spb)
             if rem <= 0:
-                return placeholder("the per-body masses leave nothing of the stated total {:g} kg".format(total))
+                # the given body masses reach or pass the stated total while a body has none: contradictory stated
+                # data, not a load (a placeholder at the stated total was posted: wiresaw fixes 9, finding 5)
+                return {"mass": None, "mass_text": "the stated tool load data contradict each other: the spindle "
+                        "body_masses_kg ({:g} kg) reach or pass its mass_kg {:g} kg while {} has no mass; the payload "
+                        "is not known (ruling D10)".format(total - rem, total, ", ".join(s[0] for s in short))}
             vols = {s[0]: _volume(s[1], s[2]) for s in short}
             vt = sum(vols.values())
             used_volume = True
@@ -180,7 +226,11 @@ def tool_payload(sp: "spindles.Spindle", tool, stickout_mm: float, ext_mm: float
             pts.append((x[0], x[1], x[2], x[3], float(cutter_mass) * v / sum(vols)))
     elif cs:
         left_out.append("cutter")
-    M, cog, J = combine(pts)
+    with np.errstate(over="ignore", invalid="ignore"):              # an inf or NaN is refused just below
+        M, cog, J = combine(pts)
+    if not (math.isfinite(M) and np.all(np.isfinite(cog)) and np.all(np.isfinite(J))):
+        return {"mass": None, "mass_text": "the tool load overflows a float (a mass far beyond any payload): the "
+                                           "payload is not known (ruling D10)"}
     if stated is not None:
         case = "stated"
         text = "the spindle preset states its centre of gravity {}".format(_fmt(stated))
@@ -209,3 +259,58 @@ def tool_payload(sp: "spindles.Spindle", tool, stickout_mm: float, ext_mm: float
                                  if off > 1e-9 else "")
     return {"mass": float(M), "cog": [float(v) for v in cog], "inertia": inertia, "cog_case": case,
             "cog_text": text, "inertia_text": itext}
+
+
+WIRE_LOAD_KEYS = ("tool", "mass_kg", "cog_mm", "inertia_kgm2", "note")
+
+
+def wire_payload(wl, tid: str) -> Tuple[Dict[str, object], Optional[str]]:
+    """The load of a wire tool on the bow saw from Station.wire_load (owner 2026-12-02): {"tool": id, "mass_kg",
+    "cog_mm": [x, y, z] in tool0, "inertia_kgm2": 3x3 about the centre of gravity in the tool0 axes (optional),
+    "note"}. Job data, no default. Returns (tool record load, error): {"mass": None} (unknown, as before) when the
+    station has no wire_load or it names another tool; an error text and the unknown load for bad values."""
+    unknown = {"mass": None}
+    if wl is None:
+        return unknown, None
+    if not isinstance(wl, dict):
+        return unknown, "Station.wire_load must be an object {tool, mass_kg, cog_mm, inertia_kgm2, note}"
+    extra = sorted(set(wl) - set(WIRE_LOAD_KEYS))
+    if extra:
+        return unknown, "Station.wire_load: unknown key(s) {} (known: {})".format(", ".join(extra),
+                                                                                 ", ".join(WIRE_LOAD_KEYS))
+    wt = str(wl.get("tool") or "")
+    if not wt:
+        return unknown, "Station.wire_load names no tool (key 'tool': the wire tool id the load belongs to)"
+    if wt != str(tid):
+        return unknown, None
+    # one number check for every load (realnum, load_diagram._bad_inertia): 10**400 raised a raw OverflowError,
+    # np.int64 was refused, a bool or a negative diagonal moment passed (wiresaw fixes 8, finding 2)
+    m, _ = real_scalar(wl.get("mass_kg"))
+    if m is None or not m > 0:
+        return unknown, "Station.wire_load: mass_kg of tool {} must be a positive finite number in kg (got " \
+                        "{})".format(wt, _show(wl.get("mass_kg")))
+    c, _ = real_array(wl.get("cog_mm"), (3,))
+    if c is None:
+        return unknown, "Station.wire_load: cog_mm of tool {} must be three finite numbers [x, y, z] in mm in " \
+                        "tool0 (got {})".format(wt, _show(wl.get("cog_mm")))
+    cog = [float(v) for v in c]
+    J = wl.get("inertia_kgm2")
+    inertia, itext = None, ""
+    if J is not None:
+        bad = _bad_inertia("inertia_kgm2", J)
+        if bad:
+            return unknown, "Station.wire_load: inertia_kgm2 of tool {} must be a symmetric positive semi-definite " \
+                            "3x3 matrix of finite numbers in kg m2 about the centre of gravity, no negative moment " \
+                            "({})".format(wt, bad[0])
+        A, _ = real_array(J, (3, 3))
+        d = np.diag(A)
+        off = float(np.max(np.abs(A - np.diag(d))))
+        inertia = [float(v) for v in d]
+        itext = "Station.wire_load: Ix {:.4g} Iy {:.4g} Iz {:.4g} kg m2 about the centre of gravity in the tool0 " \
+                "axes{}".format(*inertia, "; products of inertia up to {:.2g} kg m2 not posted".format(off)
+                                if off > 1e-12 else "")
+    # the note stays in the station file (a source line can be long): the posted comment names where it is
+    text = "Station.wire_load states the bow saw load of tool {}: {:g} kg, centre of gravity {} in tool0{}".format(
+        wt, float(m), _fmt(cog), " (see its note)" if wl.get("note") else "")
+    return {"mass": float(m), "cog": cog, "inertia": inertia, "cog_case": "stated", "cog_text": text,
+            "inertia_text": itext}, None

@@ -16,7 +16,7 @@ from lithocam import post, wiresaw_cnc  # noqa: E402
 from lithocam.machine import Chain, urdf  # noqa: E402
 from lithocam.studio.kinematics import load_urdf  # noqa: E402
 from test_machine_chain import saw_dict, wire_dict  # noqa: E402
-from test_post_gcode import recs_from  # noqa: E402
+from test_post_gcode import machine, recs_from  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MACHINES = ROOT / "examples" / "gcode_machines"
@@ -245,13 +245,13 @@ def test_rotary_hint_is_verified_never_trusted():
     with pytest.raises(post.GcodeError, match="outside the limits"):
         post.write_gcode(recs_at(mc, [start, flat], hints=[(190.0, 150.0), None]), mc)
     # a 3-axis machine has nothing to hint
-    m3 = post.MillMachine.load(MACHINES / "generic_3axis.json")
+    m3 = machine("generic_3axis.json")
     r3 = recs_from([((0, 0, 5.0), (0, 0, 1), True)])
     r3[-4].data["rotary"] = [0.0, 0.0]
     with pytest.raises(post.GcodeError, match="rotary hint"):
         post.write_gcode(r3, m3)
     # the table machine takes a verified hint too, and refuses a wrong one
-    m5 = post.MillMachine.from_dict(dict(post.MillMachine.load(MACHINES / "generic_5axis_ac.json").to_dict(),
+    m5 = post.MillMachine.from_dict(dict(machine("generic_5axis_ac.json").to_dict(),
                                          feed_mode="G94"))
     v = m5.axis_of(30.0, 200.0)
     r5 = recs_from([((0, 0, 5.0), v, True)])
@@ -281,7 +281,7 @@ def test_a_cut_after_an_approach_is_a_plunge_not_a_path_from_the_last_tip():
     max_rotary_step_deg from the last tip and the last angles, although the approach had already retracted, turned
     and moved over the new point. It is one plunge block now, on the table machine and on the chain machine."""
     from test_post_gcode import pose
-    m5 = post.MillMachine.from_dict(dict(post.MillMachine.load(MACHINES / "generic_5axis_ac.json").to_dict(),
+    m5 = post.MillMachine.from_dict(dict(machine("generic_5axis_ac.json").to_dict(),
                                          feed_mode="G94"))
     assert m5.max_rotary_step_deg == 2.0
     tilt = (0.0, math.sin(math.radians(40.0)), math.cos(math.radians(40.0)))
@@ -342,7 +342,7 @@ def test_linear_word_outside_the_travel_is_refused():
 
 
 def test_listed_linear_limits_are_checked_on_the_table_and_3axis_machines_too():
-    d = post.MillMachine.load(MACHINES / "generic_5axis_ac.json").to_dict()
+    d = machine("generic_5axis_ac.json").to_dict()
     d.update(feed_mode="G94", limits={"X": [-50.0, 50.0], "Z": [-10.0, 200.0]})
     m5 = post.MillMachine.from_dict(d)
     ok = recs_from([((40.0, 0.0, 5.0), (0, 0, 1), True)])
@@ -355,7 +355,7 @@ def test_listed_linear_limits_are_checked_on_the_table_and_3axis_machines_too():
     with pytest.raises(post.GcodeError, match="safe_z word"):
         post.write_gcode(ok, m5)
     # 3-axis with arcs: a half circle (radius 20) whose points are all inside the Y travel and whose top is not
-    d = post.MillMachine.load(MACHINES / "generic_3axis.json").to_dict()
+    d = machine("generic_3axis.json").to_dict()
     d.update(arcs=True, limits={"Y": [-5.0, 19.999]})
     m3 = post.MillMachine.from_dict(d)
     arc = [((20.0 * math.cos(t), 20.0 * math.sin(t), 2.0), (0, 0, 1), True) for t in np.linspace(0, math.pi, 90)]
@@ -508,7 +508,7 @@ def test_hinted_rotary_words_are_read_back_against_the_plan_at_a_pole():
     recs[-4].data["rotary"] = [180.0]
     assert not post.compare_gcode(recs, [text], mc).ok
     # the table and head machines are compared as before: pose only
-    m5 = post.MillMachine.from_dict(dict(post.MillMachine.load(MACHINES / "generic_5axis_ac.json").to_dict(),
+    m5 = post.MillMachine.from_dict(dict(machine("generic_5axis_ac.json").to_dict(),
                                          feed_mode="G94", tcp=True))
     r5 = recs_from([((0, 0, 5.0), (0, 0, 1), True)])
     r5[-4].data["rotary"] = [0.0, 77.0]
@@ -546,7 +546,7 @@ def test_inverse_time_of_a_plunge_after_an_approach_is_the_length_of_the_posted_
         return (math.sin(a) * math.sin(c), -math.sin(a) * math.cos(c), math.cos(a))
     feed = 600.0                                            # v 10 mm/s
     # the reviewer's case on the shipped table machine (G93, max_rotary_step_deg 2, safe_z 50)
-    m5 = post.MillMachine.load(MACHINES / "generic_5axis_ac.json")
+    m5 = machine("generic_5axis_ac.json")
     assert m5.feed_mode == "G93" and m5.safe_z == 50.0
     recs = [post.Rec("start", {"name": "t"}), mj(), mv((0, 0, 20), tilt(5), False), mv((0, 0, 5), tilt(5), True),
             mv((40, 0, 5), tilt(12), True), mv((80, 0, 5), tilt(30), True), mj(),
@@ -563,7 +563,7 @@ def test_inverse_time_of_a_plunge_after_an_approach_is_the_length_of_the_posted_
     g = _g1_feeds(post.write_gcode(first, m5)[0])
     assert len(g) == 1 and g[0][1] == pytest.approx(feed / 45.0, rel=1e-5)                      # was 1000000
     # the 3-axis machine posts the same plunge
-    m3 = post.MillMachine.from_dict(dict(post.MillMachine.load(MACHINES / "generic_3axis.json").to_dict(),
+    m3 = post.MillMachine.from_dict(dict(machine("generic_3axis.json").to_dict(),
                                          feed_mode="G93"))
     z = (0, 0, 1)
     p3 = [post.Rec("start", {"name": "t"}), mj(), mv((0, 0, 20), z, False), mv((0, 0, 5), z, True),
@@ -597,7 +597,7 @@ def test_inverse_time_of_blocks_that_mix_linear_and_rotary_motion():
                 post.Rec("movel", {"q": [0.0] * 6, "pose": pose((0, 0, 5), ax0).tolist(), "cut": True, "v": 10.0}),
                 post.Rec("movel", {"q": [0.0] * 6, "pose": pose((48, 0, 5), ax1).tolist(), "cut": True, "v": 10.0}),
                 post.Rec("end")]
-    base = post.MillMachine.load(MACHINES / "generic_5axis_ac.json").to_dict()
+    base = machine("generic_5axis_ac.json").to_dict()
     # one block: 48 mm and 24 degrees together
     one = post.MillMachine.from_dict(dict(base, max_rotary_step_deg=None))
     g = _g1_feeds(post.write_gcode(prog(34.0), one)[0])

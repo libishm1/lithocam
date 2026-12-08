@@ -283,33 +283,210 @@ def zbuffer(P, F, grid: Grid2) -> np.ndarray:
 
 
 def _shift_max(A: np.ndarray, r: int, axis: int, op=np.maximum) -> np.ndarray:
-    """Max (or `op`) over a window [-r, r] along one axis."""
-    out = A.copy()
+    """Max (or `op`: np.maximum or np.logical_or) over a window [-r, r] along one axis, clipped at the array's ends.
+    Doubling windows (2026-12-04): G[i] = op over A[i .. i + r] (clipped) in log2(r) passes, then out[i] =
+    op(G[i], G[max(i - r, 0)]); the op is exact, commutative and idempotent, so every value equals the one of the
+    2 r shifted passes this replaced (tests/test_rough_chain_cache.py holds that version and compares). Equal values
+    whose bits differ (-0.0 and 0.0; NaN payloads) would come out by another order, so an array that holds -0.0 or a
+    NaN takes the shifted passes."""
     n = A.shape[axis]
-    for s in range(1, min(int(r), n - 1) + 1):
-        lo = [slice(None)] * A.ndim
-        hi = [slice(None)] * A.ndim
-        lo[axis], hi[axis] = slice(0, n - s), slice(s, n)
-        lo, hi = tuple(lo), tuple(hi)
-        out[lo] = op(out[lo], A[hi])
-        out[hi] = op(out[hi], A[lo])
+    r = min(int(r), n - 1)
+    if r <= 0:
+        return A.copy()
+    if _ties_differ(A):
+        out = A.copy()
+        for s in range(1, r + 1):
+            lo = [slice(None)] * A.ndim
+            hi = [slice(None)] * A.ndim
+            lo[axis], hi[axis] = slice(0, n - s), slice(s, n)
+            lo, hi = tuple(lo), tuple(hi)
+            out[lo] = op(out[lo], A[hi])
+            out[hi] = op(out[hi], A[lo])
+        return out
+    return _window_op(A, r, axis, op)
+
+
+def _ties_differ(A: np.ndarray) -> bool:
+    """A float array holding -0.0 or a NaN: equal values whose bits differ, where the order of a max shows."""
+    return A.dtype.kind == "f" and bool(np.isnan(A).any() or (np.signbit(A) & (A == 0)).any())
+
+
+def _window_op(A: np.ndarray, r: int, axis: int, op) -> np.ndarray:
+    """_shift_max by doubling windows for 0 < r < A.shape[axis] on an array without -0.0 or NaN (not checked here).
+    2026-12-04: the tail rows are copied instead of the whole array per pass, and the last step slices instead of
+    take; every value comes from the same op on the same two values."""
+    n = A.shape[axis]
+    pre = (slice(None),) * axis
+    G, p, w = A, 1, r + 1                 # G: op over the p values from each index on (clipped at the end)
+    while p < w:
+        d = min(p, w - p)                 # extend the window by d: [i, i + p) and [i + d, i + d + p)
+        H = np.empty_like(G)
+        op(G[pre + (slice(0, n - d),)], G[pre + (slice(d, n),)], out=H[pre + (slice(0, n - d),)])
+        H[pre + (slice(n - d, n),)] = G[pre + (slice(n - d, n),)]
+        G, p = H, p + d
+    out = np.empty_like(G)               # out[i] = op(G[i], G[max(i - r, 0)])
+    op(G[pre + (slice(r, n),)], G[pre + (slice(0, n - r),)], out=out[pre + (slice(r, n),)])
+    op(G[pre + (slice(0, r),)], G[pre + (slice(0, 1),)], out=out[pre + (slice(0, r),)])
     return out
 
 
 def dilate(A: np.ndarray, radius_cells: float) -> np.ndarray:
     """Max of a 2D grid over a disc of `radius_cells` (float or bool). The disc is covered by four rectangles (a
-    staircase outside the circle), so the result is conservative by under 8 % of the radius at the diagonals."""
+    staircase outside the circle), so the result is conservative by under 8 % of the radius at the diagonals.
+    2026-12-04: -0.0 and NaN are looked for once (a pass along one axis only holds values of A); an array without
+    them takes _window_op directly, else _shift_max as before."""
     r = float(radius_cells)
     if r <= 0:
         return A.copy()
     op = np.logical_or if A.dtype == bool else np.maximum
+    sm = _shift_max if _ties_differ(A) else _window_any
     out = None
     m = 4
     for k in range(m):
         a = int(math.ceil(r * math.cos(math.radians(90.0 * k / m)) - 1e-9))
         b = int(math.ceil(r * math.sin(math.radians(90.0 * (k + 1) / m)) - 1e-9))
-        D = _shift_max(_shift_max(A, a, 0, op), b, 1, op)
-        out = D if out is None else op(out, D)
+        D = sm(sm(A, a, 0, op), b, 1, op)
+        out = D if out is None else op(out, D, out=out)
+    return out
+
+
+def _window_any(A: np.ndarray, r: int, axis: int, op) -> np.ndarray:
+    """_shift_max for an array known to hold no -0.0 or NaN (the clipping and r <= 0 of _shift_max)."""
+    r = min(int(r), A.shape[axis] - 1)
+    if r <= 0:
+        return A.copy()
+    return _window_op(A, r, axis, op)
+
+
+def zbuffer_max(P, F, grid: Grid2) -> np.ndarray:
+    """The highest z of the triangles (P in the view frame) over each pixel's closed square (side grid.cell about
+    its centre); -inf where no triangle comes. A conservative raster: z is linear on a triangle, so its highest point
+    over a square is a corner of the triangle's piece in the square, which is a triangle vertex in the square, a
+    square corner in the triangle, or a triangle edge crossing a square side; all three are taken (inclusive by 1e-9
+    of a cell, and the value rounded up). A triangle seen edge on (vertical) has no square corner inside; its highest
+    point over the square is a vertex or an edge crossing a side's plane. So no point of a triangle stands over a
+    square higher than the square's value (zbuffer samples the centres only)."""
+    P = np.asarray(P, float)
+    F = np.asarray(F, np.int64)
+    nx, ny = grid.shape
+    H = np.full(nx * ny, -np.inf)
+    if not len(F):
+        return H.reshape(nx, ny)
+    e = 1e-9
+    u = (P[:, 0] - grid.lo[0]) / grid.cell
+    v = (P[:, 1] - grid.lo[1]) / grid.cell
+    pu, pv, pz = u[F], v[F], P[F, 2]
+    i0 = np.maximum(np.ceil(pu.min(1) - 0.5 - e).astype(np.int64), 0)
+    i1 = np.minimum(np.floor(pu.max(1) + 0.5 + e).astype(np.int64), nx - 1)
+    j0 = np.maximum(np.ceil(pv.min(1) - 0.5 - e).astype(np.int64), 0)
+    j1 = np.minimum(np.floor(pv.max(1) + 0.5 + e).astype(np.int64), ny - 1)
+    # the plane z = z0 + gu (u - u0) + gv (v - v0) and barycentric weights, for triangles seen from above
+    du1, dv1, dz1 = pu[:, 1] - pu[:, 0], pv[:, 1] - pv[:, 0], pz[:, 1] - pz[:, 0]
+    du2, dv2, dz2 = pu[:, 2] - pu[:, 0], pv[:, 2] - pv[:, 0], pz[:, 2] - pz[:, 0]
+    det = du1 * dv2 - du2 * dv1
+    flat = np.abs(det) > 1e-9 * np.maximum(np.abs(du1 * dv2) + np.abs(du2 * dv1), 1e-300)
+    dsafe = np.where(flat, det, 1.0)
+    wi, wj = np.maximum(i1 - i0 + 1, 0), np.maximum(j1 - j0 + 1, 0)
+    # 2026-12-04: the triangles go in blocks of one padded size of their square range (wi, wj up to 4 as they are,
+    # larger ones up to the next power of two), so every term is an array op over (triangle, square) or (triangle,
+    # corner / side line) without gathers. Each candidate value is the same arithmetic on the same operands as
+    # before (half-integer corner and side coordinates are exact, so a corner or line shared by two squares has one
+    # value), taken into the same (triangle, square) under the same test; the max per (triangle, square) does not
+    # depend on the order (NaN stays NaN and is dropped; -0.0 and 0.0 both round up to 1e-9 below); squares of the
+    # padding are dropped before the scatter. tests/test_rough_chain_cache.py holds the version before.
+    tri = np.nonzero((wi > 0) & (wj > 0))[0]
+    if len(tri):
+        def padded(w):
+            return np.where(w <= 4, w, 2 ** np.ceil(np.log2(np.maximum(w, 1))).astype(np.int64))
+        pa, pb = padded(wi[tri]), padded(wj[tri])
+        key = pa * (int(pb.max()) + 1) + pb
+        order = np.argsort(key, kind="stable")
+        tri, key = tri[order], key[order]
+        cuts = np.r_[0, np.nonzero(key[1:] != key[:-1])[0] + 1, len(tri)]
+        for s0, s1 in zip(cuts[:-1], cuts[1:]):
+            a, b = int(pa[order[s0]]), int(pb[order[s0]])
+            step = max(1_000_000 // ((a + 1) * (b + 1)), 1)
+            for c0 in range(s0, s1, step):
+                _zbm_block(H, tri[c0:min(c0 + step, s1)], a, b, ny, e, pu, pv, pz, i0, j0, wi, wj, flat, dsafe,
+                           du1, dv1, dz1, du2, dv2, dz2)
+    return H.reshape(nx, ny)
+
+
+def _zbm_block(H, T, a, b, ny, e, pu, pv, pz, i0, j0, wi, wj, flat, dsafe, du1, dv1, dz1, du2, dv2, dz2) -> None:
+    """zbuffer_max for the triangles T, whose square ranges fit a x b squares from (i0, j0): z per (square row,
+    square column, triangle), the triangle axis last (long inner loops), rounded up, taken into H (squares beyond
+    the triangle's own range are dropped)."""
+    I0, J0 = i0[T], j0[T]
+    ra, rb = np.arange(a)[:, None], np.arange(b)[:, None]
+    ii = (I0 + ra).astype(float)                                     # (a, n): the squares' centres
+    jj = (J0 + rb).astype(float)                                     # (b, n)
+    U, W, Z = pu[T].T.copy(), pv[T].T.copy(), pz[T].T.copy()         # (3, n)
+    z = np.full((a, b, len(T)), -np.inf)
+    for k in range(3):                                               # triangle vertices in the square
+        ok = (np.abs(U[k] - ii) <= 0.5 + e)[:, None, :] & (np.abs(W[k] - jj) <= 0.5 + e)[None, :, :]
+        np.maximum(z, Z[k], out=z, where=ok)
+    # square corners in the triangle (seen from above): corner (ka, kb) is ii + su, jj + sv of the squares beside it
+    cu = ((I0 + np.arange(a + 1)[:, None]).astype(float) - 0.5) - U[0]      # (a + 1, n)
+    cv = ((J0 + np.arange(b + 1)[:, None]).astype(float) - 0.5) - W[0]      # (b + 1, n)
+    cu, cv = cu[:, None, :], cv[None, :, :]
+    ds = dsafe[T]
+    w1 = (cu * dv2[T] - du2[T] * cv) / ds                            # (a + 1, b + 1, n)
+    w2 = (du1[T] * cv - cu * dv1[T]) / ds
+    ok = flat[T] & (w1 >= -e) & (w2 >= -e) & (w1 + w2 <= 1 + e)
+    val = Z[0] + w1 * dz1[T] + w2 * dz2[T]
+    for sa in (0, 1):
+        for sb in (0, 1):
+            np.maximum(z, val[sa:sa + a, sb:sb + b], out=z, where=ok[sa:sa + a, sb:sb + b])
+    # triangle edges across the square sides: side line l is C_ + side of the squares l - 1 (+0.5) and l (-0.5)
+    for ax in (0, 1):
+        A_, B_ = (U, W) if ax == 0 else (W, U)
+        L0, nl, D_ = (I0, a, jj) if ax == 0 else (J0, b, ii)          # D_: the other centre coordinate
+        x = (L0 + np.arange(nl + 1)[:, None]).astype(float) - 0.5    # (nl + 1, n)
+        for p, q in ((0, 1), (1, 2), (2, 0)):
+            d = A_[q] - A_[p]
+            nz = np.abs(d) > 1e-15
+            dd = np.where(nz, d, 1.0)
+            t = (x - A_[p]) / dd
+            okt = nz & (t >= -e) & (t <= 1 + e)
+            if not okt.any():
+                continue
+            o = B_[p] + t * (B_[q] - B_[p])
+            vz = Z[p] + np.clip(t, 0.0, 1.0) * (Z[q] - Z[p])
+            ok = okt[:, None, :] & (np.abs(o[:, None, :] - D_[None, :, :]) <= 0.5 + e)   # (nl + 1, other, n)
+            for s in (0, 1):
+                if ax == 0:
+                    np.maximum(z, vz[s:s + a, None, :], out=z, where=ok[s:s + a])
+                else:
+                    np.maximum(z, vz[None, s:s + b, :], out=z, where=ok[s:s + b].transpose(1, 0, 2))
+    m = np.isfinite(z) & (ra[:, :, None] < wi[T]) & (rb[None, :, :] < wj[T])
+    z[m] += 1e-9 * (1.0 + np.abs(z[m]))                              # rounding stays on the high side
+    np.maximum.at(H, ((I0 + ra)[:, None, :] * ny + (J0 + rb)[None, :, :])[m], z[m])
+
+
+def dilate_square(A: np.ndarray, radius_cells: float) -> np.ndarray:
+    """Max of a 2D float grid over every pixel whose closed square lies within `radius_cells` of the closed square
+    of the pixel itself: offsets (di, dj) with hypot(max(|di| - 1, 0), max(|dj| - 1, 0)) <= radius. Exact for a
+    point anywhere in the one square and a point anywhere in the other (no staircase, no extra cell)."""
+    R = float(radius_cells)
+    if R < 0:
+        return A.copy()
+    K = int(math.floor(R + 1e-12)) + 1
+    out = np.full(A.shape, -np.inf)
+    n1 = A.shape[1]
+    sm = _shift_max if _ties_differ(A) else _window_any      # 2026-12-04: one look for -0.0 / NaN, one pass per w
+    done = {}
+    for dj in range(-K, K + 1):
+        e = max(abs(dj) - 1, 0)
+        if e > R + 1e-12:
+            continue
+        w = 1 + int(math.floor(math.sqrt(max(R * R - e * e, 0.0)) + 1e-12))
+        if w not in done:
+            done[w] = sm(A, w, 0, np.maximum)
+        D = done[w]
+        if dj >= 0:
+            out[:, :n1 - dj] = np.maximum(out[:, :n1 - dj], D[:, dj:])
+        else:
+            out[:, -dj:] = np.maximum(out[:, -dj:], D[:, :n1 + dj])
     return out
 
 
@@ -423,6 +600,86 @@ def _edt_pass(D: np.ndarray, K: int, axis: int) -> np.ndarray:
     return out
 
 
+def _fh_lines(f: np.ndarray) -> np.ndarray:
+    """Felzenszwalb-Huttenlocher lower envelope for a block of lines f (L, n) float64, all lines at once."""
+    L, n = f.shape
+    rows = np.arange(L)
+    v = np.zeros((L, n), np.int32)
+    z = np.empty((L, n + 1), np.float64)
+    z[:, 0], z[:, 1] = -np.inf, np.inf
+    k = np.zeros(L, np.intp)
+    fv = f[:, 0].copy()          # f[v[k]] + v[k]^2 of the top parabola
+    for q in range(1, n):
+        fq = f[:, q] + q * q
+        vk = v[rows, k].astype(np.float64)
+        while True:
+            s = (fq - (fv)) / (2.0 * (q - vk))
+            pop = s <= z[rows, k]
+            if not pop.any():
+                break
+            k -= pop
+            vk = v[rows, k].astype(np.float64)
+            fv = f[rows, vk.astype(np.intp)] + vk * vk
+        k += 1
+        v[rows, k] = q
+        z[rows, k] = s
+        z[rows, k + 1] = np.inf
+        fv = fq
+    out = np.empty_like(f)
+    k[:] = 0
+    for q in range(n):
+        while True:
+            adv = z[rows, k + 1] < q
+            if not adv.any():
+                break
+            k += adv
+        vk = v[rows, k]
+        out[:, q] = (q - vk) ** 2 + f[rows, vk]
+    return out
+
+
+def _edt_axis_exact(D: np.ndarray, axis: int) -> np.ndarray:
+    """Exact 1-D squared-distance transform along `axis` (Felzenszwalb-Huttenlocher lower envelope of parabolas),
+    run for blocks of lines at once. Integer-valued float32 in, same out; equal to the windowed _edt_pass wherever
+    the input is at most the cap (K+1)^2, because a source farther than K costs more than the cap. Lines whose
+    values are all equal are their own transform and are skipped."""
+    M = np.moveaxis(D, axis, -1)
+    shp = M.shape
+    n = shp[-1]
+    if n < 2:
+        return D.copy()
+    f = np.ascontiguousarray(M, dtype=np.float32).reshape(-1, n)
+    res = f.copy()
+    act = np.flatnonzero(f.min(axis=1) != f.max(axis=1))
+    B = 2048
+    for i in range(0, len(act), B):
+        idx = act[i:i + B]
+        res[idx] = _fh_lines(f[idx].astype(np.float64)).astype(np.float32)
+    return np.moveaxis(res.reshape(shp), -1, axis)
+
+def _core_edt():
+    """The core's edt_sq_3d or None (no core, an older core, or LITHOCAM_EDT_CORE=0)."""
+    if os.environ.get("LITHOCAM_EDT_CORE", "1").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    try:
+        from .studio.core import lc
+    except Exception:
+        return None
+    return getattr(lc, "edt_sq_3d", None)
+
+
+def _edt_sq(D: np.ndarray) -> np.ndarray:
+    """Separable exact squared EDT of a (nx, ny, nz) grid of squared source costs, over all three axes. The C++ core's
+    edt_sq_3d (threaded, the same lower envelope in the same arithmetic, so the same bits) when the core has it and the
+    grid is float32 with costs below its infinity (5e29); the numpy lower envelope otherwise."""
+    fn = _core_edt()
+    if fn is not None and D.ndim == 3 and D.dtype == np.float32 and D.size and float(D.max()) < 5e29:
+        return fn(np.ascontiguousarray(D))
+    for axis in range(3):
+        D = _edt_axis_exact(D, axis)
+    return D
+
+
 class Field:
     """Distance from points to an occupied voxel set, exact (Euclidean between voxel centres) up to `max_dist`, then
     clamped. `dist(P)` returns the distance to the solid's surface for points outside it as the centre distance
@@ -447,8 +704,7 @@ class Field:
         K = int(math.ceil(max_dist / cell))
         big = np.float32((K + 1) ** 2)
         D = np.where(self.occ, np.float32(0), big).astype(np.float32)
-        for axis in range(3):
-            D = _edt_pass(D, K, axis)
+        D = _edt_sq(D)
         self.d = (np.sqrt(np.minimum(D, big)) * self.cell).astype(np.float32)
         self.shape = self.occ.shape
         self.hi = self.origin + (np.array(self.shape) - 1) * self.cell
@@ -1109,6 +1365,24 @@ class RoughResult:
     # pixels among them per level, [(level z, mask (nx, rows))]
     floor_skipped_mm2: Optional[float] = None
     floor_rows: Optional[list] = None
+    # the non-cutting moves at the setup's two ends, along the tool axis (mm; None = the setup has no cut):
+    # leadin_mm: how far over the first cut the first move starts; leadin_min_mm: the least the generator accepts
+    # there (the height at which the tool is over the part, the floor and the standing stock by its link rule);
+    # retract_mm: the length of the retract after the last cut; retract_clear_mm: the retract at which the tool is
+    # over the stock standing around the last cut by the same rule, holder terms included (a report: what a link
+    # from the retract's end meets is the link planner's question, studio.statue_ops.RoughStoneGuard);
+    # plane_mm: the setup's stated local plane distance (rough_setup `plane`), lifted_links: the links between runs
+    # that went up to that plane by the `lift` rule
+    leadin_mm: Optional[float] = None
+    leadin_min_mm: Optional[float] = None
+    retract_mm: Optional[float] = None
+    retract_clear_mm: Optional[float] = None
+    plane_mm: Optional[float] = None
+    lifted_links: int = 0
+    # boundary_mm2: the cut pixels off the rows that boundary passes visit (round 11, rind; rough_setup)
+    boundary_mm2: float = 0.0
+    # pass_cuts: the boundary passes in the form of row_cuts with rows = 1 (their pixels only); None = none
+    pass_cuts: Optional[tuple] = None
 
     def report(self) -> Dict[str, object]:
         out = {"table_deg": self.setup.table_deg, "tilt_deg": self.setup.tilt_deg, "levels": self.levels,
@@ -1145,11 +1419,24 @@ def _segment_max(Z: np.ndarray, g: Grid2, p, q) -> float:
 
 
 def _segment_ok(mask: np.ndarray, g: Grid2, p, q) -> bool:
-    """Every pixel on the straight segment p-q (setup xy) is set in mask."""
-    L = float(np.hypot(*(np.asarray(q) - np.asarray(p))))
-    n = max(int(math.ceil(L / (0.5 * g.cell))), 1)
-    t = np.linspace(0.0, 1.0, n + 1)[:, None]
-    i, j, ok = g.ij(np.asarray(p)[None, :] * (1 - t) + np.asarray(q)[None, :] * t)
+    """Every pixel whose square the straight segment p-q (setup xy) passes through is set in mask (all of them:
+    the segment is cut where it crosses a square's side, and the pixel of each piece's middle is taken, so a point
+    of the segment lies in the closed square of a pixel tested; the gouge rule holds for a tool centre anywhere in a
+    pixel's square, rough_setup)."""
+    p = np.asarray(p, float)
+    q = np.asarray(q, float)
+    u0, u1 = (p - g.lo) / g.cell, (q - g.lo) / g.cell
+    ts = [np.array([0.0, 1.0])]
+    for k in range(2):
+        d = u1[k] - u0[k]
+        if abs(d) > 1e-12:
+            a, b = sorted((u0[k], u1[k]))
+            h = np.arange(math.ceil(a - 0.5), math.floor(b - 0.5) + 1) + 0.5     # the sides crossed
+            t = (h - u0[k]) / d
+            ts.append(t[(t > 0) & (t < 1)])
+    t = np.unique(np.concatenate(ts))
+    t = np.concatenate([t, 0.5 * (t[1:] + t[:-1])])[:, None]
+    i, j, ok = g.ij(p[None, :] * (1 - t) + q[None, :] * t)
     return bool(ok.all() and mask[i, j].all())
 
 
@@ -1264,19 +1551,20 @@ class SweptBoxes:
             if not okt.any():
                 continue
             lv, tc, dz = live[okt], tc[okt], dz[okt]
+            q0l, yv, dzz, kt = q0[lv], y[lv], dz * dz, tc * self.nq     # 2026-12-04: the same terms, once per dt
             for dq in range(-wq, wq + 1):
                 if dt == 0 and dq == 0:
                     continue
-                q = q0[lv] + dq
+                q = q0l + dq
                 okq = (q >= 0) & (q < self.nq)
                 qk = np.clip(q, 0, self.nq - 1)
                 yl = ybot + qk * sy
-                dy = np.maximum(np.maximum(yl - y[lv], y[lv] - (yl + sy)), 0.0)
-                okq &= dz * dz + dy * dy < D[lv] ** 2
+                dy = np.maximum(np.maximum(yl - yv, yv - (yl + sy)), 0.0)
+                okq &= dzz + dy * dy < D[lv] ** 2
                 if not okq.any():
                     continue
                 j = lv[okq]
-                dx = self._dx(tc[okq] * self.nq + qk[okq], x[j])
+                dx = self._dx(kt[okq] + qk[okq], x[j])
                 D[j] = np.minimum(D[j], np.sqrt(dz[okq] ** 2 + dy[okq] ** 2 + dx * dx))
             live = live[D[live] > 0]
         out[sel] = D
@@ -1346,10 +1634,36 @@ class Floor:
             return Floor(d["lo"], float(d["cell"]), d["z"])
 
 
+RAPID_OVER_MM = 2.0      # a rapid towards a cut ends this far over the height that is clear for it (rough_setup; the
+#                          value the rapid kept over the level before 2026-11-29)
+ROUGH_BOUNDARY_PASSES = True   # rough_setup visits the cut pixels off the rows that the carve claims (round 11, rind;
+#                                False: the moves before it, for measurement)
+
+
+def _plane_heights(T: np.ndarray, Hc: np.ndarray, cutter: Cutter, d: float, c: float,
+                   Fe: Optional[np.ndarray] = None) -> np.ndarray:
+    """Per pixel of a setup grid (cell c): the lowest tip height at which the tool stands `d` mm outside everything
+    standing (T: the part's z-buffer and the stock top), sideways and above: the cutter and the shank (the wider of
+    the two radii, from the tip up to the stickout) over T within that radius + d, by d; each holder part (collet
+    nut, spindle body) over T within its radius + d, by d; never under the gouge rule of the part (Hc) or the floor
+    (Fe). O67(a), the local retract plane (rough_setup `plane`)."""
+    rc = max(float(cutter.radius), float(cutter.shank_r))
+    Z = np.maximum(Hc, dilate(T, (rc + d) / c + 0.5) + d)
+    off = 0.0
+    for r, ln in cutter.holder:
+        Z = np.maximum(Z, dilate(T, (float(r) + d) / c + 0.5) + d - off - cutter.stickout)
+        off += ln
+    if Fe is not None:
+        Z = np.maximum(Z, Fe)
+    return Z
+
+
 def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: float, stepover: float,
                 allowance: float, clearance: float = 20.0, cell: float = 0.0, obstacles=(),
                 query: Optional[MeshQuery] = None, check_step: float = 0.0,
-                part_field: Optional[Field] = None, floor: Optional[Floor] = None) -> RoughResult:
+                part_field: Optional[Field] = None, floor: Optional[Floor] = None,
+                leadin: Optional[float] = None, retract: Optional[float] = None,
+                plane: Optional[float] = None, lift: Optional[float] = None) -> RoughResult:
     """Z-level roughing of one setup in its own frame (z' = the tool axis), on the leftover stock, which is carved in
     place. Per level (stepdown apart, from the stock top down):
 
@@ -1379,8 +1693,36 @@ def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: f
     so the footprint that carves the stock never comes from beside a position the tip is kept from: the stone of a
     floored cut stays in the stock and out of the swept boxes (the neighbouring cuts still take what their own
     footprint covers). The wanted, gouge-free positions the floor keeps the tip from are counted
-    (floor_skipped_mm2)."""
+    (floor_skipped_mm2).
+
+    The approach to a cut (2026-11-29). The rapid down to a run's first pixel ends RAPID_OVER_MM over the height
+    the link rule gives for that pixel (over the part, the floor and the stock standing within the tool radius),
+    never under it, and the plunge goes on from there at the plunge feed. Until then it went down to 2 mm over the
+    level, and a run's first pixel is only within the tool radius of stock: the rapid could pass through the slab
+    the plunge was to cut.
+
+    `leadin`, `retract` (mm along the tool axis; None = to the setup's safe height, as before): the first move of
+    the setup starts `leadin` over its first cut, and the retract after its last cut is `retract` long, neither
+    beyond the safe height. They change no cutting move and no stock value. A lead-in whose start is under the
+    height the link rule gives for the first pixel is refused (ValueError): it would start inside the stock. A
+    retract is a straight move up the column the tool stands in, which the cuts above it cleared; how far it must
+    go before the tool may move sideways is not decided here (leadin_min_mm and retract_clear_mm are reported).
+
+    `plane` (mm, O67(a), the local retract plane; None = none): the last retract goes along the tool axis to the
+    height at which the tool stands `plane` outside everything standing after the setup's last level, sideways and
+    above (_plane_heights at the last cut's pixel), and the lead-in starts at that height over the first cut (on
+    what stands before the first level), never under the link rule's height and never beyond the safe height. A
+    stated `retract` or `leadin` is used in its place for its own end. `lift` (mm; needs `plane`): a link between
+    two runs whose straight move across is longer than `lift` goes up to the plane over its whole path
+    (_plane_heights); a shorter one stays low as before. Both are job data (the setups text): no value is assumed
+    here. They change no cutting move and no stock value."""
+    if lift is not None and plane is None:
+        raise ValueError("a setup's lift={} needs the plane it lifts to (plane=<mm>)".format(lift))
+    for nm, v in (("plane", plane), ("lift", lift)):
+        if v is not None and not (math.isfinite(float(v)) and float(v) >= 0):
+            raise ValueError("a setup's {} is a length of at least 0 mm (got {})".format(nm, v))
     res = RoughResult(setup, [])
+    res.plane_mm = None if plane is None else float(plane)
     R = setup.frame
     axis = setup.axis
     c = float(cell) if cell and cell > 0 else float(stock.cell)
@@ -1399,7 +1741,11 @@ def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: f
     hi = np.maximum(Qs[:, :2].max(0), P[:len(V), :2].max(0)) + rr
     g = Grid2.around(lo, hi, c, pad=int(math.ceil(rr / c)) + 2)
     H = zbuffer(P, FF, g)
-    Hc = dilate(H, (rr + allowance) / c + 1.0) + allowance      # lowest allowed tip height of the flat tool
+    # lowest allowed tip height of the flat tool, for its centre anywhere in a pixel's square: the conservative
+    # raster of the part and the obstacles (the highest point over each square), over every square within the tool
+    # radius + allowance of the pixel's square, + allowance (round 11, rind; until then the centre z-buffer grown by
+    # (radius + allowance) / cell + 1 pixels with a staircase disc: the centre stood up to 2 cells farther off)
+    Hc = dilate_square(zbuffer_max(P, FF, g), (rr + allowance) / c) + allowance
     # stock material per pixel and height
     si, sj, sok = g.ij(Qs[:, :2])
     si, sj, sz = si[sok], sj[sok], Qs[sok, 2]
@@ -1436,6 +1782,7 @@ def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: f
     holder_r = [(r, ln) for r, ln in cutter.holder]
     carve_cols = []
     cut_rows = []
+    pass_rows = []
     for k, zk in enumerate(levels):
         Mk = dilate(M[k], 0.75)
         need = dilate(Mk, rr / c)
@@ -1449,9 +1796,11 @@ def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: f
         ok_holder = np.ones(g.shape, bool)
         need_so = np.zeros(g.shape)
         off = 0.0
+        Tds = []                                                 # 2026-12-04: kept for Zl (the same dilates)
         for r, ln in holder_r:
             Td = dilate(T, r / c + 0.5)
-            req = Td - zk - off                                  # stickout this holder part needs
+            Tds.append(Td)
+            req = Td - zk - off                                 # stickout this holder part needs
             need_so = np.maximum(need_so, np.where(np.isfinite(req), req, 0.0))
             off += ln
         ok_holder &= need_so <= cutter.stickout + 1e-9
@@ -1470,15 +1819,36 @@ def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: f
         # lowest tip height of a link: over the part and the standing stock by the tool radius, the holder clear
         Zl = np.maximum(Hc, dilate(Stop, rr / c + 0.5))
         off = 0.0
-        for r, ln in holder_r:
-            Zl = np.maximum(Zl, dilate(T, r / c + 0.5) - off - cutter.stickout)
+        for Td, (r, ln) in zip(Tds, holder_r):
+            Zl = np.maximum(Zl, Td - off - cutter.stickout)
             off += ln
         if Fe is not None:
             Zl = np.maximum(Zl, Fe)                              # a link stays over the floor too
-        # rows along x', boustrophedon
+        Zp = None if plane is None else np.maximum(Zl, _plane_heights(T, Hc, cutter, float(plane), c, Fe))
+        # boundary passes (round 11, rind): the carve below claims the footprint of every cut pixel, the rows visit
+        # every `rows`-th column only. A cut pixel off the rows whose footprint reaches stock standing where no
+        # row's footprint does is visited by a pass along its own column (its run of cut pixels from the first such
+        # pixel to the last). The footprint kernel is symmetric, so every pixel the carve claims is then visited.
+        extra = np.zeros(g.shape, bool)
+        foot = dilate(cut, rr / c)                               # the tool footprint of this level (the carve below)
+        if ROUGH_BOUNDARY_PASSES and rows > 1:
+            offrow = np.ones(g.shape[1], bool)
+            offrow[::rows] = False
+            on = cut & ~offrow[None, :]
+            gap = foot & ~dilate(on, rr / c) & (Stop > zk + 1e-9)
+            if gap.any():
+                E = cut & offrow[None, :] & dilate(gap, rr / c)
+                for j in np.nonzero(E.any(0))[0]:
+                    for a, b in _runs_1d(cut[:, j]):
+                        kk = np.nonzero(E[a:b + 1, j])[0]
+                        if len(kk):
+                            extra[a + kk[0]:a + kk[-1] + 1, j] = True
+        res.boundary_mm2 += float(extra.sum()) * c * c
+        cols = sorted(set(range(0, g.shape[1], rows)) | set(int(x) for x in np.nonzero(extra.any(0))[0]))
+        # rows along x', boustrophedon (the boundary passes in column order among them)
         flip = False
-        for j in range(0, g.shape[1], rows):
-            runs = _runs_1d(cut[:, j])
+        for j in cols:
+            runs = _runs_1d(cut[:, j] if j % rows == 0 else extra[:, j])
             if not runs:
                 continue
             if flip:
@@ -1495,30 +1865,74 @@ def rough_setup(V, F, setup: Setup, stock: SdfStock, cutter: Cutter, stepdown: f
                         moves.append(("feed", s @ R, axis))
                     else:                                          # up just enough, across, down
                         zl = min(max(_segment_max(Zl, g, last[:2], s[:2]), last[2], zk) + 5.0, z_safe)
+                        if lift is not None and float(np.hypot(*(s[:2] - last[:2]))) > float(lift):
+                            zl = min(max(zl, _segment_max(Zp, g, last[:2], s[:2])), z_safe)   # up to the plane
+                            res.lifted_links += 1
                         moves.append(("rapid", np.array([last[0], last[1], zl]) @ R, axis))
                         moves.append(("rapid", np.array([s[0], s[1], zl]) @ R, axis))
-                        if zl > zk + 2.0:
-                            moves.append(("rapid", np.array([s[0], s[1], zk + 2.0]) @ R, axis))
+                        za = min(zl, max(zk, float(Zl[a, j])) + RAPID_OVER_MM)     # not into the stock at a rapid
+                        if zl > za:
+                            moves.append(("rapid", np.array([s[0], s[1], za]) @ R, axis))
                         moves.append(("plunge", s @ R, axis))
                 if pos_retracted:
-                    moves.append(("rapid", np.array([s[0], s[1], z_safe]) @ R, axis))
-                    moves.append(("rapid", np.array([s[0], s[1], min(z_safe, zk + 2.0)]) @ R, axis))
+                    z_min = max(zk, float(Zl[a, j]))             # the tool is clear over this pixel from here up
+                    if leadin is not None:
+                        z0 = min(z_safe, zk + float(leadin))
+                    elif Zp is not None:                         # the local plane over the first cut
+                        z0 = min(z_safe, max(z_min, float(Zp[a, j])))
+                    else:
+                        z0 = z_safe
+                    if z0 < z_min - 1e-9:
+                        raise ValueError("the lead-in of setup {} starts {:.3f} mm over its first cut, inside the "
+                                         "stock standing there: the least is {:.3f} mm".format(
+                                             setup.text(), z0 - zk, z_min - zk))
+                    res.leadin_mm, res.leadin_min_mm = float(z0 - zk), float(z_min - zk)
+                    moves.append(("rapid", np.array([s[0], s[1], z0]) @ R, axis))
+                    za = min(z0, z_min + RAPID_OVER_MM)
+                    if z0 > za:
+                        moves.append(("rapid", np.array([s[0], s[1], za]) @ R, axis))
                     moves.append(("plunge", s @ R, axis))
                     pos_retracted = False
                 if b != a:
                     moves.append(("feed", e @ R, axis))
         # carve the stock: the tool footprint of this level, from the level up
-        foot = dilate(cut, rr / c)
         carve_cols.append((zk, foot))
         cut_rows.append((zk, cut))
+        pass_rows.append((zk, extra))
         Stop = np.where(foot, np.minimum(Stop, zk), Stop)
     if moves and not pos_retracted:
         last = moves[-1][1] @ R.T
-        moves.append(("rapid", np.array([last[0], last[1], z_safe]) @ R, axis))
+        # the link rule on the stock standing after the setup's last level, at the last cut's pixel: over the part
+        # and the stock by the tool radius, the holder parts clear (the terms of Zl; missing here before 2026-11-30;
+        # at this pixel they add nothing, as the holder check that let the last cut be made read the same stock or
+        # more, so retract_clear_mm keeps its values)
+        Te = np.maximum(np.where(np.isfinite(H), H, -np.inf), Stop)
+        Ze = np.maximum(Hc, dilate(Stop, rr / c + 0.5))
+        off = 0.0
+        for r_, ln in holder_r:
+            Ze = np.maximum(Ze, dilate(Te, r_ / c + 0.5) - off - cutter.stickout)
+            off += ln
+        if Fe is not None:
+            Ze = np.maximum(Ze, Fe)
+        li, lj, lok = g.ij(last[None, :2])
+        ze = float(Ze[li[0], lj[0]]) if lok[0] else math.inf
+        res.retract_clear_mm = float(max(ze - last[2], 0.0)) if ze > -math.inf else 0.0
+        if retract is not None:
+            z1 = min(z_safe, last[2] + float(retract))
+        elif plane is not None:                                  # the local plane over the last cut
+            zp = float(_plane_heights(Te, Hc, cutter, float(plane), c, Fe)[li[0], lj[0]]) if lok[0] else math.inf
+            z1 = min(z_safe, max(zp, ze, last[2]))
+        else:
+            z1 = z_safe
+        if z1 > last[2]:
+            moves.append(("rapid", np.array([last[0], last[1], z1]) @ R, axis))
+        res.retract_mm = float(max(z1 - last[2], 0.0))
     res.moves = moves
     res.safe_stickout_mm = safe_need
     res.row_cuts = (g, rows, [(zk, cut[:, ::rows].copy()) for zk, cut in cut_rows], float(rr), float(cutter.flute),
                     cutter_full_disc(cutter))
+    if any(e.any() for _, e in pass_rows):    # the boundary passes, as cut rows one pixel apart (only their pixels)
+        res.pass_cuts = (g, 1, pass_rows, float(rr), float(cutter.flute), cutter_full_disc(cutter))
     # voxel carve of the stock (the planner's own leftover for the next setup)
     if carve_cols:
         zq = Qs[:, 2]
@@ -1554,18 +1968,18 @@ def gouge_flat(moves: Sequence[Move], cutter: Cutter, query: MeshQuery, allowanc
     """(deepest penetration into the part, nearest approach) of a flat or bull cutter along the feed moves: samples
     of the bottom disc (rings at 0, r/2, r) and of the side (every `step` up the flutes) along each move, exact signed
     distance to the mesh. Penetration counts below 0, the approach is the smallest signed distance."""
-    pts = []
+    tl, al = [], []                           # 2026-12-04: per move as arrays (the same products and sums)
     for a, b in zip(moves, moves[1:]):
         if b[0] not in ("feed", "plunge"):
             continue
         L = float(np.linalg.norm(b[1] - a[1]))
         n = max(int(math.ceil(L / step)), 1)
-        for t in np.linspace(0.0, 1.0, n + 1):
-            pts.append((a[1] + (b[1] - a[1]) * t, b[2]))
-    if not pts:
+        tl.append(a[1] + (b[1] - a[1]) * np.linspace(0.0, 1.0, n + 1)[:, None])
+        al.append(np.repeat(np.asarray(b[2])[None], n + 1, axis=0))
+    if not tl:
         return 0.0, math.inf
-    tips = np.array([p for p, _ in pts])
-    axes = np.array([a for _, a in pts])
+    tips = np.concatenate(tl)
+    axes = np.concatenate(al)
     r = cutter.radius
     if field is not None:                     # only samples whose tool can come near the part need the exact check
         near = field.dist(tips) < r + cutter.flute + allowance + 2.0 * field.cell
@@ -3826,6 +4240,11 @@ def _round_cone(qx, qy, qz, a, b, r1, r2):
     l2 = float(ba @ ba)
     rr = r1 - r2
     a2 = l2 - rr * rr
+    if l2 <= 1e-12 or a2 <= 1e-12:
+        # degenerate (O91): the spheres coincide or one holds the other: the union of the two spheres, exactly
+        da = np.sqrt((qx - a[0]) ** 2 + (qy - a[1]) ** 2 + (qz - a[2]) ** 2) - r1
+        db = np.sqrt((qx - b[0]) ** 2 + (qy - b[1]) ** 2 + (qz - b[2]) ** 2) - r2
+        return np.minimum(da, db)
     il2 = 1.0 / l2
     px, py, pz = qx - a[0], qy - a[1], qz - a[2]
     y = px * ba[0] + py * ba[1] + pz * ba[2]

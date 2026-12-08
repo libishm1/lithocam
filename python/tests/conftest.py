@@ -25,7 +25,11 @@ os.environ.setdefault("QT_FONT_DPI", "96")
 if sys.platform == "win32":
     os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"))
 
-STUDIO_FONT = ("Segoe UI", 9)           # the studio's font on Windows, which the window tests are written for
+# The independent post checker (lithocam.verify.checker): experimental and off by default (owner decision 2026-12-07);
+# the tests run the release setting, and a test that needs the checker sets LITHOCAM_VERIFY=1 itself
+# (test_verify_checker, test_checker_on_machine_posts).
+
+STUDIO_FONT = ("Segoe UI", 9)          # the studio's font on Windows, which the window tests are written for
 # Where Segoe UI is missing (Linux), its stand-in: Liberation Sans has the widths of Arial, 4 % wider than Segoe UI
 # (163 and 170 px for the same text at 9 pt, measured on the Windows runner).
 STUDIO_FONT_STAND_IN = "Liberation Sans"
@@ -124,8 +128,9 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "cable_unset: a test of the real cable rules (they hold for every test unless it "
                                        "is marked cable_stub)")
     config.addinivalue_line("markers", "cable_stub: TEST SHORTCUT: a station without cable data counts as one whose "
-                                       "dressing limits nothing (tests/conftest.py); only for tests not about the "
-                                       "cable allowance")
+                                       "dressing limits nothing, one without body clearance or turntable E1 data as "
+                                       "one with them entered at the planner's values (tests/conftest.py); only for "
+                                       "tests not about the cell data")
 
 
 # Test files that took 40 to 230 s each in the WSL run of 2026-11-23 (about 10 of the 31 minutes of the with-core
@@ -197,7 +202,10 @@ def _kuka_default_generation(request, monkeypatch):
 # shortcut with the marker `cable_stub` (on the test, or `pytestmark` on its module): a station without cable data
 # then counts as one whose dressing does not limit the wrist or the table (nothing limited, postable), and the
 # planner (and its worker processes, through LITHOCAM_CABLE_PLACEHOLDER=0) plans without the placeholder. The marked
-# tests are listed by `pytest --markers` and `pytest -m cable_stub --collect-only`.
+# tests are listed by `pytest --markers` and `pytest -m cable_stub --collect-only`. The same shortcut covers the other
+# required cell data of the Post gate (owner 2026-12-05): a station without body clearance counts as one entered at
+# the planner's 0 mm, a turntable driven as E1 without its travel, speed or step as one entered at the planner's
+# values (studio.program.cell_data_missing reports nothing for them); the plans are the same.
 TEST_CABLE_HOW = "TEST: a test marked cable_stub (tests/conftest.py)"
 
 
@@ -215,11 +223,20 @@ def _entered_stub(real):
 
 def _stub_on(mp):
     try:
-        from lithocam.studio import cell_limits
+        from lithocam.studio import cell_limits, program
     except ImportError:
         return
     mp.setenv("LITHOCAM_CABLE_PLACEHOLDER", "0")
     mp.setattr(cell_limits, "cable_settings", _entered_stub(cell_limits.cable_settings))
+    real_missing = cell_limits.clearance_missing
+    mp.setattr(cell_limits, "clearance_missing", lambda value: [] if value in (None, {}, False) else
+               real_missing(value))
+    real_e1 = program.table_e1_missing
+
+    def e1_missing(station):        # like the two above: any E1 value entered, the real rule runs (audit 2026-12-05)
+        tt = getattr(station, "turntable", None) or {}
+        return real_e1(station) if any(tt.get(k) is not None for k in program.TABLE_E1_DEFAULTS) else []
+    mp.setattr(program, "table_e1_missing", e1_missing)
 
 
 @pytest.fixture(scope="module", autouse=True)

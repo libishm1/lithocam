@@ -39,6 +39,10 @@ PARAMS = {
 # five dressing measurements (docs/STATUE_MILLING.md, studio.cell_limits).
 EXAMPLE_CABLE = {"wrist": {"measured_deg": 270.0, "date": "EXAMPLE, not a measurement"},
                  "table": {"measured_deg": 360.0, "date": "EXAMPLE, not a measurement"}}
+# The body clearance per rigid body class (owner's ruling of 2026-12-05: without it nothing is posted for the
+# machine). EXAMPLE values: 0 mm = contact only, the gap the planner keeps when none is entered; enter the
+# least gaps of your cell (mm per class: shank, holder, spindle, arm).
+EXAMPLE_BODY_CLEARANCE = {"shank": 0.0, "holder": 0.0, "spindle": 0.0, "arm": 0.0}
 
 
 def _bootstrap():
@@ -102,6 +106,7 @@ def main():
         part = make_relief(str(out / "relief.npz"), P["WIDTH_MM"], P["RELIEF_MM"], P["BASE_MM"], P["GRID"])
         s = api.Session(P["ROBOT"], material=P["MATERIAL"])
         s.set_cable_allowance(EXAMPLE_CABLE)            # EXAMPLE values, see EXAMPLE_CABLE
+        s.set_body_clearance(EXAMPLE_BODY_CLEARANCE)     # EXAMPLE values, see EXAMPLE_BODY_CLEARANCE
         if P["TOOL_LIBRARY"]:
             lib = Path(P["TOOL_LIBRARY"])
             s.load_tools(str(lib if lib.is_absolute() else Path(lithocam.__file__).resolve().parents[3] / lib))
@@ -112,11 +117,19 @@ def main():
         s.load_part(part)
         home_deg = [math.degrees(v) for v in api.program.HOME[P["ROBOT"]]]   # HOME is in radians
         s.add_target("approach", joints=home_deg)
-        p = s.program("Main")
+        p = s.program("Program1")
         p.add("set_tool", tool=P["TOOL"])
         p.add("movej", target="approach")
-        p.add("raster", tool=P["TOOL"], stepover=P["STEPOVER_MM"], feed=P["FEED_MM_MIN"], rpm=P["RPM"])
-        r = s.simulate("Main", collisions=True)          # collisions stay ON
+        # the finishing raster covers the relief face only (the panel, 0..WIDTH_MM in x and y). Without a boundary it
+        # also ran in the stock margin, down the slab's sides to the stock bottom, with the cutter body 0.2 mm from the
+        # side wall: a contact under the touch tolerance, and the plan was refused
+        w = float(P["WIDTH_MM"])
+        p.add("raster", tool=P["TOOL"], stepover=P["STEPOVER_MM"], feed=P["FEED_MM_MIN"], rpm=P["RPM"],
+              boundary="0,0,{:g},{:g}".format(w, w))
+        # EXAMPLE link limits, unwind data, safe height and approach (studio.link_limits; no default)
+        from lithocam.studio.link_limits import set_example_link_data
+        set_example_link_data(s.station)
+        r = s.simulate("Program1", collisions=True)          # collisions stay ON
         print(r.summary())
         for i in r.issues:
             if i.severity == "warning":
@@ -126,8 +139,8 @@ def main():
                 "; ".join(r.errors[:3]) or "{} unreachable samples".format(r.unreachable)))
         station = s.save(str(out / "relief.lcs.json"))
         ext = {"urscript": ".script", "krl": ".src", "rapid": ".mod"}.get(api.program.ROBOTS[P["ROBOT"]][2], ".txt")
-        prog_path = out / ("Main" + ext)
-        s.post("Main", path=str(prog_path))             # the cached, collision-checked plan
+        prog_path = out / ("Program1" + ext)
+        s.post("Program1", path=str(prog_path), sim_only=True)             # the cached, collision-checked plan
         rb = s.last_post.readback
     except api.ApiError as e:
         raise SystemExit("FIX: " + str(e).splitlines()[0])

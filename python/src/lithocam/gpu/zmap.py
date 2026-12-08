@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import DEVICE, available, warp
+from . import available, device, warp
 
 SHRINK = 1e-6       # cut boundary drawn in by this fraction of the radius (rounding never widens the cut)
 
@@ -109,14 +109,19 @@ def stamp(H: np.ndarray, x0: float, y0: float, cell: float, cutter, moves: np.nd
     box = _boxes(moves, R, x0, y0, cell, nx, ny)
     live = (box[:, 0] <= box[:, 1]) & (box[:, 2] <= box[:, 3])
     moves, box = moves[live], box[live]
+    if not len(moves):
+        # O93: nothing to cut: the float64 heights unchanged (no float32 round trip)
+        info.update(device=device(), moves=0, pairs=0, launches=0)
+        return H.copy()
     zref = float(np.max(H)) if H.size else 0.0
     # start point as the nearest cell centre (integers) plus a small float remainder; z from the stock top
     anc = np.rint((moves[:, 0, :2] - np.array([x0, y0])) / cell).astype(np.int64)
     rem = np.c_[moves[:, 0, :2] - np.array([x0, y0]) - anc * cell, moves[:, 0, 2] - zref]
     dmv = moves[:, 1] - moves[:, 0]
     ntx, nty = -(-nx // tile), -(-ny // tile)
-    d = DEVICE
-    h = wp.array(np.ascontiguousarray((H - zref).astype(np.float32).ravel()), dtype=float, device=d)
+    d = device()
+    h0 = np.ascontiguousarray((H - zref).astype(np.float32).ravel())
+    h = wp.array(h0, dtype=float, device=d)
     segA = wp.array(sa, dtype=wp.vec3, device=d)
     segB = wp.array(sb, dtype=wp.vec3, device=d)
     t1 = time.perf_counter()
@@ -147,7 +152,12 @@ def stamp(H: np.ndarray, x0: float, y0: float, cell: float, cutter, moves: np.nd
         k = k1
     wp.synchronize_device(d)
     t2 = time.perf_counter()
-    out = h.numpy().astype(float).reshape(ny, nx) + zref
+    hn = h.numpy()
+    # O93: only cells the kernel lowered take the float32 result; every other cell keeps its float64 height
+    low = hn < h0
+    out = np.asarray(H, dtype=float).copy().ravel()
+    out[low] = hn[low].astype(float) + zref
+    out = out.reshape(ny, nx)
     t3 = time.perf_counter()
     info.update(device=d, moves=int(len(moves)), pairs=int(pairs), launches=launches, upload_s=t1 - t0,
                 kernel_s=t2 - t1, download_s=t3 - t2)

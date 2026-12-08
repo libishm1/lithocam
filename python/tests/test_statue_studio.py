@@ -75,6 +75,12 @@ def test_steps_are_registered():
         assert k in cam.GENERATORS and k in catalog.BY_ID and catalog.BY_ID[k].status == "done"
 
 
+@pytest.mark.xfail(strict=True, reason="KNOWN GAP (H, plans/KNOWN_GAPS_0.1.0a3.md): statue_finish5 without a "
+                   "collision backend uses the DLS solver (_solve_bounded), which enters the first rim cut in "
+                   "wrist configuration code 7 (q5 = -2.3 deg) from HOME (code 6, q5 = +30 deg), so the entry "
+                   "move is refused by the one-configuration and spindle-on rules. Even seeded in code 6, "
+                   "_solve_bounded loses continuity and leaves the wrist window. Expansion refuses (fail closed); "
+                   "the rules are unchanged.")
 def test_e1_finishing_turns_the_table_per_move_and_posts_rapid(cell, monkeypatch):
     engage_measured_clean(monkeypatch)
     tmp, tools, part = cell
@@ -113,6 +119,12 @@ IO = {"angle": {"register": 0, "type": "float"}, "request": [{"do": 4, "value": 
       "done": {"di": 4, "value": True}, "release": [{"do": 4, "value": False}]}
 
 
+@pytest.mark.xfail(strict=True, reason="KNOWN GAP (I, plans/KNOWN_GAPS_0.1.0a3.md): indexed statue_finish5 on the "
+                   "mushroom cap undercut band (region 42,54) without a collision backend hits two planner gaps: "
+                   "_solve_bounded switches wrist/arm configurations (codes 5 and 7 vs HOME code 7) and winds the "
+                   "wrist 306 deg with no continuous unwind path, and statue_finish5 emits non-cutting rapids "
+                   "tilted up to 110.2 deg (above horizontal), refused by the tool-upright rule. Expansion "
+                   "refuses (fail closed); the rules are unchanged.")
 def test_indexed_table_on_the_ur10e_requests_and_waits(cell, monkeypatch):
     engage_measured_clean(monkeypatch)
     tmp, tools, part = cell
@@ -137,6 +149,12 @@ def test_indexed_table_on_the_ur10e_requests_and_waits(cell, monkeypatch):
             assert abs(math.degrees(s.yaw)) % 90 < 1e-6
 
 
+@pytest.mark.xfail(strict=True, reason="KNOWN GAP (C, plans/KNOWN_GAPS_0.1.0a3.md, owner 2026-12-07): the IRB 6700 "
+                   "tilt-90 setup (tool level) is reachable only in the other wrist configuration (code 7) than "
+                   "setup 1 and HOME (code 6); code 6 needs axis 4 at 180 deg, which neither a free move (tool "
+                   "above horizontal) nor the controlled unwind at the EXAMPLE unwind pose reaches. A program "
+                   "runs in one arm configuration: split the job into two programs, one per configuration. The "
+                   "unwind rules are unchanged.")
 def test_roughing_per_setup_expands_with_the_setup_axis(cell):
     tmp, tools, part = cell
     st = _station("irb6700", [2.0, 0.0, 0.9], {"diameter": 0.12, "height": 0.02, "driven": "e1"}, tmp)

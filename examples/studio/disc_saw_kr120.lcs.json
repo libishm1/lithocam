@@ -28,6 +28,8 @@
  "ruled_path": "",
  "turntable": null,
  "cell_io": "",
+ "link_limits": {"joint_speed_pct": 25.0, "max_travel_deg": 90.0, "note": "EXAMPLE values, set for your cell"},
+ "unwind": {"pose_deg": [0.0, -90.0, 90.0, 0.0, 90.0, 0.0], "spindle_rundown_s": 10.0, "note": "EXAMPLE values: teach the unwind pose and measure the run-down on your cell"},
  "programs": [
   {
    "name": "Saw",
@@ -36,6 +38,13 @@
      "kind": "comment",
      "params": {
       "text": "30 mm granite slab; feeds from the cutting data (lowest sourced granite values)"
+     },
+     "label": ""
+    },
+    {
+     "kind": "set_tool",
+     "params": {
+      "tool": "SAW350"
      },
      "label": ""
     },

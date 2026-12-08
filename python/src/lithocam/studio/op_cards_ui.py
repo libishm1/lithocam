@@ -45,6 +45,21 @@ PICTURE_H = 100
 GENERATING = {"wire_ruled", "disc_cut", "disc_comb", "disc_ruled", "polish"}
 RULED_STEPS = ("wire_ruled", "disc_ruled")
 PRINT_NEEDS_PART = ("print_planar", "print_spiral", "print_nonplanar")
+PRINT_NEEDS_NOZZLE = ("print_gcode", "print_planar", "print_spiral", "print_nonplanar")
+# What the step's own check refuses when the step is added as it comes (its catalogue defaults): the field that must
+# be given on the step. Each entry is the error the step gives on the built-in dome (UI journeys D5, 2026-12-05:
+# these cards said Ready and Generate ended in "nothing to simulate"). (key, words)
+NEEDS_ON_STEP = {
+    "set_tool": ("tool", "the tool"), "tool_change": ("tool", "the tool"),
+    "chamfer": ("width", "the chamfer width"), "engrave": ("paths", "the paths to engrave"),
+    "adaptive_raster": ("scallop", "the scallop height"), "core_drill": ("peck", "the peck depth"),
+    "rest": ("previous_tool_radius", "the previous tool"), "cal_frame": ("nominal", "the points to probe"),
+    "draw_svg": ("file", "the SVG or DXF file"), "draw_image": ("image", "the image file"),
+    "draw_text": ("text", "the text"),
+}
+# steps whose catalogue tool family is "any": the step carries no tool until one is chosen, and its pen or tool is
+# required (program: "needs a part, a stock and a tool")
+NEEDS_A_TOOL = ("draw_svg", "draw_image", "draw_text", "dots_conformal")
 
 
 # ---------------------------------------------------------------- schematics: tiny synthetic examples
@@ -274,7 +289,7 @@ SCHEMATICS = {
     "rough_plane": sch_zlevel, "raster": sch_follow, "waterline": sch_contours, "steep_shallow": sch_contours,
     "rest": sch_rest, "pencil": sch_rest, "adaptive_raster": lambda: sch_zigzag(7, True), "spiral": sch_contours,
     "indexed": sch_five_axis, "flank": lambda: sch_ruled(13), "surfacing5": sch_five_axis, "rotary4": sch_five_axis,
-    "statue_rough": sch_zlevel, "statue_finish5": sch_five_axis, "statue_rest": sch_rest, "statue_trace": sch_strokes,
+    "statue_rough": sch_zlevel, "statue_rest_rough": sch_rest, "statue_finish5": sch_five_axis, "statue_rest": sch_rest, "statue_trace": sch_strokes,
     "drill": sch_holes, "core_drill": sch_holes, "tap": lambda: sch_holes(1), "bore": lambda: sch_holes(1, True),
     "thread_mill": lambda: sch_holes(1, True),
     "polish": lambda: sch_zigzag(9), "slice_passes": sch_five_axis, "sand": lambda: sch_zigzag(9),
@@ -544,7 +559,25 @@ def op_state(spec, station, tools: List, part_loaded: bool) -> OpState:
                 s.blockers.append("The tool library is empty.")
         elif not fitting_tools(spec, station, tools):
             s.blockers.append("The tool library has no {}.".format(_tool_words(spec)))
-    # notes
+    # notes: what must be given before the step makes motion (never "Ready" while a required input is missing)
+    if spec.id in NEEDS_A_TOOL:
+        if not tools:
+            s.blockers.append("The tool library is empty.")
+        else:
+            s.notes.append("Choose its tool on the step.")
+    if spec.id in NEEDS_ON_STEP:
+        s.notes.append("Give {} on the step.".format(NEEDS_ON_STEP[spec.id][1]))
+    if spec.id in PRINT_NEEDS_NOZZLE:
+        from .print_ops import EXTRUDER_NOZZLE_MM
+        sp = getattr(station, "spindle", None)          # the key print_ops reads the preset nozzle with
+        try:
+            key = sp if isinstance(sp, str) else getattr(station.spindle_model(), "id", "")
+        except Exception:   # noqa: BLE001
+            key = ""
+        if key not in EXTRUDER_NOZZLE_MM:
+            s.notes.append("No extruder: choose one, or give the nozzle.")
+    if spec.id == "print_trim":
+        s.notes.append("Add a print step before it.")
     if any(k == "table" for k, *_ in spec.params) and no_external_axis(station):
         s.notes.append("The table cannot turn with this robot. Use the table index.")
     if spec.id == "polish":

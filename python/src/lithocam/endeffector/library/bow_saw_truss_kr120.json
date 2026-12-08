@@ -1,0 +1,1232 @@
+{
+ "schema": "lithocam.end_effector/1",
+ "id": "bow_saw_truss_kr120",
+ "name": "Diamond-wire bow saw (KR120), aluminium truss, 846 mm wire span, 18 mm plate, 95 mm members (example size)",
+ "kind": "wire_saw",
+ "units": {
+  "length": "mm",
+  "angle": "deg",
+  "mass": "kg"
+ },
+ "source": "built 2026-12-05 by build_bow_kr120_w95_t18.py from params_kr120_w95_t18.json in the author's workspace outputs/2026-12-02/wire_bow_model/ (the bow v3 generator and method, members 95 mm, plate 18 mm; all geometry and motor values EXAMPLE; span from a 510 mm stock chord and 450 mm throat with 50 mm side clearance, EXAMPLE inputs)",
+ "note": "Convex collision set: one box per truss member, cylinders for pulleys, axles, flange, boss and motor. Wire return run, hoses and cables are not modelled. Mass, COG and inertia are CAD values: aluminium 2700 kg/m3 truss and hub (26.23 kg), stainless 7930 kg/m3 spoked pulleys and axles (31.73 kg), 24.0 kg EXAMPLE motor. Head changer not included.",
+ "bodies": [
+  {
+   "name": "flange",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     0.0,
+     0.0,
+     10.0
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 200,
+   "length": 20
+  },
+  {
+   "name": "boss",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     0.0,
+     0.0,
+     50.0
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 120,
+   "length": 60
+  },
+  {
+   "name": "hub_plate",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     0.0,
+     0.0,
+     90.0
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    400,
+    160,
+    20
+   ]
+  },
+  {
+   "name": "m_o0_l_t_m",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -100.0,
+     0.0,
+     147.5
+    ],
+    "rpy": [
+     0.0,
+     -0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    295.0,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_t_m_o0_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     100.0,
+     0.0,
+     147.5
+    ],
+    "rpy": [
+     0.0,
+     -0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    295.0,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i0_l_i0_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     0.0,
+     0.0,
+     307.5
+    ],
+    "rpy": [
+     0.0,
+     -0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    315.0,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_t_m_i0_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -55.0,
+     0.0,
+     227.5
+    ],
+    "rpy": [
+     0.0,
+     -124.5085,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    289.165,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_t_m_i0_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     55.0,
+     0.0,
+     227.5
+    ],
+    "rpy": [
+     0.0,
+     -55.4915,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    289.165,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i0_r_i1_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     165.31,
+     0.0,
+     307.5
+    ],
+    "rpy": [
+     0.0,
+     -0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    205.62,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_o0_r_o1_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     258.935,
+     0.0,
+     142.25
+    ],
+    "rpy": [
+     0.0,
+     5.0904,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    213.337,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i0_r_o0_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     155.0,
+     0.0,
+     227.5
+    ],
+    "rpy": [
+     0.0,
+     60.6422,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    278.576,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i0_r_o1_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     213.935,
+     0.0,
+     222.25
+    ],
+    "rpy": [
+     0.0,
+     39.3594,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    363.849,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i1_r_i2_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     275.93,
+     0.0,
+     307.5
+    ],
+    "rpy": [
+     0.0,
+     -0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    205.62,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_o1_r_o2_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     376.805,
+     0.0,
+     131.751
+    ],
+    "rpy": [
+     0.0,
+     5.0904,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    213.337,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i1_r_o1_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     269.245,
+     0.0,
+     222.25
+    ],
+    "rpy": [
+     0.0,
+     60.3003,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    291.285,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_o1_r_i2_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     324.555,
+     0.0,
+     222.25
+    ],
+    "rpy": [
+     0.0,
+     -85.5163,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    266.023,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i2_r_i3_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     354.182,
+     0.0,
+     406.875
+    ],
+    "rpy": [
+     0.0,
+     -77.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    298.978,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_o2_r_o3_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     432.557,
+     0.0,
+     271.126
+    ],
+    "rpy": [
+     0.0,
+     -91.2606,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    384.32,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i2_r_o2_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     383.49,
+     0.0,
+     217.0
+    ],
+    "rpy": [
+     0.0,
+     60.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    304.0,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i2_r_o3_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     380.307,
+     0.0,
+     361.625
+    ],
+    "rpy": [
+     0.0,
+     -47.8059,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    241.112,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i3_r_a_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     400.067,
+     0.0,
+     605.625
+    ],
+    "rpy": [
+     0.0,
+     -77.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    298.978,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_o3_r_a_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     426.192,
+     0.0,
+     560.375
+    ],
+    "rpy": [
+     0.0,
+     -91.2606,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    384.32,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i3_r_o3_r",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     403.25,
+     0.0,
+     461.0
+    ],
+    "rpy": [
+     0.0,
+     60.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    199.5,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i0_l_i1_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -165.31,
+     0.0,
+     307.5
+    ],
+    "rpy": [
+     0.0,
+     -180.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    205.62,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_o0_l_o1_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -258.935,
+     0.0,
+     142.25
+    ],
+    "rpy": [
+     0.0,
+     174.9096,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    213.337,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i0_l_o0_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -155.0,
+     0.0,
+     227.5
+    ],
+    "rpy": [
+     0.0,
+     119.3578,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    278.576,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i0_l_o1_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -213.935,
+     0.0,
+     222.25
+    ],
+    "rpy": [
+     0.0,
+     140.6406,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    363.849,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i1_l_i2_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -275.93,
+     0.0,
+     307.5
+    ],
+    "rpy": [
+     0.0,
+     -180.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    205.62,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_o1_l_o2_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -376.805,
+     0.0,
+     131.751
+    ],
+    "rpy": [
+     0.0,
+     174.9096,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    213.337,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i1_l_o1_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -269.245,
+     0.0,
+     222.25
+    ],
+    "rpy": [
+     0.0,
+     119.6997,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    291.285,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_o1_l_i2_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -324.555,
+     0.0,
+     222.25
+    ],
+    "rpy": [
+     0.0,
+     -94.4837,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    266.023,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i2_l_i3_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -354.182,
+     0.0,
+     406.875
+    ],
+    "rpy": [
+     0.0,
+     -103.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    298.978,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_o2_l_o3_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -432.557,
+     0.0,
+     271.126
+    ],
+    "rpy": [
+     0.0,
+     -88.7394,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    384.32,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i2_l_o2_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -383.49,
+     0.0,
+     217.0
+    ],
+    "rpy": [
+     0.0,
+     120.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    304.0,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i2_l_o3_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -380.307,
+     0.0,
+     361.625
+    ],
+    "rpy": [
+     0.0,
+     -132.1941,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    241.112,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i3_l_a_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -400.067,
+     0.0,
+     605.625
+    ],
+    "rpy": [
+     0.0,
+     -103.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    298.978,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_o3_l_a_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -426.192,
+     0.0,
+     560.375
+    ],
+    "rpy": [
+     0.0,
+     -88.7394,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    384.32,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "m_i3_l_o3_l",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     -403.25,
+     0.0,
+     461.0
+    ],
+    "rpy": [
+     0.0,
+     120.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    199.5,
+    18,
+    95
+   ],
+   "note": "truss member incl. its rounded ends"
+  },
+  {
+   "name": "pulley_a",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     -423.01,
+     50.0,
+     705.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 300,
+   "length": 50,
+   "note": "pitch diameter (wire seat)"
+  },
+  {
+   "name": "pulley_a_lip_in",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     -423.01,
+     34.0,
+     705.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 320,
+   "length": 18.0,
+   "note": "groove lip beside the wire"
+  },
+  {
+   "name": "pulley_a_lip_out",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     -423.01,
+     66.0,
+     705.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 320,
+   "length": 18.0,
+   "note": "groove lip beside the wire"
+  },
+  {
+   "name": "axle_a",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     -423.01,
+     29.5,
+     705.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 40,
+   "length": 41.0
+  },
+  {
+   "name": "pulley_b",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     423.01,
+     50.0,
+     705.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 300,
+   "length": 50,
+   "note": "pitch diameter (wire seat)"
+  },
+  {
+   "name": "pulley_b_lip_in",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     423.01,
+     34.0,
+     705.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 320,
+   "length": 18.0,
+   "note": "groove lip beside the wire"
+  },
+  {
+   "name": "pulley_b_lip_out",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     423.01,
+     66.0,
+     705.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 320,
+   "length": 18.0,
+   "note": "groove lip beside the wire"
+  },
+  {
+   "name": "axle_b",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     423.01,
+     29.5,
+     705.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 40,
+   "length": 41.0
+  },
+  {
+   "name": "guide_pulley_a",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     -170.0,
+     50.0,
+     215.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 120,
+   "length": 40
+  },
+  {
+   "name": "guide_pulley_b",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     170.0,
+     50.0,
+     215.0
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 120,
+   "length": 40
+  },
+  {
+   "name": "drive_pulley",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     269.245,
+     50.0,
+     222.25
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 200,
+   "length": 60
+  },
+  {
+   "name": "motor_adapter",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     269.245,
+     -16.5,
+     222.25
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    220,
+    15,
+    220
+   ]
+  },
+  {
+   "name": "motor",
+   "shape": "cylinder",
+   "origin": {
+    "xyz": [
+     269.245,
+     -194.0,
+     222.25
+    ],
+    "rpy": [
+     90.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "diameter": 200,
+   "length": 340
+  },
+  {
+   "name": "terminal_box",
+   "shape": "box",
+   "origin": {
+    "xyz": [
+     269.245,
+     -194.0,
+     77.25
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "role": "rigid",
+   "size": [
+    120,
+    120,
+    90
+   ]
+  }
+ ],
+ "tcp": [
+  {
+   "name": "wire_mid",
+   "origin": {
+    "xyz": [
+     0.0,
+     50.0,
+     855.0
+    ],
+    "rpy": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "note": "middle of the cutting wire; x along the wire, z the travel into the cut"
+  }
+ ],
+ "wire": {
+  "guide_a": [
+   -423.01,
+   50,
+   855.0
+  ],
+  "guide_b": [
+   423.01,
+   50,
+   855.0
+  ],
+  "travel": [
+   0.0,
+   0.0,
+   1.0
+  ],
+  "diameter_mm": 7,
+  "span_mm": 846.02,
+  "guide_bodies": [
+   "pulley_a",
+   "pulley_b"
+  ],
+  "tcp": "wire_mid"
+ },
+ "mass": {
+  "total_kg": 81.96,
+  "cog_mm": [
+   102.2,
+   -38.0,
+   355.9
+  ],
+  "inertia_kgm2": [
+   [
+    6.021,
+    0.875,
+    1.221
+   ],
+   [
+    0.875,
+    12.618,
+    -1.03
+   ],
+   [
+    1.221,
+    -1.03,
+    8.783
+   ]
+  ],
+  "density_kg_m3": null,
+  "source": "CAD mass properties of variant w95_t18 (the author's workspace outputs/2026-12-02/wire_bow_model/mass_props_kr120_w95_t18.json); params the author's workspace outputs/2026-12-02/wire_bow_model/params_kr120_w95_t18.json; in-plane stiffness check PASSED (the author's workspace outputs/2026-12-02/wire_bow_model/stiffness_kr120_w95_t18.json: span change -0.466 mm vs 1.0 mm EXAMPLE limit, max stress 13.2 MPa vs 125 MPa EXAMPLE limit, 2000 N EXAMPLE wire tension); EXAMPLE motor 24.0 kg; inertia about the COG in tool0 axes [kg m^2]"
+ },
+ "io": {
+  "requires": [
+   "wire"
+  ]
+ }
+}

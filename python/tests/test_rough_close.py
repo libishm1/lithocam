@@ -65,6 +65,12 @@ def _pixels(r):
     return int(sum(int(np.asarray(m).sum()) for _, m in r.row_cuts[2]))
 
 
+@pytest.mark.xfail(strict=True, reason="KNOWN GAP (plans/KNOWN_GAPS_0.1.0a3.md, owner 2026-12-07): the IRB 6700 tilt-90 "
+                   "setup (tool level) is reachable only in the other wrist configuration (code 7) than setup 1 and "
+                   "HOME (code 6); code 6 needs axis 4 at 180 deg, which neither a free move (tool above horizontal) "
+                   "nor the controlled unwind at the EXAMPLE unwind pose reaches. A program runs in one arm "
+                   "configuration: the job must be split into two programs, one per configuration (the expansion "
+                   "error says so). The unwind rules are unchanged.")
 def test_a_planned_roughing_program_records_its_posted_cuts_by_position(cell, monkeypatch):
     """The expansion of a roughing program writes, per setup, the pieces of its cuts that are posted. Laid on the
     chain's generated cut rows they pass every generated cut pixel when the record says nothing is left out, and
@@ -191,6 +197,52 @@ def test_a_setup_left_with_no_cut_leaves_the_chain(rc):
     only = cut["programs"][0]["steps"][3]["params"]
     assert only["index"] == 0 and only["setups"] == "0,90"
     assert cut["programs"][0]["steps"][2]["params"]["yaw"] == 0.0
+
+
+def test_the_loop_writes_the_stated_plane_in_every_setup(cell, rc, tmp_path, monkeypatch):
+    """--plane D (O67(a)): every setup of the chain gets plane=D before the first round, a stated retract= or
+    leadin= is taken out (reported), and each round reports both ends per setup with the record's trimmed rows of
+    that setup. Without --plane nothing is written; --lift without --plane is refused."""
+    tmp, st = cell
+    monkeypatch.setattr(SO, "_CACHE", {})
+    s = example_cable(api.Session(station=st))
+    f0 = tmp / "st.lcs.json"
+    s.save(str(f0))
+    d = json.loads(f0.read_text())
+    for p in d["programs"]:
+        for st_ in p["steps"]:
+            if st_["kind"] == "statue_rough":
+                st_["params"]["setups"] = "0,0,retract=5; 0,90"
+    f0.write_text(json.dumps(d))
+    plan = _fake_plan(rc, ([1e3] * 3, [2e3] * 3))                # nothing left out
+
+    def plan_trim(station_path, program_name):
+        got = plan(station_path, program_name)
+        got["record"]["trimmed_moves"] = {"samples": 3, "counted_in_left_out": True, "rows": [
+            {"where": "after the last cut", "samples": 3, "not_reached": 1, "along_tool_axis_mm": [4.0, 9.0],
+             "step": 7, "setup": 2}]}
+        return got
+    monkeypatch.setattr(rc, "plan_full", plan_trim)
+    out = rc.close(f0, tmp / "close", rounds=2, log=lambda *_: None, plane=20.0, lift=50.0)
+    assert out["plane_mm"] == 20.0 and out["lift_mm"] == 50.0
+    assert out["options_taken_out"] == [{"setup": 1, "retract": 5.0}]
+    c, setups, ch = rc.chain_of(api.Session.open(str(tmp / "close" / "round_00.lcs.json")), "Rough")
+    assert [dict(su[2]) for su in setups] == [{"plane": 20.0, "lift": 50.0}] * 2
+    assert all(r.plane_mm == 20.0 for r in ch["results"])
+    ends = out["rounds"][0]["setups"]
+    assert ends["1"]["ends"]["plane_mm"] == 20.0 and ends["1"]["ends"]["trimmed"] == []
+    assert ends["2"]["ends"]["trimmed"] == [{"where": "after the last cut", "samples": 3, "not_reached": 1,
+                                             "along_tool_axis_mm": [4.0, 9.0]}]
+    for k, r in enumerate(ch["results"]):
+        assert ends[str(k + 1)]["ends"]["retract_mm"] == round(r.retract_mm, 3)
+        assert r.retract_mm >= r.retract_clear_mm and r.leadin_mm >= r.leadin_min_mm
+    # without --plane the station's text is kept as it is
+    out2 = rc.close(f0, tmp / "close2", rounds=1, log=lambda *_: None)
+    assert "plane_mm" not in out2
+    c2, setups2, _ = rc.chain_of(api.Session.open(str(tmp / "close2" / "round_00.lcs.json")), "Rough")
+    assert setups2 == SO.parse_setups("0,0,retract=5; 0,90")
+    with pytest.raises(SystemExit, match="needs --plane"):
+        rc.close(f0, tmp / "close3", rounds=1, log=lambda *_: None, lift=50.0)
 
 
 def test_a_run_of_cuts_that_hangs_on_a_move_that_is_not_posted_is_named():

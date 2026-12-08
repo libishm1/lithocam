@@ -5,8 +5,9 @@ Every colour the Studio shows comes from TOKENS: the window palette, the state w
 Blocked), the list and tree texts, the banners, the badges, the plots, the 3D view (ground, grid, toolpath, the
 scene) and the HTML fragments of the panels. A panel names a token; it never writes a colour. The light values are
 the Studio's look before this module (Qt Fusion's light palette and the colours the panels used), except the
-tokens of LIGHT_BEFORE, darkened in their own hue by the owner's ruling of 2026-11-23. In both looks text and
-marks are at least 4.5 to 1 on their ground, controls, outlines and graphics at least 3 to 1 (CONTRAST_PAIRS).
+tokens of LIGHT_BEFORE, darkened in their own hue by the owner's rulings of 2026-11-23 and 2026-12-05. In both
+looks text and marks are at least 4.5 to 1 on their ground, controls, outlines and graphics at least 3 to 1
+(CONTRAST_PAIRS).
 
 Modes (MODES): "system" follows the colour scheme of Windows, also while the Studio runs; "light"; "dark". The
 window keeps the choice in the user's settings (Studio.set_colour_mode). Switching changes colours only: no plan,
@@ -97,14 +98,15 @@ TOKENS: Dict[str, Tuple[str, str]] = {
     "badge_colours": ("#455a64", "#455a64"),
     "badge_robots": ("#546e7a", "#546e7a"),
     "badge_letter": ("#ffffff", "#ffffff"),
-    # the category colours of the catalog (badges, card accents, path sketches)
-    "cat_robot": ("#3d7bd9", "#3d7bd9"),
+    # the category colours of the catalog (badges, card accents, path sketches). White badge letters on them are
+    # text: 4.5 to 1 (CONTRAST_PAIRS); five were darkened in their own hue on 2026-12-05 (LIGHT_BEFORE)
+    "cat_robot": ("#3273d7", "#3273d7"),
     "cat_setup": ("#6c6f7d", "#6c6f7d"),
-    "cat_stone": ("#b5651d", "#b5651d"),
-    "cat_2_5_axis": ("#2f9e44", "#2f9e44"),
-    "cat_3_axis": ("#1c7ed6", "#1c7ed6"),
+    "cat_stone": ("#b0621c", "#b0621c"),
+    "cat_2_5_axis": ("#28863a", "#28863a"),
+    "cat_3_axis": ("#1b78cc", "#1b78cc"),
     "cat_5_axis": ("#ae3ec9", "#ae3ec9"),
-    "cat_holes": ("#e8590c", "#e8590c"),
+    "cat_holes": ("#ca4d0a", "#ca4d0a"),
     "cat_finishing": ("#c2255c", "#c2255c"),
     "cat_printing": ("#0b7285", "#0b7285"),
     "cat_drawing": ("#5f3dc4", "#5f3dc4"),
@@ -190,7 +192,11 @@ LIGHT_BEFORE: Dict[str, str] = {
     "badge_planned": "#9aa0a6", "axis_y": "#4ccc4c", "axis_z": "#4c80ff", "frame_y": "#33cc4c", "gizmo": "#f2f2f2",
     "gizmo_hot": "#ffd933", "path_air": "#7399d9", "path_bad": "#ff1a1a", "path_cut": "#ff8c1a", "piece_contact":
     "#f2a61a", "piece_ok": "#4cbf59", "scene_stock_edge": "#f2d94c", "view_bg": "#262a31", "view_grid": "#5c616b",
-    "view_grid_axis": "#80858f", "view_mark": "#ffd933"}
+    "view_grid_axis": "#80858f", "view_mark": "#ffd933",
+    # owner 2026-12-05 (UI skills test F6): the category badges keep their scheme, darkened in their own hue until
+    # the white letter is 4.5 to 1 (they were 4.17, 4.34, 3.45, 4.20 and 3.58 to 1)
+    "cat_robot": "#3d7bd9", "cat_stone": "#b5651d", "cat_2_5_axis": "#2f9e44", "cat_3_axis": "#1c7ed6",
+    "cat_holes": "#e8590c"}
 
 # pairs the contrast test checks in both looks (foreground, ground, least ratio)
 CONTRAST_PAIRS: List[Tuple[str, str, float]] = [
@@ -217,6 +223,11 @@ CONTRAST_PAIRS: List[Tuple[str, str, float]] = [
     # the white letters of the badges the owner ruled on (2026-11-23): text, 4.5 to 1
     ("badge_letter", "badge_partial", 4.5), ("badge_letter", "badge_stock", 4.5),
     ("badge_letter", "badge_planned", 4.5),
+    # and on every category badge (toolbar, Operations chips, card accents; 2026-12-05)
+    ("badge_letter", "cat_robot", 4.5), ("badge_letter", "cat_setup", 4.5), ("badge_letter", "cat_stone", 4.5),
+    ("badge_letter", "cat_2_5_axis", 4.5), ("badge_letter", "cat_3_axis", 4.5), ("badge_letter", "cat_5_axis", 4.5),
+    ("badge_letter", "cat_holes", 4.5), ("badge_letter", "cat_finishing", 4.5),
+    ("badge_letter", "cat_printing", 4.5), ("badge_letter", "cat_drawing", 4.5),
     # the toolpath, the grid and the overlays on the 3D ground of each look (graphics: 3 to 1)
     ("path_cut", "view_bg", 3.0), ("path_air", "view_bg", 3.0), ("path_bad", "view_bg", 3.0),
     ("view_alert", "view_bg", 3.0), ("view_grid", "view_bg", 3.0), ("view_grid_axis", "view_bg", 3.0),
@@ -306,9 +317,7 @@ def on_change(callback: Callable[[], None]) -> None:
 
 
 def remove_callback(callback: Callable[[], None]) -> None:
-    for r in list(_callbacks):
-        if r() is None or r() == callback:
-            _callbacks.remove(r)
+    _callbacks[:] = [r for r in _callbacks if r() is not None and r() != callback]
 
 
 def css(widget, template: str) -> None:
@@ -422,14 +431,16 @@ def _changed() -> None:
         except RuntimeError:   # the widget went away meanwhile
             pass
     for r in list(_callbacks):
+        if not any(x is r for x in _callbacks):
+            continue
         cb = r()
         if cb is None:                 # its owner is gone
-            _callbacks.remove(r)
+            _callbacks[:] = [x for x in _callbacks if x is not r]
             continue
         try:
             cb()
         except RuntimeError:           # its Qt object was deleted
-            remove_callback(cb)
+            _callbacks[:] = [x for x in _callbacks if x is not r and x() is not None]
 
 
 # ---------------------------------------------------------------- Qt

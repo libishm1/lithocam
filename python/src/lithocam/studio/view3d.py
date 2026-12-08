@@ -21,6 +21,13 @@ from . import theme
 from .gizmo import Camera, Gizmo, ring_points
 from .kinematics import Robot
 
+# the rotations that turn the unit arrow (drawn along +z) onto handle axis k: column k of the handle frame, the axis
+# studio.gizmo picks and drags along (Rk @ z = +e_k; the y arrow was drawn along -y before 2026-12-04, so the drawn
+# green arrow and the picked one pointed opposite ways)
+GIZMO_ARROW_ROT = (np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]], float),      # z -> +x
+                   np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], float),      # z -> +y
+                   np.eye(3))                                                # z -> +z
+
 
 # ---------------------------------------------------------------- geometry helpers
 def box_tris(size: Sequence[float]) -> np.ndarray:
@@ -43,6 +50,22 @@ def cylinder_tris(r: float, length: float, segs: int = 24, z0: Optional[float] =
         p0, p1 = ring[i], ring[j]
         t += [((*p0, lo), (*p1, lo), (*p1, hi)), ((*p0, lo), (*p1, hi), (*p0, hi)),
               ((0, 0, hi), (*p0, hi), (*p1, hi)), ((0, 0, lo), (*p1, lo), (*p0, lo))]
+    return np.array(t, dtype=float)
+
+
+def sphere_tris(r: float, rings: int = 8, segs: int = 16) -> np.ndarray:
+    t = []
+    for i in range(rings):
+        p0, p1 = math.pi * i / rings, math.pi * (i + 1) / rings
+        z0, r0 = r * math.cos(p0), r * math.sin(p0)
+        z1, r1 = r * math.cos(p1), r * math.sin(p1)
+        for j in range(segs):
+            a0, a1 = 2 * math.pi * j / segs, 2 * math.pi * (j + 1) / segs
+            q00 = (r0 * math.cos(a0), r0 * math.sin(a0), z0)
+            q01 = (r0 * math.cos(a1), r0 * math.sin(a1), z0)
+            q10 = (r1 * math.cos(a0), r1 * math.sin(a0), z1)
+            q11 = (r1 * math.cos(a1), r1 * math.sin(a1), z1)
+            t += [(q00, q10, q11), (q00, q11, q01)]
     return np.array(t, dtype=float)
 
 
@@ -178,6 +201,11 @@ _UNLIT = {
 }
 
 
+# HOLDER_TF_LAST (task 102, 2026-12-07): on Linux with PySide6 6.12.1, QMaterial.effect() never returns (100 % CPU in
+# Shiboken::Object::setParentReturnValueHeuristics) when the material sits two or more levels under an entity that was
+# given a component from Python (holder.addComponent(QTransform)). PySide6 6.12.0 on Windows is not affected. So
+# nothing calls effect() (unlit_material, points_entity, CellView._on_top) under such a holder: a holder gets its
+# transform after its children are built, or its lines carry their own transform under a plain holder.
 def unlit_material(ent, alpha: float = 1.0):
     """A per-vertex-colour material without lighting (see _UNLIT). Marked `lithocam_unlit` for the tests."""
     mat = Qt3DExtras.QPerVertexColorMaterial(ent)
@@ -569,6 +597,82 @@ class CellView:
             self._tcp_tf.setMatrix(qmatrix(tcp))
             if getattr(self, "_tool_tf", None) is not None:
                 self._tool_tf.setMatrix(qmatrix(self._tool_flange(tcp)))
+            if getattr(self, "_cone_tf", None) is not None:     # the cones stand at the tool tip, axes in the world
+                T = np.eye(4)
+                T[:3, 3] = np.asarray(tcp, float)[:3, 3]
+                self._cone_tf.setMatrix(qmatrix(T))
+
+    # the cell (studio.cell_setup.display): enclosure bodies see-through, zones as outlines, the cones at the tool
+    # until 2026-12-07 the bodies were faces only, alpha 0.22, one light grey in both themes, and did not show in a
+    # visible Studio. Likely causes (not confirmed offscreen): faint alpha on the light floor, back faces culled when
+    # a fence box is seen from inside, the alpha pass writing no depth. Now each body also has its edges as opaque
+    # lines in the theme's text colour (as the zones' outlines), and alpha 0.3
+    CELL_ALPHA = 0.3
+
+    @staticmethod
+    def _body_edges(box, capsule, T) -> Optional[np.ndarray]:
+        """The edges (m, 2, 3) of a cell body in the world: a box's 12 edges, or the holding cylinder's two rings and
+        four lines."""
+        T = np.asarray(T, float)
+        if box is not None:
+            from .cell_setup import box_edges
+            return box_edges(box, T)
+        if capsule is None:
+            return None
+        r, h = float(capsule[0]), float(capsule[1]) / 2.0 + float(capsule[0])
+        a = np.linspace(0, 2 * math.pi, 25)
+        segs = []
+        for z in (-h, h):
+            ring = np.stack([r * np.cos(a), r * np.sin(a), np.full_like(a, z)], 1)
+            segs += [[ring[i], ring[i + 1]] for i in range(len(a) - 1)]
+        for k in range(4):
+            c, s = r * math.cos(k * math.pi / 2), r * math.sin(k * math.pi / 2)
+            segs.append([[c, s, -h], [c, s, h]])
+        P = np.asarray(segs, float).reshape(-1, 3) @ T[:3, :3].T + T[:3, 3]
+        return P.reshape(-1, 2, 3)
+
+    def set_cell(self, shown: Optional[dict]):
+        """Draw the cell's enclosure bodies (see-through boxes and capsules; a plane as its slab), its keep-out and
+        keep-in zones (outlines: keep-out in the alert colour, keep-in in the ready colour) and every tool-direction cone
+        in force at the tool tip. `shown`: cell_setup.display(station), or None to clear. Display only: the checks use
+        the cell's own bodies."""
+        if not shown:
+            self._replace("cell", [])
+            self._cone_tf = None
+            return
+        ents = []
+        for label, kind, box, T, capsule in shown.get("bodies", []):
+            if box is not None:
+                tris = box_tris(box)
+            elif capsule is not None:
+                # the cylinder that holds the capsule (its two half-sphere ends included): never drawn smaller
+                tris = cylinder_tris(float(capsule[0]), float(capsule[1]) + 2.0 * float(capsule[0]), 20)
+            else:
+                continue                       # a mesh body: drawn by its outline only when it is loaded (not here)
+            e, tf = mesh_entity(self.root, tris, theme.rgb("scene_cell_box"), self.CELL_ALPHA)
+            tf.setMatrix(qmatrix(T))
+            ents.append(e)
+            edges = self._body_edges(box, capsule, T)
+            if edges is not None and len(edges):
+                le, _ = lines_entity(self.root, edges, np.tile(theme.rgb("text"), (len(edges), 1)))
+                ents.append(le)
+        for name, kind, segs in shown.get("zones", []):
+            rgb = theme.rgb("view_alert") if kind == "keep_out" else theme.rgb("state_ready")
+            e, _ = lines_entity(self.root, np.asarray(segs, float), np.tile(rgb, (len(segs), 1)))
+            ents.append(e)
+        self._cone_tf = None
+        if shown.get("cones"):
+            # every cone in one line entity that carries its own transform, under a plain holder (no component) on the
+            # root (task 102, 2026-12-07): the lines were drawn under a holder that already carried a QTransform, and on
+            # Linux (PySide6 6.12.1) mat.effect() spun for ever there (see HOLDER_TF_LAST)
+            from .cell_setup import cone_segments
+            holder = Qt3DCore.QEntity(self.root)
+            segs = np.concatenate([np.asarray(cone_segments(axis, half), float).reshape(-1, 2, 3)
+                                   for axis, half, name in shown["cones"]])
+            _, tf = lines_entity(holder, segs, np.tile(theme.rgb("view_mark"), (len(segs), 1)))
+            ents.append(holder)
+            self._cone_tf = tf
+        self._replace("cell", ents)
 
     # TCP handle (studio.gizmo): arrows translate, rings rotate, the centre square moves in the screen plane
     @property
@@ -600,11 +704,8 @@ class CellView:
     def _draw_gizmo(self, hot):
         """Unit-size handle in its own frame; the transform scales it to a constant size on screen."""
         holder = Qt3DCore.QEntity(self.root)
-        tf = Qt3DCore.QTransform(holder)
-        holder.addComponent(tf)
-        Rk = [np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]], float),     # z -> x
-              np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], float),     # z -> y
-              np.eye(3)]
+        tf = Qt3DCore.QTransform(holder)       # added last (HOLDER_TF_LAST)
+        Rk = GIZMO_ARROW_ROT
         for k in range(3):
             rgb = theme.rgb("gizmo_hot") if hot == ("axis", k) else self.AXIS_RGB[k]
             shaft = cylinder_tris(0.018, 0.62, 10, z0=0.22)
@@ -625,6 +726,7 @@ class CellView:
         cols += [rgb] * 4
         e2, _ = lines_entity(holder, np.array(segs), np.array(cols))
         self._on_top(holder)
+        holder.addComponent(tf)
         self._replace("gizmo", [holder])
         self._gizmo_tf = tf
         self._place_gizmo()
@@ -663,6 +765,56 @@ class CellView:
             t = cylinder_tris(d / 2000, length / 1000, 40 if d > 150 else 28, z0=0.0)
             t = t @ F[:3, :3].T + F[:3, 3] / 1000
             mesh_entity(holder, t, self.SPINDLE_RGB.get(name, self.SPINDLE_RGB["body"]))
+        self._replace("tool", [holder])
+        self._tool_tf = tf
+
+    def set_end_effector(self, ee, wire_diameter_mm: float = 0.0, tcp_offset: Optional[np.ndarray] = None):
+        """Draw a lithocam.endeffector.EndEffector on the flange (replaces the cell URDF bow when a wire_saw file is
+        active on the station)."""
+        from .. import endeffector as _E
+        self._tool_off = np.eye(4) if tcp_offset is None else tcp_offset
+        if ee is None:
+            self._replace("tool", [])
+            self._tool_tf = None
+            return
+        holder = Qt3DCore.QEntity(self.root)
+        tf = Qt3DCore.QTransform(holder)       # added last (HOLDER_TF_LAST)
+        for b in ee.data.get("bodies", []):
+            T = ee.body_frame(b).copy()
+            T[:3, 3] *= 1e-3
+            sh = b["shape"]
+            if sh == "box":
+                tris = box_tris([float(v) * 1e-3 for v in b["size"]])
+                rgb = theme.rgb("scene_cell_box")
+            elif sh == "cylinder":
+                tris = cylinder_tris(float(b["diameter"]) * 0.5e-3, float(b["length"]) * 1e-3, 24)
+                rgb = theme.rgb("spindle_flutes" if b.get("role") == "cutting" else "spindle_plate")
+            elif sh == "sphere":
+                tris = sphere_tris(float(b["diameter"]) * 0.5e-3)
+                rgb = theme.rgb("spindle_plate")
+            else:
+                V, F = _E.read_mesh(ee.mesh_path(b["file"]), b.get("scale", 1.0))
+                tris = (V * 1e-3)[F]
+                rgb = theme.rgb("scene_cell_mesh")
+            mesh_entity(holder, apply(T, tris), rgb)
+        if ee.kind == "wire_saw":
+            a_mm, b_mm = ee.wire_line()
+            a, b_pt = a_mm * 1e-3, b_mm * 1e-3
+            d_mm, _ = ee.wire_diameter(wire_diameter_mm)
+            u = b_pt - a
+            L = float(np.linalg.norm(u))
+            if L > 1e-6:
+                z = u / L
+                ref = np.array([1.0, 0.0, 0.0]) if abs(z[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+                x = np.cross(ref, z)
+                x /= np.linalg.norm(x)
+                Tw = np.eye(4)
+                Tw[:3, :3] = np.column_stack([x, np.cross(z, x), z])
+                Tw[:3, 3] = 0.5 * (a + b_pt)
+                mesh_entity(holder, apply(Tw, cylinder_tris(max(d_mm * 0.5e-3, 0.002), L, 12)),
+                            theme.rgb("spindle_flutes"))
+                lines_entity(holder, np.array([[a, b_pt]]), np.array([theme.rgb("spindle_flutes")]))
+        holder.addComponent(tf)
         self._replace("tool", [holder])
         self._tool_tf = tf
 

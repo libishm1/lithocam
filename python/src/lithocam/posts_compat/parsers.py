@@ -382,6 +382,25 @@ def parse_files(files: Dict[str, str], kind: str, main: Optional[str] = None, **
     raise ValueError("no parser '{}'".format(kind))
 
 
+def read_by(files: Dict[str, str], kind: str, main: Optional[str] = None) -> set:
+    """The files parse_files reads for `kind` (round 11: folder mode refuses a program file no parser reads). VAL3:
+    the start.pgx parse_val3 takes and its .dtx; KRL: the main file and its .dat; the others: the main file."""
+    main = main or next(iter(files))
+    if kind == "val3":
+        for path in sorted(files):
+            if not path.endswith("start.pgx") or "movej(" not in files[path] and "movel(" not in files[path]:
+                continue
+            folder = str(PurePosixPath(path).parent)
+            dtx = [p for p in files if p.endswith(".dtx") and str(PurePosixPath(p).parent) == folder]
+            if dtx:
+                return {path, dtx[0]}
+        return set()
+    if kind == "krl":
+        stem = str(PurePosixPath(main).with_suffix(""))
+        return {main} | {p for p in files if p.lower() == (stem + ".dat").lower()}
+    return {main}
+
+
 def parse(text: Union[str, Dict[str, str]], kind: str, **opt) -> List[Event]:
     if isinstance(text, dict):
         return parse_files(text, kind, **opt)

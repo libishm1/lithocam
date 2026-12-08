@@ -19,7 +19,7 @@ from typing import Dict, Optional
 
 import numpy as np
 
-from . import DEVICE, available, warp
+from . import available, device, warp
 
 EPS_MM = 1e-3          # stated bound of |GPU - CPU| distance, mm (measured maxima are far below it, docs/GPU.md)
 
@@ -30,7 +30,7 @@ def _device_mesh(query):
     if g is not None:
         return g
     wp = warp()
-    d = DEVICE
+    d = device()
     h = query.h
     A = query.V[query.F]                                   # (nf, 3, 3)
     tcell = np.floor(A[:, 0] / h).astype(np.int64)
@@ -72,14 +72,14 @@ def closest_distance(query, P, rmax: float, force_cpu: bool = False, info: Optio
         Pc = P[s:s + chunk]
         pc = np.floor(Pc / h).astype(np.int64)
         pr = (Pc - pc * h).astype(np.float32)
-        o = wp.empty(len(Pc), dtype=float, device=DEVICE)
+        o = wp.empty(len(Pc), dtype=float, device=device())
         wp.launch(K.closest_kernel, dim=len(Pc),
-                  inputs=[wp.array(pc.astype(np.int32), dtype=wp.vec3i, device=DEVICE),
-                          wp.array(pr, dtype=wp.vec3, device=DEVICE), m, h, g["base"], g["dims"], g["keys"],
+                  inputs=[wp.array(pc.astype(np.int32), dtype=wp.vec3i, device=device()),
+                          wp.array(pr, dtype=wp.vec3, device=device()), m, h, g["base"], g["dims"], g["keys"],
                           g["nkeys"], g["start"], g["end"], g["tris"], g["tcell"], g["ta"], g["tb"], g["tc"], o],
-                  device=DEVICE)
+                  device=device())
         out[s:s + len(Pc)] = o.numpy()
     out[out >= 1e29] = np.inf
-    info.update(device=DEVICE, points=int(len(P)), cells_per_point=(2 * m + 1) ** 3,
+    info.update(device=device(), points=int(len(P)), cells_per_point=(2 * m + 1) ** 3,
                 seconds=time.perf_counter() - t0)
     return out

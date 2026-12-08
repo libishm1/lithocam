@@ -101,7 +101,7 @@ def _step_keys(problem: Problem, window) -> List[str]:
     """The parameter keys of the row's step, as Properties shows them; [] without a window or a step."""
     if window is None or problem.step is None:
         return []
-    prog = U.program_of(window)
+    prog = problem.numbers.get("prog") or U.program_of(window)
     if prog is None or not 0 <= problem.step < len(prog.steps):
         return []
     spec = prog.steps[problem.step].spec
@@ -155,7 +155,10 @@ def fixes_of(problem: Problem, window=None) -> List[Fix]:
         out.append(Fix("Add a rest step with a smaller tool. Operations tab, 3-axis, Rest machining.",
                        ("ops", "3-axis")))
     elif p.kind == "placeholder":
-        if p.title.startswith("The controller generation"):
+        if p.numbers.get("code") == "cable_not_entered":
+            out.append(Fix("Enter the wrist limit measured on the cell. Station page, Cable allowance.",
+                           ("station", {"name": "cable_wrist_deg"})))
+        elif p.title.startswith("The controller generation"):
             out.append(Fix("Choose the KUKA controller generation. Station page, Advanced: controller limits, "
                            "Controller generation.", ("station", {"name": "ctl_generation"})))
         elif p.title.startswith("Controller limits"):
@@ -167,6 +170,12 @@ def fixes_of(problem: Problem, window=None) -> List[Fix]:
             out.append(Fix("Check which spindle is mounted. Robot panel, Spindle.", ("spindle",)))
         else:
             out.append(Fix("Read the message of the result. Log tab.", ("log",)))
+    elif p.kind == "missing":
+        out += _missing_fixes(p, window, here)
+    elif p.kind == "cell_setup":
+        it = str(p.numbers.get("item") or "")
+        out.append(Fix("Enter it on the Cell setup page{}.".format(", " + p.title.split(" is not")[0] if it else ""),
+                       ("cell", {"item": it})))
     elif p.kind == "error":
         if n is not None:
             out.append(Fix("Correct the step's settings. {}.".format(here), ("step", "")))
@@ -200,14 +209,24 @@ def open_fix(window, problem: Problem, fix: Fix):
                 return b
         return None
     target = None
-    if kind == "step":
-        if U.select_step(w, problem.step):
+    if kind in ("add_tool", "add_part", "add_setup"):
+        target = add_missing(w, problem, fix)
+    elif kind == "step":
+        if U.select_step(w, problem.step, problem.numbers.get("prog")):
             raise_dock("Properties")
             w.props.show_step(w.current_step())
             target = w.props.focus_field(key=place[1]) if place[1] else w.props.focus_field(label="Name")
+    elif kind == "cell" or (kind == "station" and callable(getattr(w, "show_cell_item", None)) and
+                            str(place[1].get("name", "")) in _cell_place_names()):
+        # a field of the Cell setup page (the enclosure, the cone, the axes, the link limits, the unwind pose)
+        target = w.show_cell_item(str(place[1].get("item") or place[1].get("name") or ""))
     elif kind == "station":
         U.select_station(w)
         raise_dock("Properties")
+        cab = getattr(w.props, "cable", None)
+        nm = str(place[1].get("name", ""))
+        if cab is not None and nm.startswith("cable_") and callable(getattr(cab, "reveal", None)):
+            cab.reveal(nm, getattr(fix, "why", "") or "")      # opens Advanced when the field is there
         target = w.props.focus_field(**place[1])
     elif kind == "collisions":
         target = w.collisions
@@ -237,6 +256,156 @@ def open_fix(window, problem: Problem, fix: Fix):
         from PySide6.QtCore import Qt
         target.setFocus(Qt.OtherFocusReason)
     return target
+
+
+# ---------------------------------------------------------------- a Generate that made nothing to simulate
+# Robot and setup instructions that never move the robot by themselves: a program of only these has nothing to show
+NO_MOTION = ("set_tool", "set_frame", "speed", "pause", "io", "gripper", "call", "comment", "setup")
+_NEED_TITLE = {"tool": "The step has no tool", "part": "No part is loaded", "stock": "No stock is set",
+               "print": "The step needs a print step before it", "field": "The step needs a setting",
+               "motion": "No step of the program moves the robot"}
+
+
+def _fitting_tool(window, prog, step: int) -> str:
+    """A tool of the library for the step: the one in use when it fits, else the first that fits (as a new step of
+    the palette gets it, Studio._new_step). "" when the library has none."""
+    from . import op_cards_ui as O
+    tools = list(getattr(window, "tool_lib", []) or [])
+    s = prog.steps[step]
+    if s.spec.tool_family in ("", "any"):
+        fits = [t.id for t in tools]
+    else:
+        fits = [t.id for t in O.fitting_tools(s.spec, window.station, tools)]
+    now = next((x.params.get("tool") for p in window.station.programs for x in p.steps if x.params.get("tool")), None)
+    return now if now in fits else (fits[0] if fits else "")
+
+
+def _missing_fixes(p: Problem, window, here: str) -> List[Fix]:
+    need, n = p.numbers.get("need"), (p.step + 1 if p.step is not None else None)
+    prog = p.numbers.get("prog")
+    out: List[Fix] = []
+    if need == "tool":
+        tid = _fitting_tool(window, prog, p.step) if window is not None and prog is not None else ""
+        if tid:
+            out.append(Fix("Use tool {} on step {}.".format(tid, n), ("add_tool", tid)))
+            out.append(Fix("Choose another tool. {}, Tool.".format(here), ("step", "tool")))
+        else:
+            out.append(Fix("Load a tool library with a tool for this step. Tools tab, Load.", ("tools_load",)))
+    elif need == "part":
+        out.append(Fix("Load a part. Station toolbar, Part.", ("add_part",)))
+    elif need == "stock":
+        out.append(Fix("Add a setup step at the start: it sets the stock box around the part.", ("add_setup",)))
+    elif need == "print":
+        out.append(Fix("Add a print step before it. Operations tab, Printing.", ("ops", "Printing")))
+    elif need == "motion":
+        out.append(Fix("Add a step that moves the robot. Operations tab.", ("ops", p.numbers.get("group") or "Robot")))
+    elif need == "field":
+        key = p.numbers.get("key") or ""
+        out.append(Fix("Give {}. {}{}.".format(p.numbers.get("words") or "the setting the message names", here,
+                                               ", " + p.numbers["label"] if p.numbers.get("label") else ""),
+                       ("step", key)))
+    out.append(Fix(_GENERATE))
+    return out
+
+
+def add_missing(window, problem: Problem, fix: Fix):
+    """The button of a "missing" row: add what is missing. add_tool puts the named tool on the step (focus on its
+    Tool field); add_part opens the part dialog (Part on the toolbar); add_setup puts a setup step first in the
+    program (it sets the stock box around the part, as a setup step added from the palette does). Returns the control
+    that has the focus, or None."""
+    w, kind = window, fix.place[0]
+    prog = problem.numbers.get("prog") or U.program_of(w)
+    if kind == "add_tool" and prog is not None and problem.step is not None:
+        step = prog.steps[problem.step]
+        step.params["tool"] = fix.place[1]
+        w._rebuild_tree(select=step)
+        w.say("Step {}: tool {}. Generate again (F5).".format(problem.step + 1, fix.place[1]))
+        if hasattr(w, "props") and callable(getattr(w.props, "focus_field", None)):
+            return w.props.focus_field(key="tool")
+        return None
+    if kind == "add_part":
+        w._load_part()
+        return w.tree if w.part is not None else None
+    if kind == "add_setup" and prog is not None:
+        step = w._new_step("setup")
+        w._do_setup(step)
+        prog.steps.insert(0, step)
+        w._rebuild_tree(select=step)
+        w.say("Added a setup step at the start of '{}'. Generate again (F5).".format(prog.name))
+        return w.tree
+    return None
+
+
+def _field_of(spec, message: str) -> Tuple[str, str, str]:
+    """(key, label, words) of the step setting an error message names: the card's NEEDS_ON_STEP entry, else the
+    first parameter whose key or label the message holds."""
+    from .op_cards_ui import NEEDS_ON_STEP
+    labels = {k: lab for k, lab, *_ in spec.params}
+    if spec.id in NEEDS_ON_STEP:
+        k, words = NEEDS_ON_STEP[spec.id]
+        return k, labels.get(k, k), words
+    low = message.lower()
+    for k, lab, *_ in spec.params:
+        if re.search(r"\b{}\b".format(re.escape(k)), low) or lab.lower() in low:
+            return k, lab, "the " + lab.lower()
+    return "", "", ""
+
+
+def nothing_to_simulate(station, prog, expansion, tools=None, part_loaded: bool = True) -> List[Problem]:
+    """The rows of a Generate that made no motion (UI journeys D5, 2026-12-05: it said only "nothing to simulate").
+    One row per thing that is missing, read from the errors the steps gave: a tool, a part, a stock, a print step
+    before, a setting of the step; or no step that moves at all. kind "missing", Blocked. numbers: need, prog (the
+    program that was generated), key, label, words (a setting)."""
+    ex = expansion
+    if prog is None:
+        return []
+    tools = tools or {}
+    out: List[Problem] = []
+    errs: Dict[int, List[str]] = {}
+    for e in list(getattr(ex, "errors", []) or []):
+        m = re.match(r"^\s*step (\d+):\s*(.*)$", str(e), re.S)
+        if m:
+            errs.setdefault(int(m.group(1)) - 1, []).append(m.group(2))
+
+    def row(need, step, fact, detail="", **num):
+        out.append(Problem("missing", STOPS, step, _NEED_TITLE[need], _sentence(fact) if fact else "", "",
+                           dict(num, need=need, prog=prog), detail=detail))
+    for i in sorted(errs):
+        if not 0 <= i < len(prog.steps):
+            continue
+        s = prog.steps[i]
+        for msg in errs[i]:
+            if "needs a part, a stock and a tool" in msg:
+                if not part_loaded:
+                    row("part", i, msg, msg)
+                if station is not None and station.stock is None:
+                    row("stock", i, msg, msg)
+                if s.params.get("tool") not in tools:
+                    row("tool", i, "The step needs a tool and has none.", msg)
+            elif "is not in the library" in msg and not s.params.get("tool"):
+                row("tool", i, "The step needs a tool and has none.", msg)
+            elif "print step before" in msg:
+                row("print", i, msg, msg)
+            else:
+                key, label, words = _field_of(s.spec, msg)
+                row("field", i, msg, msg, key=key, label=label, words=words or "the setting the message names")
+    if not out:
+        kinds = [s.kind for s in prog.steps]
+        still = [s for s in prog.steps if s.kind not in NO_MOTION]
+        if not still:
+            row("motion", None, "Its steps ({}) set or say something; none moves the robot.".format(
+                ", ".join(kinds) if kinds else "none"), group="3-axis" if part_loaded else "Robot")
+        else:
+            said = [m for m in (getattr(ex, "messages", []) or []) if re.match(r"^\s*step \d+:", str(m))]
+            row("motion", None, "The steps made no motion. " + (" ".join(said[:2]) if said else
+                                                                 "Their settings found nothing to cut."),
+                group="3-axis" if part_loaded else "Robot")
+    return out
+
+
+def _cell_place_names() -> set:
+    from .cell_setup_ui import PLACE_ITEM
+    return set(PLACE_ITEM)
 
 
 def repair_suggestions(problem: Problem) -> List[object]:
@@ -471,7 +640,113 @@ def _placeholders(station, ex, dialect) -> List[Problem]:
     return out
 
 
-_ERROR_TITLE = {"GEN_FAILED": "The path of this step could not be made", "STEP_NOT_READY": "This step cannot run",
+_CABLE_TEXT = "No cable allowance is entered"
+
+
+def _cable(station) -> List[Problem]:
+    """The empty cable allowance: a row that opens the field (Station page, Cable allowance)."""
+    from . import cell_limits
+    if station is None:
+        return []
+    try:
+        cab = cell_limits.cable_settings(getattr(station, "cable_allowance", None),
+                                         has_table=bool(getattr(station, "turntable", None)))
+    except ValueError:
+        return []
+    if "cable_not_entered" not in cab["flags"]:
+        return []
+    return [Problem("placeholder", STOPS, None, "The cable allowance is not entered",
+                    "Posting for the machine is refused until the wrist limit is measured on the cell and entered. "
+                    "Post can still write a SIMULATION ONLY file.", "",
+                    {"code": "cable_not_entered"}, detail=cell_limits.WARNINGS["cable_not_entered"])]
+
+
+def standing_of(station) -> tuple:
+    """What of the cell data can refuse Post (the cable allowance, the controller, the table, the cell setup's
+    fields): when it changes the list is collected again."""
+    if station is None:
+        return ()
+    from .cell_setup import CELL_FIELDS
+    return (repr(getattr(station, "cable_allowance", None)), repr(getattr(station, "controller", None)),
+            bool(getattr(station, "turntable", None)), repr(getattr(station, "cell_setup", None)),
+            repr([getattr(station, f, None) for f in CELL_FIELDS]))
+
+
+def _cell_setup(station, out: List[Problem]) -> List[Problem]:
+    """The Cell setup checklist (studio.cell_setup.checklist, the list the post gate reads): a Blocked row for each item
+    that refuses a machine post, and one Check row while starter values are in use (STARTER VALUES, verify on the
+    cell). An item a row above says already (the cable allowance, the controller generation) is not said twice."""
+    from . import cell_setup as CS
+    if station is None:
+        return []
+    try:
+        items = CS.checklist(station)
+    except Exception as e:   # noqa: BLE001 - a cell entry the list cannot read: said as a row, never dropped
+        return [Problem("cell_setup", STOPS, None, "The cell setup cannot be read", _sentence(str(e)), "",
+                        {"code": "cell_setup"}, detail=str(e))]
+    said = {p.numbers.get("code") for p in out} | {p.title for p in out}
+    rows = []
+    for i in items:
+        if not i.blocks:
+            continue
+        if (i.key == "cable_allowance" and "cable_not_entered" in said) or \
+                (i.key == "controller_generation" and "The controller generation is not chosen" in said):
+            continue
+        rows.append(Problem("cell_setup", STOPS, None, "{} is not ready for machine posts".format(i.label),
+                            _sentence(i.text) + ". Post can still write a SIMULATION ONLY file.", "",
+                            {"code": "cell_setup", "item": i.key}, detail=i.how))
+    st = [i for i in items if i.state == CS.STARTER]
+    if st:
+        rows.append(Problem("cell_setup", ASKS, None, CS.STARTER_BANNER,
+                            "Starter values are in use for: {}. Posts carry the banner; measure them on the cell.".format(
+                                ", ".join(i.label.lower() for i in st)), "",
+                            {"code": "cell_starter", "item": st[0].key}, detail="; ".join(i.how for i in st)))
+    return rows
+
+
+def gate_of(window) -> Optional[dict]:
+    """What Post would do with the result on screen (window.post_gate), or None when Post is off for a state of the
+    window (no result, a stale one, a job running: the Post button says why) or the window has no gate."""
+    fn = getattr(window, "post_gate", None)
+    m = getattr(window, "machine", None)
+    if not callable(fn):
+        return None
+    try:
+        if m is not None:
+            from . import states as SM
+            if not m.allowed(SM.Action.POST)[0]:
+                return None
+        return fn()
+    except Exception:   # noqa: BLE001 - a window that is being built or replaced: the next refresh reads it
+        return None
+
+
+def _norm(text: str) -> str:
+    return " ".join(str(text or "").split()).rstrip(".").lower()
+
+
+def gate_rows(gate: Optional[dict], problems: List[Problem]) -> List[Problem]:
+    """The post gate's refusal as a Blocked row when no Blocked row of `problems` says it already. Its words are
+    the gate's, whole (a refusal is never dropped, shortened or reworded here)."""
+    if not gate or gate.get("state") != "blocked":
+        return []
+    why = str(gate.get("why") or "").strip()
+    if not why:
+        return []
+    w = _norm(why)
+    for p in problems:
+        if p.severity != STOPS:
+            continue
+        for t in (p.detail, p.fact, p.title):
+            t = _norm(t)
+            if t and (t in w or w in t):
+                return []
+    return [Problem("refusal", STOPS, None, "Post refuses the result on screen",
+                    why if why.endswith((".", "!", "?")) else why + ".", "",
+                    {"code": "post_gate"}, detail=why)]
+
+
+_ERROR_TITLE = {"GEN_FAILED":"The path of this step could not be made", "STEP_NOT_READY": "This step cannot run",
                 "RATE_SKIPPED": "The joint speed check was skipped"}
 
 
@@ -488,8 +763,10 @@ def collect(station, prog, expansion, tools=None, run=None, step_feeds=None, lef
     out += _feeds(prog, step_feeds)
     out += _leftover(leftover)
     out += _placeholders(station, ex, dialect)
+    out += _cable(station)
+    out += _cell_setup(station, out)
     for i in ex.issues:
-        if i.message in used:
+        if i.message in used or _CABLE_TEXT in i.message:
             continue
         if i.code in ("CHORD_GOUGE", "CUT_GOUGE"):
             known = i.value is not None and i.limit is not None and np.isfinite(float(i.value))
@@ -655,21 +932,37 @@ def _make_panel():
             self.show_problems([], False)
 
         def refresh(self, force: bool = False):
+            """The list again from the whole current set: every row of the result on screen (the one Post posts:
+            its refusals, the cell data rows and the post gate's refusal), plus the rows of a Generate that made
+            nothing while its program is still in the station. Never a part of it (audit 2026-12-06, S1: the
+            rows of a failed Generate stood alone and the cable Blocked row was gone while Post was on)."""
             w = self.window
+            failed = getattr(w, "_gen_failed", None)
+            st = getattr(w, "station", None)
+            if failed and not any(p is failed.get("prog") for p in (getattr(st, "programs", None) or [])):
+                w._gen_failed = failed = None     # its program was deleted (or the station replaced): no rows of it
             ex = getattr(w, "expansion", None)
             box = getattr(w, "post_box", None)
             dialect = box.currentData() if box is not None else None
             feeds = getattr(w, "step_feeds", None) or {}
             old = issue_rows_of(w)                # what the Issues list shows: nothing of it may be missing here
+            gate = gate_of(w) if ex is not None else None
             seen = (id(ex), id(getattr(w, "stock_run", None)), id(getattr(w, "leftover", None)), len(feeds), dialect,
-                    tuple(t for _s, t, _i in old))
+                    tuple(t for _s, t, _i in old), id(failed), standing_of(st),
+                    None if gate is None else (gate.get("state"), gate.get("why")))
             if seen == self._seen and not force:
                 return
             self._seen = seen
-            rows = collect(w.station, U.program_of(w), ex, U.tools_of(w), getattr(w, "stock_run", None),
+            rows = collect(st, U.program_of(w), ex, U.tools_of(w), getattr(w, "stock_run", None),
                            feeds, getattr(w, "leftover", None), dialect)
             rows += from_issue_rows(old, rows)
+            rows += gate_rows(gate, rows)
             apply_accepted(ex, rows)
+            if failed:
+                # the last Generate made nothing to simulate: what is missing, for the program it ran on, first;
+                # then every row of the result on screen (an earlier Generate's, the one Post would post)
+                self.show_problems(list(failed["rows"]) + rows, True, prog=failed["prog"])
+                return
             self.show_problems(rows, ex is not None or bool(rows))
 
         def set_compact(self, on: bool):
@@ -683,15 +976,20 @@ def _make_panel():
             self.foot.setVisible(not on)
             self._lay.setContentsMargins(8, 2 if on else 6, 8, 2 if on else 6)
             self._lay.setSpacing(2 if on else 6)
-            self.show_problems(self.problems, self._have_result)
+            self.show_problems(self.problems, self._have_result, prog=getattr(self, "_failed_prog", None))
 
-        def show_problems(self, problems: List[Problem], have_result: bool = True):
+        def show_problems(self, problems: List[Problem], have_result: bool = True, prog=None):
             self.problems = list(problems)
             self._have_result = have_result
             self.cards, self.shown = [], []
             LK.clear(self.col)
-            prog = U.program_of(self.window)
-            self.program.setText("Program '{}'.".format(prog.name) if prog is not None and have_result else "")
+            failed = prog is not None
+            self._failed_prog = prog
+            res_prog = U.program_of(self.window)          # the program of the result on screen
+            prog = prog or res_prog
+            self.program.setText("" if prog is None or not have_result else
+                                 "Program '{}': Generate made nothing to simulate.".format(prog.name) if failed else
+                                 "Program '{}'.".format(prog.name))
             if not have_result:
                 self.head.setText("No result yet")
                 self.col.addWidget(LK.label("Press Generate (F5). The problems of the result are listed here.",
@@ -708,10 +1006,18 @@ def _make_panel():
             self.head.setText("{:,} blocked, {:,} to check".format(nb, nc) +
                               (", {:,} accepted".format(na) if na else ""))
             first_blocked = next((q for q in problems if q.severity == STOPS), None)
-            for step, rows in grouped(problems):
+            if failed:
+                # the failed Generate's rows under its program; the rows of the result on screen under theirs
+                groups = [(prog, s, r) for s, r in grouped([p for p in problems if p.kind == "missing"])] + \
+                    [(res_prog, s, r) for s, r in grouped([p for p in problems if p.kind != "missing"])]
+            else:
+                groups = [(prog, s, r) for s, r in grouped(problems)]
+            for gp, step, rows in groups:
+                other = failed and gp is not prog and gp is not None
                 if not self.compact:
-                    self.col.addWidget(LK.label("{}  ({:,} problem{})".format(
-                        U.step_title(prog, step), len(rows), "" if len(rows) == 1 else "s"), "group"))
+                    self.col.addWidget(LK.label("{}{}  ({:,} problem{})".format(
+                        "Program '{}': ".format(gp.name) if other else "", U.step_title(gp, step), len(rows),
+                        "" if len(rows) == 1 else "s"), "group"))
                 for p in rows:
                     fixes = repair_suggestions(p)
                     how = fixes_of(p, self.window)
@@ -719,11 +1025,11 @@ def _make_panel():
                     # opens its Blocked row (reveal)
                     opened = p.key in self._open or (p is first_blocked and p.key not in self._closed
                                                      and not self.compact)
-                    card = LK.ProblemCard(p.state, p.title, self._where(p, prog), p.fact,
+                    card = LK.ProblemCard(p.state, p.title, self._where(p, gp, other), p.fact,
                                           [(f.text, f.place is not None) for f in how],
                                           "Fixes that pass every check: " + " · ".join(
                                               str(getattr(f, "text", f)) for f in fixes) if fixes else "",
-                                          "Show", self._badge(p, prog),
+                                          "Show", self._badge(p, gp),
                                           "" if p.severity == STOPS or not self._has_result() else
                                           ("Undo accept" if p.accepted else "Accept"), expanded=opened,
                                           compact=self.compact)
@@ -752,8 +1058,13 @@ def _make_panel():
             return step_icon(prog.steps[p.step].spec)
 
         @staticmethod
-        def _where(p: Problem, prog) -> str:
-            head = "Step {}".format(p.step + 1) if p.step is not None else "Whole program"
+        def _where(p: Problem, prog, other: bool = False) -> str:
+            """other: a row of another program than the one the list is headed with (the result on screen after a
+            Generate that made nothing): the place names its program."""
+            if other and prog is not None:
+                head = "Program '{}'".format(prog.name) + (", step {}".format(p.step + 1) if p.step is not None else "")
+            else:
+                head = "Step {}".format(p.step + 1) if p.step is not None else "Whole program"
             return head + (", " + p.where if p.where else "")
 
         def _has_result(self) -> bool:
@@ -765,7 +1076,7 @@ def _make_panel():
                 return False
             rows = list(self.problems)
             apply_accepted(self.window.expansion, rows)
-            self.show_problems(rows)
+            self.show_problems(rows, prog=getattr(self, "_failed_prog", None))
             return True
 
         def card_of(self, p: Problem):
@@ -784,6 +1095,10 @@ def _make_panel():
         def jump_to(self, p: Problem) -> dict:
             """Select the problem's step and frame the 3D view on its place."""
             self._select(p)
+            if p.kind == "missing":                # no path to show: the step of the program that was generated
+                U.select_step(self.window, p.step, p.numbers.get("prog"))
+                self.last_jump = {"step": p.step}
+                return self.last_jump
             self.last_jump = U.jump(self.window, step=p.step, sample=p.sample, span=p.span, point_mm=p.point_mm)
             return self.last_jump
 

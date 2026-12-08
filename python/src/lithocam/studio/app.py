@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QTableWidgetItem, QTabWidget,
                                QToolBar, QToolBox, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from .. import controller, post, posts_compat
+from .. import controller, post, posts_compat, ur_meshes
 from . import cam, catalog, program, spindles
 from . import progress_events as PE
 from . import theme
@@ -233,6 +233,157 @@ class CurrentWidthCombo(QComboBox):
                      default=0)
         self.view().setMinimumWidth(widest + 40)
         super().showPopup()
+
+
+class OutputTabs(QTabWidget):
+    """The tabs of the Output dock under the 3D view. Only the tab shown holds the dock's minimum width: a hidden
+    tab keeps the layout of the last width it had (the Time panel's bars and table side by side) and held a window
+    made 1366 x 768 at 1386 px (UI skills test F2, 2026-12-05). A tab fits its own width when it is shown."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._held = []                  # the pages whose width policy this widget set: (page, its own policy)
+        self.currentChanged.connect(lambda *_: self._only_shown_holds())
+
+    # the long titles and their short forms: when the tabs do not fit the dock's width the short forms are shown and
+    # the tab's tooltip has the long one, so no tab hides behind the scroll arrows (UI journeys D11, 2026-12-05: Time
+    # was out of view at 1366 x 768)
+    SHORT = {"Joint trajectory": "Joints", "Posted program": "Posted"}
+
+    def _fit_titles(self) -> None:
+        bar = self.tabBar()
+        fm = bar.fontMetrics()
+        full = []
+        for i in range(self.count()):
+            t = self.tabText(i)
+            full.append(next((k for k, v in self.SHORT.items() if t == v and self.tabToolTip(i) == k), t))
+        need = sum(bar.tabSizeHint(i).width() - fm.horizontalAdvance(self.tabText(i)) + fm.horizontalAdvance(full[i])
+                   for i in range(self.count()))
+        short = need > self.width() - 4
+        for i, long in enumerate(full):
+            want = self.SHORT.get(long, long) if short else long
+            if self.tabText(i) != want:
+                self.setTabText(i, want)
+                self.setTabToolTip(i, long if want != long else "")
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit_titles()
+
+    def tabInserted(self, index):
+        super().tabInserted(index)
+        self._only_shown_holds()
+        self._fit_titles()
+
+    def tabRemoved(self, index):
+        super().tabRemoved(index)
+        self._only_shown_holds()
+
+    def _only_shown_holds(self) -> None:
+        from PySide6.QtWidgets import QSizePolicy
+        pages = [self.widget(i) for i in range(self.count())]
+        cur = self.currentWidget()
+        keep = []
+        for page, own in self._held:                 # back to its own policy: shown, or no longer a tab
+            if page is cur or page not in pages:
+                if page is cur and callable(getattr(page, "fit", None)) and self.width() > 0:
+                    page.fit(self.width())           # fit to current width before restoring its width policy
+                pol = page.sizePolicy()
+                pol.setHorizontalPolicy(own)
+                page.setSizePolicy(pol)
+            else:
+                keep.append((page, own))
+        self._held = keep
+        held = [p for p, _ in keep]
+        for page in pages:
+            if page is not cur and page not in held:
+                pol = page.sizePolicy()
+                self._held.append((page, pol.horizontalPolicy()))
+                pol.setHorizontalPolicy(QSizePolicy.Ignored)
+                page.setSizePolicy(pol)
+        self.updateGeometry()
+
+
+class FitScroll(QScrollArea):
+    """A dock's scroll area at least as wide as its page wants (and MIN_WIDTH): the page never scrolls sideways.
+    The Station page asks 366 px; at 360 its cable fields were cut at 1366 x 768 (UI skills test F2, 2026-12-05)."""
+    MIN_WIDTH = 360
+
+    def eventFilter(self, o, e):
+        from PySide6.QtCore import QEvent
+        if o is self.widget() and e.type() == QEvent.LayoutRequest:
+            self.updateGeometry()                    # a new page (another step): its width counts
+        return super().eventFilter(o, e)
+
+    def minimumSizeHint(self):
+        s = super().minimumSizeHint()
+        w = self.widget()
+        need = self.MIN_WIDTH
+        if w is not None:
+            need = max(need, w.minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width()
+                       + 2 * self.frameWidth())
+        return QSize(need, s.height())
+
+
+class _ClickFilter(QObject):
+    """Calls `fn` on a left click (press and release) on the watched label, unless the user selected its text."""
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self.fn = fn
+
+    def eventFilter(self, o, e):
+        from PySide6.QtCore import QEvent
+        if e.type() == QEvent.MouseButtonRelease and e.button() == Qt.LeftButton and \
+                not (hasattr(o, "hasSelectedText") and o.hasSelectedText()):
+            QTimer.singleShot(0, self._run)
+        return False
+
+    def _run(self):
+        try:
+            self.fn()
+        except RuntimeError:          # the window is closing
+            pass
+
+
+class _RefitOnResize(QObject):
+    """Calls `fn` once the event loop is back after a watched widget was resized or moved."""
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self.fn = fn
+        self._due = False
+
+    def eventFilter(self, o, e):
+        from PySide6.QtCore import QEvent
+        if e.type() in (QEvent.Resize, QEvent.Move) and not self._due:
+            self._due = True
+            QTimer.singleShot(0, self._run)
+        return False
+
+    def _run(self):
+        self._due = False
+        try:
+            self.fn()
+        except RuntimeError:          # the window is closing
+            pass
+
+
+class ObjectsScroll(FitScroll):
+    """The Objects dock's scroll area: at least `base` px (Studio._fit_left_column) and as wide as the tab shown
+    wants, up to `cap`; beyond the cap a tab scrolls sideways (the window still fits 1366 x 768). Before, the minimum
+    was fixed when the window was built and a tab that grew by 1 px after Generate showed a horizontal scroll bar
+    (UI journeys D10, 2026-12-05)."""
+    base, cap = 0, 10 ** 6
+
+    def minimumSizeHint(self):
+        s = QScrollArea.minimumSizeHint(self)
+        w = self.widget()
+        need = self.base
+        if w is not None:
+            want = w.minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width() + 2 * self.frameWidth()
+            need = max(need, min(want, self.cap))
+        return QSize(need, s.height())
 
 
 class ToolPanel(QWidget):
@@ -691,7 +842,10 @@ class Properties(QWidget):
                 elif val is not None:
                     T = np.asarray(val)
                     txt = "{:.1f}, {:.1f}, {:.1f} mm".format(*(T[:3, 3] * 1000))
-                h.addWidget(QLabel(txt), 1)
+                vals = QLabel(txt)
+                vals.setWordWrap(True)          # six joint angles wrap at a narrow page, never cut (journeys 2026-12-05)
+                vals.setToolTip(txt)
+                h.addWidget(vals, 1)
                 b = QPushButton("Teach current")
                 b.clicked.connect(lambda *_, k=key: self.teach_into.emit(self.step, k))
                 h.addWidget(b)
@@ -804,6 +958,8 @@ class Properties(QWidget):
                          spin(st.tool_length, 0, 2000, 1, lambda v: setattr(st, "tool_length", v)))
         self.form.addRow("Rapid speed near the stone (mm/s)",
                          spin(st.rapid_speed, 1, 2000, 1, lambda v: setattr(st, "rapid_speed", v)))
+        from . import cable_ui
+        self.cable = cable_ui.add_group(self, st, on_change)
         # collision check of a part made of convex pieces (reliefs, statues in pieces mode): distance-field
         # prefilter on (default) or the full Tesseract check on every pose (docs/COLLISION.md)
         from .planner import prefilter_setting
@@ -836,6 +992,12 @@ class Properties(QWidget):
         io.addItem("Choose a file ...", "?")
         io.setCurrentIndex(max(0, io.findData(getattr(st, "cell_io", ""))))
 
+        def io_flag():
+            from . import cable_ui as _cu
+            _cu.mark_unfilled(io, io.currentData() in ("", "default"))
+            io.setToolTip("Spindle, water, wire motor and tool change outputs of your cell (docs/CELL_IO.md)" + (
+                "\nnot entered: the outputs are placeholders or posted as comments" if io.property("notFilled") else ""))
+
         def pick_io(_):
             v = io.currentData()
             if v == "?":
@@ -845,8 +1007,10 @@ class Properties(QWidget):
                     return
                 v = fn
             st.cell_io = v
+            io_flag()
             on_change()
         io.currentIndexChanged.connect(pick_io)
+        io_flag()
         io.setToolTip("Spindle, water, wire motor and tool change outputs of your cell (docs/CELL_IO.md)")
         self.form.addRow("Cell I/O", io)
         if app is not None:
@@ -953,6 +1117,10 @@ class Properties(QWidget):
                 gen_box.setCurrentIndex(max(0, gen_box.findData(p.get("generation"))))
                 gen_box.blockSignals(False)
                 missing = controller.generation_missing(p)
+                from .cable_ui import mark_unfilled
+                mark_unfilled(gen_box, missing)        # red until chosen: where a KRL post needs it (journeys D4)
+                gen_box.setAccessibleDescription("Not chosen: a KRL post is refused until it is chosen" if missing
+                                                 else "")
                 gen_why.setText("<span style='color:{}'>{}</span>".format(theme.c("note_error"),
                                                                            controller.generation_message(p))
                                 if missing else (str(p.get("generation_source") or "")))
@@ -1177,11 +1345,15 @@ class JogChecker(QObject):
 
     def __init__(self):
         super().__init__()
+        import threading
         self._key = None
         self._be = None
+        self.cancel = threading.Event()    # set when the window closes: the check stops at its next stage, no answer
 
     def check(self, req):
         seq, key, station, q, yaw, wire = req      # station: a copy when the key changed, else None
+        if self.cancel.is_set():
+            return
         try:
             if key != self._key:
                 if station is None:
@@ -1190,19 +1362,30 @@ class JogChecker(QObject):
                 self.cell.emit("start")
                 try:
                     self._be, self._key, self._station = make_backend(station, program.CELLS), key, station
-                    if self._be is not None:
+                    self._serr = []
+                    if self._be is not None and not self.cancel.is_set():
                         from .. import cellscene
-                        cellscene.prepare(self._be, station)        # table, floor, fixtures
+                        self._serr, _ = cellscene.prepare(self._be, station)     # table, floor, fixtures
                 finally:
                     self.cell.emit("done")
+                if self.cancel.is_set():           # a cell cut short is not kept
+                    self._key = None
+                    return
             be, station = self._be, self._station
             if be is None:
                 self.result.emit(seq, None, "jog collision check off: tesseract-robotics is not installed")
+                return
+            if getattr(self, "_serr", None):
+                # fail closed (2026-12-06): a cell with set-up errors gives no verdict, never a clear one
+                self.result.emit(seq, None, "jog collision check refused: the cell set-up has errors: {}".format(
+                    "; ".join(self._serr)))
                 return
             if hasattr(be, "set_tool_mode"):
                 be.set_tool_mode("wire" if wire else "spindle")
             if hasattr(be, "place_part"):
                 be.place_part(station.work_frame(), float(yaw))
+            if self.cancel.is_set():
+                return
             from .planner import collides
             hit = collides(be, np.asarray(q, dtype=float), float(yaw))
             self.result.emit(seq, bool(hit), "contact: the robot touches the cell or the part" if hit else "")
@@ -1422,8 +1605,35 @@ class ElidingStatusBar(QStatusBar):
 
 
 # ---------------------------------------------------------------- main window
+class _GpuProbe(QObject):
+    """Asks lithocam.gpu.devices.probe in a daemon thread (the probe runs a child process) and emits `done` with its
+    answer in the GUI thread. Never raises into the studio."""
+    done = Signal(object)
+
+    def start(self) -> None:
+        import threading
+
+        def run():
+            try:
+                from ..gpu import devices as GD
+                p = GD.probe(timeout=120.0)
+            except Exception as e:  # noqa: BLE001
+                p = {"status": "GPU: none (CPU path: {})".format(e), "report": "GPU\n  probe failed: {}".format(e)}
+            try:
+                self.done.emit(p)
+            except RuntimeError:     # the window closed first
+                pass
+        threading.Thread(target=run, name="gpu-probe", daemon=True).start()
+
+
+# the studio message of the built-in dome example (Studio._demo): its feeds and link data are EXAMPLE values
+DEMO_EXAMPLE_NOTE = ("Demo values are EXAMPLE values (feeds, link speed and travel, unwind pose, spindle run-down, "
+                     "safe height, approach, home), not those of any cell: set your cell's before posting.")
+DEMO_HOME_CODE = 0      # the closed-form arm configuration the dome example is cut in (its EXAMPLE home is in it)
+
+
 class Studio(QMainWindow):
-    jog_request = Signal(object)          # to the JogChecker worker: (seq, key, station copy or None, q, yaw, wire)
+    jog_request = Signal(object)         # to the JogChecker worker: (seq, key, station copy or None, q, yaw, wire)
     # the panel contract (studio.panels): what a panel module may connect to
     generated = Signal(object)            # after a Generate (or a loaded result) is on screen: the program.Expansion
     selection_changed = Signal()          # after the work tree's current item changed (station, program or step)
@@ -1434,7 +1644,10 @@ class Studio(QMainWindow):
     JOG_THROTTLE_MS = 80                  # at most one jog collision check per this interval; the latest pose wins
     CLOSE_WAIT_S = 20.0                   # closing waits this long for the workers to stop at their next check
     JOG_CLOSE_WAIT_S = 10.0               # and this long for a collision cell that is being loaded
-    PROCESS_HINT = "Process check: simulate, then press Process check on the Machining toolbar."
+    PROCESS_HINT = "Process check: Generate program (F5), then press Process check on the Machining toolbar."
+    # the one next action before a result, in the same words in the step list, the strip's button and the status
+    # bar (owner's UI review, task 100); left_ui.NEXT_ACTION and states.WORDS say the same
+    NEXT_GENERATE = "Generate program (F5)"
     # Cancel asks first once the job has run this long (seconds; LITHOCAM_CANCEL_CONFIRM_S, 0 = never ask). One
     # minute: below it, running the job again costs less than answering a question every time; above it an Esc
     # pressed by accident throws away real work.
@@ -1499,6 +1712,13 @@ class Studio(QMainWindow):
         self.view_container = QWidget.createWindowContainer(self.view.win)
         self.view_container.setMinimumSize(480, 420)
         cv.addWidget(self.view_container, 1)
+        # UR's required copyright line (terms 1.4.3): shown while fetched UR meshes are drawn, hidden otherwise; no colour of
+        # its own, so it follows the light or dark palette
+        self.ur_credit = QLabel(ur_meshes.COPYRIGHT_LINE)
+        self.ur_credit.setObjectName("ur_credit")
+        self.ur_credit.setWordWrap(True)
+        self.ur_credit.setVisible(False)
+        cv.addWidget(self.ur_credit)
         # the progress panel (studio.progress_ui.attach, through studio.panels at the end of this method) goes
         # under the 3D view; until it is attached, and if it cannot be, a stand-in that shows nothing
         self.centre_layout = cv
@@ -1522,6 +1742,19 @@ class Studio(QMainWindow):
         bar.addWidget(self.sim, 1)
         bar.addWidget(self.sim_speed)
         bar.addWidget(self.sim_label)
+        # one click frames the 3D view (owner's UI review, task 100): the stone and the tool tip, or the whole cell
+        self.btn_fit_part = QToolButton()
+        self.btn_fit_part.setObjectName("fit_part")
+        self.btn_fit_part.setText("Fit part")
+        self.btn_fit_part.setToolTip("Frame the stone and the tool tip in the 3D view")
+        self.btn_fit_part.clicked.connect(lambda *_: self.frame_part())
+        self.btn_fit_cell = QToolButton()
+        self.btn_fit_cell.setObjectName("fit_cell")
+        self.btn_fit_cell.setText("Fit cell")
+        self.btn_fit_cell.setToolTip("Frame the whole robot, its spindle and the part in the 3D view")
+        self.btn_fit_cell.clicked.connect(lambda *_: self.frame_cut())
+        bar.addWidget(self.btn_fit_part)
+        bar.addWidget(self.btn_fit_cell)
         cv.addLayout(bar)
         self.setCentralWidget(centre)
         self.timer = QTimer(self)
@@ -1546,6 +1779,8 @@ class Studio(QMainWindow):
         objects.addTab(self.tools_panel, "Tools")
         self.objects_tabs = objects
         self.robot_panel = RobotPanel()
+        self._pose_origin = "startup pose"     # where the pose shown comes from (_cell_teach_source)
+        self.robot_panel.moved.connect(lambda *_: setattr(self, "_pose_origin", "jogged"))
         self.robot_panel.moved.connect(self._robot_moved)
         self.robot_panel.teach.connect(self._teach)
         self.robot_panel.robot_changed.connect(self._set_robot)
@@ -1562,6 +1797,12 @@ class Studio(QMainWindow):
         self.modeller = ModelController(self)
         objects.addTab(self.modeller.panel, "Model")
         objects.addTab(self.modeller.select, "Select")
+        # the Cell setup page (studio.cell_setup_ui, owner plan 2026-12-05): the cell's readiness checklist and data
+        from .cell_setup_ui import CellSetupPage, TITLE as _CELL_TITLE
+        self.cell_page = CellSetupPage()
+        self.cell_page.teach_source = self._cell_teach_source
+        self.cell_page.changed.connect(self._cell_changed)
+        objects.addTab(self.cell_page, _CELL_TITLE)
         objects.currentChanged.connect(self._objects_tab)
         self.props.pick_selection.connect(self.modeller.open_for_step)
         self.log = QPlainTextEdit()
@@ -1572,7 +1813,7 @@ class Studio(QMainWindow):
         from .trajplot import TrajectoryPlot
         self.traj = TrajectoryPlot()
         self.traj.seek.connect(lambda i: self.sim.setValue(i))
-        bottom = QTabWidget()
+        bottom = OutputTabs()
         self.issues = QListWidget()
         self.issues.setToolTip("Errors block posting; warnings need a look. Generate refreshes the list.")
         bottom.addTab(self.issues, "Issues")
@@ -1589,10 +1830,18 @@ class Studio(QMainWindow):
         self.process_text.setFont(QFont("Consolas", 9))
         self.process_text.setPlainText(self.PROCESS_HINT)
         bottom.addTab(self.process_text, "Process")
-        bottom.addTab(self.leftover_legend, "Leftover")
+        # the legend scrolls in its tab: a wrapped legend held the Output dock (and the window) 838 px high once a map
+        # was shown (UI journeys D6, 2026-12-05); in a scroll area it keeps its whole height and the window its size
+        legend_scroll = QScrollArea()
+        legend_scroll.setObjectName("leftover_scroll")
+        legend_scroll.setWidget(self.leftover_legend)
+        legend_scroll.setWidgetResizable(True)
+        legend_scroll.setFrameShape(QScrollArea.NoFrame)
+        legend_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)   # it wraps: nothing is to the right
+        bottom.addTab(legend_scroll, "Leftover")
         self.bottom_tabs = bottom
         self.replaced_tabs = {}          # old tab title -> the widget a panel replaced (window.replace_tab)
-        self._tab_alias = {}
+        self._tab_alias = {id(self.leftover_legend): legend_scroll}     # show_tab(leftover_legend) shows its tab
         self._checklist_hook = None
         self._checklist_rows = []
         self.checklist = QListWidget()
@@ -1602,7 +1851,7 @@ class Studio(QMainWindow):
         d_tree = self._dock("Work tree", self.tree, Qt.LeftDockWidgetArea)
         # the Objects tabs scroll inside their dock: the dock may be dragged smaller than the tallest tab (Select,
         # about 360 px), so the work tree above it can grow; the Objects dock is the one that gives way
-        obj_scroll = QScrollArea()
+        obj_scroll = ObjectsScroll()
         obj_scroll.setObjectName("objects_scroll")
         obj_scroll.setWidget(objects)
         obj_scroll.setWidgetResizable(True)
@@ -1611,7 +1860,7 @@ class Studio(QMainWindow):
         d_obj = self._dock("Objects", obj_scroll, Qt.LeftDockWidgetArea)
         d_rob = self._dock("Robot panel", self.robot_panel, Qt.RightDockWidgetArea, scroll=True)
         d_rob.widget().setMinimumHeight(380)
-        d_props = self._dock("Properties", self.props, Qt.RightDockWidgetArea, scroll=True)
+        d_props = self._dock("Properties", self.props, Qt.RightDockWidgetArea, scroll="fit")
         d_out = self._dock("Output", bottom, Qt.BottomDockWidgetArea)
         # the side columns run the full height; the output tabs sit only under the 3D view
         self.setCorner(Qt.BottomLeftCorner, Qt.LeftDockWidgetArea)
@@ -1640,6 +1889,30 @@ class Studio(QMainWindow):
         self.busy_label.clicked.connect(self._show_progress)
         self.busy_label.setVisible(False)
         self.statusBar().addPermanentWidget(self.busy_label)
+        # the GPU line (lithocam.gpu.devices): asked once, in a child process, after the window is up, so the Warp
+        # import never delays the start and a failure only changes the text; a click opens the About box
+        self.gpu_label = QPushButton("GPU: checking ...")
+        self.gpu_label.setObjectName("gpu_chip")
+        self.gpu_label.setFlat(True)
+        self.gpu_label.setAccessibleName("GPU in use; press for details")
+        self.gpu_label.setToolTip("The GPU the planner uses, or why the CPU path runs. Press for details.")
+        self.gpu_label.clicked.connect(self._about)
+        self.statusBar().addPermanentWidget(self.gpu_label)
+        # the alpha notice, always on screen (task 101 review): this build is a simulation and dry-run alpha
+        from .. import __version__ as _lc_version
+        self.alpha_badge = QLabel("ALPHA {}: simulation and dry-run only".format(_lc_version))
+        self.alpha_badge.setObjectName("alpha_badge")
+        self.alpha_badge.setAccessibleName("Alpha notice")
+        self.alpha_badge.setToolTip("Every program is a simulation file until you check it in the robot maker's "
+                                    "simulator and dry-run it with the spindle off. See KNOWN_GAPS.")
+        f = self.alpha_badge.font()
+        f.setBold(True)
+        self.alpha_badge.setFont(f)
+        self.statusBar().addPermanentWidget(self.alpha_badge)
+        self._gpu_probe = _GpuProbe(self)
+        self._gpu_probe.done.connect(self._gpu_known)
+        self._gpu_info = None            # the probe's answer: {"status", "report", "info"}
+        QTimer.singleShot(1500, self._gpu_probe.start)
         # collision-checked jogging (N1): requests are throttled here, checked in the JogChecker thread
         self._jog_seq = 0                # sequence of the latest jogged pose
         self._jog_inflight = False       # a check is running in the worker
@@ -1676,6 +1949,21 @@ class Studio(QMainWindow):
         if not self.robot_panel.jog_check.isChecked():          # else the first jog check's answer says Ready
             QTimer.singleShot(0, self._say_ready)
 
+    def _gpu_known(self, p) -> None:
+        """The GPU probe answered (or failed): the status bar text and the tooltip."""
+        self._gpu_info = p
+        try:
+            self.gpu_label.setText(str(p.get("status") or "GPU: unknown"))
+            self.gpu_label.setToolTip(str(p.get("report") or ""))
+        except RuntimeError:             # the window is gone
+            pass
+
+    def _about(self, *_) -> None:
+        """About box: the version and the GPU block (devices, the chosen one and why, driver, toolkit)."""
+        from .. import __version__
+        p = self._gpu_info or {"report": "GPU\n  not asked yet (it is asked a moment after start)"}
+        QMessageBox.about(self, "About lithocam", "lithocam {}\n\n{}".format(__version__, p.get("report") or ""))
+
     def showEvent(self, e):
         super().showEvent(e)
         self._fit_room()
@@ -1689,7 +1977,50 @@ class Studio(QMainWindow):
                 self.resizeDocks([out], [int(h * 0.2)], Qt.Vertical)        # the 3D view keeps most of the height
                 self.reset_left_split()
                 self.resizeDocks(right, [int(v * h / 1000) for v in rsz], Qt.Vertical)
+                self.fit_view_width()
             QTimer.singleShot(400, apply)
+
+    VIEW_MIN_SHARE = 0.5      # the default layout gives the 3D view at least this share of the window width
+
+    def fit_view_width(self) -> None:
+        """The default layout: the 3D view at least VIEW_MIN_SHARE of the window width (owner's UI review, task
+        100). The left and right columns share the rest in the proportions they have while respecting each column's
+        minimum width: if one column hits its minimum, the excess is trimmed from columns that still have slack. A
+        layout the user left is not changed (showEvent restores it instead)."""
+        cols, widths, mins = [], [], []
+        for area in (Qt.LeftDockWidgetArea, Qt.RightDockWidgetArea):
+            docks = [d for d in self.findChildren(QDockWidget) if d.isVisible() and not d.isFloating()
+                     and self.dockWidgetArea(d) == area]
+            if not docks:
+                continue
+            rep = max(docks, key=lambda d: d.width())
+            if rep.width() > 0:
+                cols.append(rep)
+                widths.append(rep.width())
+                mins.append(max(max(d.minimumWidth(), d.minimumSizeHint().width()) for d in docks))
+        total = sum(widths)
+        sep = self.style().pixelMetric(QStyle.PM_DockWidgetSeparatorExtent)
+        room = int(self.width() * (1.0 - self.VIEW_MIN_SHARE)) - len(cols) * sep
+        if not cols or total <= room:
+            return
+        targets = [max(m, int(w * room / float(total))) for w, m in zip(widths, mins)]
+        while sum(targets) > room:
+            excess = sum(targets) - room
+            slack = [t - m for t, m in zip(targets, mins)]
+            total_slack = sum(slack)
+            if total_slack <= 0:
+                break
+            for i in range(len(targets)):
+                if slack[i] > 0:
+                    targets[i] -= min(slack[i], int(excess * slack[i] / float(total_slack)))
+            rem = sum(targets) - room
+            for i in range(len(targets)):
+                if rem <= 0:
+                    break
+                cut = min(rem, targets[i] - mins[i])
+                targets[i] -= cut
+                rem -= cut
+        self.resizeDocks(cols, [max(1, t) for t in targets], Qt.Horizontal)
 
     # ---- the left column: three docks one above the other; the separators between them are the drag handles
     def _fit_left_column(self) -> None:
@@ -1711,7 +2042,11 @@ class Studio(QMainWindow):
             ops = getattr(self, "operations_panel", None) or self.palette
             want = max(ops.minimumSizeHint().width() + sb,
                        min(self.objects_tabs.minimumSizeHint().width() + sb, self.OBJECTS_MAX_MIN_WIDTH))
-            obj.setMinimumWidth(want)
+            if isinstance(obj, ObjectsScroll):          # the tab shown may want more later: the hint follows it
+                obj.base, obj.cap = want, max(want, self.OBJECTS_MAX_MIN_WIDTH)
+                obj.updateGeometry()
+            else:
+                obj.setMinimumWidth(want)
 
     def _left_column(self) -> list:
         return [d for d in getattr(self, "_left_docks", []) if d.isVisible() and not d.isFloating()
@@ -1866,10 +2201,13 @@ class Studio(QMainWindow):
         d = QDockWidget(title, self)
         d.setObjectName(title)
         if scroll:
-            sa = QScrollArea()
+            # "fit" (Properties): as wide as its page wants, so the page never scrolls sideways. Else 360 px and
+            # the page scrolls (the Robot panel's jog rows want 560 px)
+            sa = FitScroll() if scroll == "fit" else QScrollArea()
             sa.setWidget(w)
             sa.setWidgetResizable(True)
-            sa.setMinimumWidth(360)
+            if scroll != "fit":
+                sa.setMinimumWidth(360)
             w = sa
         d.setWidget(w)
         self.addDockWidget(area, d)
@@ -1904,8 +2242,10 @@ class Studio(QMainWindow):
         ex.setToolButtonStyle(Qt.ToolButtonTextOnly)
         ex.setPopupMode(QToolButton.InstantPopup)
         em = QMenu(ex)
-        em.addAction("Dome: raster and 5-axis finishing (built in)", self._demo_five_axis)
+        em.addAction("Dome: raster and 5-axis finishing (built in)", self._example_dome)
         for f in sorted(_examples_dir().glob("*.lcs.json")):
+            if f.name[:-len(".lcs.json")] in PULLED_EXAMPLES:
+                continue                    # kept on disk, not offered in 0.1.0a3 (PULLED_EXAMPLES says why)
             title = f.name[:-len(".lcs.json")].replace("_", " ")
             try:
                 import json as _json
@@ -1961,7 +2301,10 @@ class Studio(QMainWindow):
         for name, label in (("iso", "3D"), ("top", "Top"), ("front", "Front"), ("right", "Right")):
             vm.addAction(label, lambda *_, n=name: self._view(n))
         vm.addAction("Fit all", lambda: self._view(None))
+        vm.addAction("Fit part (stone and tool tip)", lambda: self.frame_part())
+        vm.addAction("Fit cell (whole robot)", lambda: self.frame_cut())
         vm.addSeparator()
+        vm.addAction("About lithocam and the GPU ...", self._about)
         cm = vm.addMenu("Colours")
         self.colour_group = QActionGroup(self)
         self.colour_group.setExclusive(True)
@@ -1999,7 +2342,7 @@ class Studio(QMainWindow):
         self.act_gizmo.setShortcut(QKeySequence("T"))
         tb.addSeparator()
         a = self._act(tb, "Generate", glyph_icon("G", theme.c("badge_generate"), 22), self._simulate,
-                      "Generate the program's toolpaths and robot motion (F5)")
+                      "{}: the program's toolpaths and robot motion".format(self.NEXT_GENERATE))
         a.setShortcut(QKeySequence("F5"))
         self.act_generate = a
         # Cancel a running Generate (SP3): enabled only while one runs; nothing changes on screen when cancelled
@@ -2026,7 +2369,15 @@ class Studio(QMainWindow):
         self.why_label.setAccessibleName("Why Generate or Post is off")
         self.why_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.why_label.setContentsMargins(8, 0, 8, 0)
+        # a click on a Post reason opens the matching Problems row (open_post_reason)
+        self._why_click = _ClickFilter(self.open_post_reason, self.why_label)
+        self.why_label.installEventFilter(self._why_click)
         tb.addWidget(self.why_label)
+        # the toolbar lays the label out again when a station opens (the Turntable box, the Post languages): the words
+        # are chosen again for the width it then has (the visible journey saw 270 px of text in 171 px, 2026-12-05)
+        self._why_refit = _RefitOnResize(self._fit_why_label, self.why_label)
+        self.why_label.installEventFilter(self._why_refit)
+        self.post_box.installEventFilter(self._why_refit)
         tb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         # teaching shortcuts without toolbar buttons (the robot panel has the buttons)
         for key, slot in (("J", lambda: self._teach("movej")), ("L", lambda: self._teach("movel")),
@@ -2375,8 +2726,12 @@ class Studio(QMainWindow):
         if ex is None or not ok:
             return {"state": "blocked", "asks": [], "why": why or "There is no result yet. Generate first (F5)."}
         dialect = self.post_box.currentData()
+        from .cell_setup import CELL_FIELDS as _CF
         key = (id(ex), dialect, getattr(self, "leftover", None) is None, repr(getattr(self.station, "controller", None)),
-               self.gcode_machine)
+               controller.robot_default_generation(getattr(self.station, "robot", "")),
+               getattr(ex, "unreachable", 0), bool(getattr(ex, "collisions", False)),
+               self.gcode_machine, repr([getattr(self.station, f, None) for f in _CF]),
+               repr(getattr(self.station, "cell_setup", None)))
         if self._gate_cache is not None and self._gate_cache[0] == key:
             return dict(self._gate_cache[1])
         from .. import leftovermap as _LM
@@ -2384,14 +2739,14 @@ class Studio(QMainWindow):
         asks, out = [], None
         if chk["blocks"]:
             out = {"state": "blocked", "asks": [], "why": chk["message"].replace("not posted: ", "", 1)}
-        elif dialect != "gcode":
+        else:                                       # every dialect, G-code included, goes through the post gate
             if getattr(ex, "unreachable", 0):
                 asks.append("{:,} points are out of reach or touching".format(ex.unreachable))
             if not getattr(ex, "collisions", False):
                 asks.append("the plan was made without a collision check")
             try:
                 recs = program.gate_records(self.station, ex, True, True, self._tools())
-                if dialect in ("krl", "rapid") and not posts_compat.is_post(dialect):
+                if dialect in ("krl", "rapid", "fanuc") and not posts_compat.is_post(dialect):
                     unknown = program.unknown_payload_tools(recs)
                     if unknown:
                         asks.append("the weight of tool {} is not known: a placeholder is posted".format(
@@ -2409,7 +2764,50 @@ class Studio(QMainWindow):
                     elif controller.needs_ack(prof, dialect):
                         asks.append("the controller limits are not verified")
             except program.PostRefused as e:
-                out = {"state": "blocked", "asks": [], "why": str(e).replace("not posted: ", "", 1)}
+                pl_ = getattr(e, "place", None)
+                if pl_ and pl_[0] == "cell":
+                    # the cell setup checklist refuses the machine post (an item to enter or teach): blocked, in the
+                    # checklist's words, as postchecks says it (audit 2026-12-06 round 2); Post still offers SIMULATION
+                    # ONLY when the item allows it. The questions Post meets first (out of reach, no collision check)
+                    # stay in "asks", as for the controller generation: a cell of EXAMPLE values (owner 2026-12-06)
+                    # dropped them, and the checklist's row 8 said Ready on a plan made without a collision check
+                    out = {"state": "blocked", "asks": list(asks), "why": str(e).replace("not posted: ", "", 1)}
+                elif getattr(e, "sim_only", False):     # required cell data not entered (cable, E1, body clearance)
+                    # Post asks: enter the data, or post SIMULATION ONLY (owner 2026-12-04, 2026-12-05); any other
+                    # refusal behind it still blocks
+                    what = ", ".join({"cable": "no cable allowance", "e1": "no turntable E1 data",
+                                      "body_clearance": "no body clearance"}.get(m[0], m[0])
+                                     for m in program.cell_data_missing(self.station))
+                    what = ("{} is entered: enter it, or post SIMULATION ONLY".format(what) if what else
+                            "the plan was made with a simulation placeholder: generate it again, or post SIMULATION "
+                            "ONLY")
+                    try:
+                        recs = program.gate_records(self.station, ex, True, True, self._tools(), cable_sim_only=True)
+                        out = {"state": "check", "asks": asks + [what], "why": ""}
+                        out["why"] = "Post will ask: " + "; ".join(out["asks"]) + "."
+                        # the questions after it and a refusal behind them, as Post meets them (journeys D4: the
+                        # checklist said "Post will ask" and Post then refused for the controller generation)
+                        if dialect in ("krl", "rapid") and not posts_compat.is_post(dialect):
+                            unknown = program.unknown_payload_tools(recs)
+                            if unknown:
+                                out["asks"].append("the weight of tool {} is not known: a placeholder is "
+                                                   "posted".format(", ".join(unknown)))
+                            prof = controller.of_station(self.station)
+                            if controller.uses_limits(dialect) and controller.generation_missing(prof):
+                                msg = controller.generation_message(prof)
+                                out = {"state": "blocked", "asks": list(out["asks"]),
+                                       "why": msg[:1].upper() + msg[1:] + "."}
+                            else:
+                                out["why"] = "Post will ask: " + "; ".join(out["asks"]) + "."
+                    except program.PostRefused as e2:
+                        out = {"state": "blocked", "asks": [], "why": str(e2).replace("not posted: ", "", 1)}
+                    except Exception as e3:   # noqa: BLE001 - as below: a plan without records; Post will say
+                        out = {"state": "check", "asks": asks + [
+                            what,
+                            "Post could not be checked ahead: {}".format(e3)], "why": ""}
+                        out["why"] = "Post will ask: " + "; ".join(out["asks"]) + "."
+                else:
+                    out = {"state": "blocked", "asks": [], "why": str(e).replace("not posted: ", "", 1)}
             except Exception as e:   # noqa: BLE001 - an outside-made plan without records: Post will say
                 out = {"state": "check", "asks": ["Post could not be checked ahead: {}".format(e)], "why": ""}
         if out is None:
@@ -2453,9 +2851,27 @@ class Studio(QMainWindow):
         if self._post_refusal and self._post_act.isEnabled():
             # the last Post was refused by the post gate: say so here, with the cross mark and the normal text colour
             why_lines.append("✘ " + self._post_refusal)
+        elif self._post_act.isEnabled():
+            # Post is on but the post gate would refuse the result (window.post_gate: read only, cached): the short
+            # reason before Post is pressed (owner's UI review, task 100). A click opens the Problems row
+            try:
+                g = self.post_gate()
+            except Exception:   # noqa: BLE001 - a reason that cannot be read never breaks the toolbar
+                g = None
+            if g is not None and g.get("state") == "blocked" and g.get("why"):
+                why_lines.append("{}: {}".format(self.WILL_REFUSE, " ".join(str(g["why"]).split())))
+            elif g is not None and g.get("state") == "check" and g.get("why"):
+                why_lines.append(" ".join(str(g["why"]).split()))
         self._why_full = "\n".join(why_lines)
+        has_post = any(ln.startswith(self.POST_REASON_HEADS) for ln in why_lines)
+        self.why_label.setCursor(Qt.PointingHandCursor if has_post else Qt.IBeamCursor)
         self._fit_why_label()
         target = m.cancel_target()
+        # the simulation's Play: on only once there is a result to play (owner's UI review, task 100)
+        ok_play, why_play = m.allowed(A.PLAY)
+        self.btn_play.setEnabled(ok_play or self.btn_play.isChecked())
+        self.btn_play.setToolTip("Play the simulation (or drag the bar)" if ok_play else
+                                 "Play is off: {}".format(why_play))
         self.act_cancel.setEnabled(target is not None)
         self.act_cancel.setToolTip("Cancel: {} (Esc)".format(SM.REGION_TITLES[target[0]]) if target is not None else
                                    "{}\nCancel is off: {}".format(self._tips[self.act_cancel], m.cancel_reason()))
@@ -2492,6 +2908,9 @@ class Studio(QMainWindow):
         if m.is_in(SM.Post, SM.Post.POSTED) and m.is_in(SM.Result, SM.Result.FRESH):
             bits.append(self.state_html("finished", "Posted"))
         self.state_label.setText(" &nbsp;|&nbsp; ".join(bits))
+        # the state words whole: the status bar's message gives way (it has its tooltip), not the state (the visible
+        # journey op:movej saw 369 px of state in 364 px, 2026-12-05)
+        self.state_label.setMinimumWidth(self.state_label.sizeHint().width())
         self._refresh_step_notes()
         if hasattr(self, "bottom_tabs"):
             i = self.bottom_tabs.indexOf(self._tab_now(self.process_text))
@@ -2639,21 +3058,81 @@ class Studio(QMainWindow):
         room = max(160, room)
         inner = room - lab.contentsMargins().left() - lab.contentsMargins().right() - 4
         fm = lab.fontMetrics()
-        shown = "\n".join(fm.elidedText(t, Qt.ElideRight, inner) for t in full.splitlines())
+        lines = [self.why_pointer(t, lambda s: fm.horizontalAdvance(s) <= inner) for t in full.splitlines()]
+        shown = "\n".join(lines)
         lab.setMaximumWidth(room)
         if lab.text() != shown:
             lab.setText(shown)
-        lab.setToolTip(full)
+        has_post = any(t.startswith(self.POST_REASON_HEADS) for t in full.splitlines())
+        lab.setToolTip(full + ("\n\nClick: open the matching row in the Problems tab." if has_post else ""))
         if lab.isHidden() and tb is not None and tb.layout() is not None:
             # the toolbar hid the label behind its overflow arrow when it was too wide (a reason set while the window
             # was hidden is cut to the 360 px guess). A hidden widget's new size does not reach its parent's layout
             # (QWidget::updateGeometry skips it), so the toolbar kept it hidden after it was cut to fit: lay the
             # toolbar out again, which shows it once it fits (seen on Linux, whose fonts are wider, 2026-11-28)
             tb.layout().invalidate()
-        cut = shown != full
+        # a cut "Post will refuse" or "Post will ask" line does not take the status bar: its tooltip and click have it whole
+        cut = any(s != t for s, t in zip(lines, full.splitlines())
+                  if not t.startswith((self.WILL_REFUSE, self.WILL_ASK)))
         if cut and full != getattr(self, "_why_said", ""):
             self.statusBar().showMessage(full.replace("\n", "   "), 20000)
         self._why_said = full if cut else ""
+
+    WILL_REFUSE = "Post will refuse"
+    WILL_ASK = "Post will ask"
+    POST_REASON_HEADS = ("Post is off", WILL_REFUSE, WILL_ASK, "\u2718 Not posted")
+
+    def open_post_reason(self):
+        """A click on the reason beside Post (owner's UI review, task 100): the Problems tab in front with its first
+        Blocked row selected and open, as after a refused Post (problems_ui.reveal_first_blocked). Does nothing
+        when the label holds no Post reason. Returns the row's card, or None."""
+        if not any(ln.startswith(self.POST_REASON_HEADS) for ln in getattr(self, "_why_full", "").splitlines()):
+            return None
+        pp = getattr(self, "problems_panel", None)
+        if pp is None or not callable(getattr(pp, "reveal_first_blocked", None)):
+            self.bottom_tabs.setCurrentWidget(self._tab_now(self.issues))
+            return None
+        if callable(getattr(pp, "refresh", None)):
+            pp.refresh(True)
+        card = pp.reveal_first_blocked()
+        if card is None:                     # no Blocked row: the tab itself, which says what is listed
+            from . import cost_look as LK
+            LK.show_panel(self, pp)
+        return card
+
+    def why_pointer(self, line: str, fits) -> str:
+        """The words of one reason beside Generate and Post that fit (fits(text) -> bool): the whole line, else its
+        first sentence, else a short pointer to the place that holds the whole reason (the Problems tab or the red
+        field for a refusal, the tooltip otherwise). Never a line cut inside a word: the reason's home has it whole
+        (UI journeys D1, 2026-12-05: "...Generate fi...")."""
+        if fits(line):
+            return line
+        head, sep, rest = line.partition(": ")
+        cands = []
+        if sep:
+            first = rest.split(". ")[0].rstrip(".")
+            cands.append("{}: {}.".format(head, first))
+            import re as _re
+            for m in reversed(list(_re.finditer(r"; |, | \(", first))):   # whole clauses of the first sentence
+                cands.append("{}: {}".format(head, first[:m.start()]))
+            if "Not posted" in head:
+                cands.append(head + (": see the red field" if getattr(self, "_refusal_opened", False) else
+                                     ": see Problems"))
+            elif head in ("Post is off", self.WILL_REFUSE):        # a click opens the Problems row
+                cands.append(head + ": click for Problems")
+            cands.append(head + ": point here for why")
+        cands.append(head + (":" if sep else ""))
+        return next((c for c in cands if fits(c)), cands[-1])
+
+    def refusal_pointer(self, line: str) -> str:
+        """A refusal line for the status bar as a whole sentence: a line that ends in a list header ("... Enter in
+        the cell data:") loses that header, and the place to fix it is named (UI journeys, consistency)."""
+        t = " ".join(str(line).split())
+        if t.endswith(":"):
+            k = t.rfind(". ")
+            t = t[:k + 1] if k > 0 else t[:-1] + "."
+        place = "the red field on the Station page" if getattr(self, "_refusal_opened", False) else "the Problems tab"
+        return "{} Where to fix it: {}.".format(t, place)
 
     def make_output_room(self, extra: int) -> int:
         """Give the Output area `extra` px more height, as far as the 3D view keeps its minimum (a problem row
@@ -2778,6 +3257,31 @@ class Studio(QMainWindow):
         """Frame the 3D view on the cut: between the stock and the robot, close enough to see the part."""
         self._fit_part_and_robot()
 
+    PART_PAD_M = 0.05       # around the stone and the tool tip (Fit part)
+
+    def shown_q(self):
+        """The joint values the 3D view shows: the simulation sample under the bar, else the robot panel's pose."""
+        if len(self.sim_q):
+            return self.sim_q[int(min(max(self.sim.value(), 0), len(self.sim_q) - 1))]
+        return self.robot_panel.q
+
+    def part_box(self, q=None):
+        """The box (lo, hi; m, robot base frame) Fit part frames: the stock (else the part, else the work frame
+        origin) and the tool tip at `q` (default the pose shown), padded by PART_PAD_M."""
+        q = self.shown_q() if q is None else q
+        w, diag = self._work_centre()
+        pts = [w - diag / 2, w + diag / 2] if diag > 0 else [w]
+        pts.append(np.asarray(self.robot.tcp(q), dtype=float)[:3, 3])
+        P = np.array(pts, dtype=float)
+        return P.min(0) - self.PART_PAD_M, P.max(0) + self.PART_PAD_M
+
+    def frame_part(self) -> None:
+        """Fit part: the stone and the tool tip fill the 3D view, seen from the present direction."""
+        lo, hi = self.part_box()
+        win = self.view.win
+        win.frame_box(lo, hi, min_dist=0.2)
+        win.update_camera()
+
     def select_step(self, step, seek: bool = False) -> bool:
         """Select a program step in the work tree: a program.Step, or its 0-based index in the generated
         program. With seek, the simulation bar goes to the step's first point. False when there is no such step."""
@@ -2834,6 +3338,7 @@ class Studio(QMainWindow):
         self.say("Loading {} visual meshes ...".format(program.ROBOTS[name][0]))
         QApplication.processEvents()
         self.view.set_robot(self.robot, link_meshes(self.robot))
+        self.ur_credit.setVisible(ur_meshes.shown(name))
         self._fill_dialects()
         self.robot_panel.combo.blockSignals(True)
         self.robot_panel.combo.setCurrentIndex(self.robot_panel.combo.findData(name))
@@ -2841,7 +3346,7 @@ class Studio(QMainWindow):
         self.robot_panel.set_robot(self.robot, program.HOME.get(name, [0.0] * self.robot.dof))
         if (name.startswith("kr") or name == "irb6700") and first is False:
             self.station.work_xyz = [1.6, 0.0, 0.3]
-        elif name == "ur10e" and first is False:
+        elif name in ("ur10e", "ur20", "ur30") and first is False:
             self.station.work_xyz = [0.7, 0.0, 0.0]
         if not first:
             self.station.spindle = None   # the new cell's default spindle
@@ -2937,14 +3442,18 @@ class Studio(QMainWindow):
         return None
 
     def _mount(self, tool):
-        """Show the spindle with `tool` in its collet and make the cutter tip the robot's TCP (wire tools: the bow
-        from the cell URDF, flange TCP)."""
+        """Show the spindle with `tool` in its collet and make the cutter tip the robot's TCP (wire tools: the
+        station's wire_saw end effector when stated, else the bow from the cell URDF, flange TCP)."""
         wire = tool is not None and tool.kind in (lc.ToolKind.DiamondWire, lc.ToolKind.MultiWireSaw)
         self._wire_mounted = wire
-        self.view.show_wire_tool(wire)
+        wire_ee = program._wire_ee(self.station) if wire else None
+        self.view.show_wire_tool(wire and wire_ee is None)
         if wire:
             self.robot.tcp_offset = np.eye(4)
-            self.view.set_tool(None, [], np.eye(4))
+            if wire_ee is not None:
+                self.view.set_end_effector(wire_ee, float(getattr(tool, "diameter", 0.0) or 0.0))
+            else:
+                self.view.set_tool(None, [], np.eye(4))
         else:
             sp = self.station.spindle_model()
             so = spindles.stickout(tool) if tool is not None else 0.0
@@ -3015,6 +3524,12 @@ class Studio(QMainWindow):
         spi = QTreeWidgetItem(rob, ["Spindle: {} ({}, gauge {:.0f} mm{})".format(
             sp.name, sp.collet, sp.gauge(), "" if sp.source != "example" else ", example size")])
         spi.setIcon(0, glyph_icon("Sp", theme.c("badge_spindle"), 20))
+        wee = program._wire_ee(st)
+        if wee is not None:
+            a_mm, b_mm = wee.wire_line()
+            eei = QTreeWidgetItem(rob, ["Wire bow: {} (span {:.0f} mm)".format(
+                wee.data.get("name", wee.id), float(np.linalg.norm(b_mm - a_mm)))])
+            eei.setIcon(0, glyph_icon("WB", theme.c("badge_spindle"), 20))
         tools = QTreeWidgetItem(spi, ["Tools ({} in library)".format(len(self.tool_lib))])
         tools.setIcon(0, glyph_icon("T", theme.c("badge_tools"), 20))
         for tid in used:
@@ -3221,7 +3736,7 @@ class Studio(QMainWindow):
             m.addAction("Duplicate step", lambda: self._dup_step(step))
         if it is not None and it.data(0, ROLE + 1) == "program":
             p = it.data(0, ROLE + 2)
-            m.addAction("Simulate this program", lambda: self._simulate(prog=p))
+            m.addAction(self.NEXT_GENERATE.replace("program", "this program"), lambda: self._simulate(prog=p))
             m.addAction("Post this program", lambda: self._post(prog=p))
             m.addAction("Delete program", lambda: self._delete_program(p))
         m.addAction("Add program", self._add_program)
@@ -3257,7 +3772,11 @@ class Studio(QMainWindow):
                     p.name, len(p.steps))):
             return
         self.station.programs.remove(p)
+        if (getattr(self, "_gen_failed", None) or {}).get("prog") is p:
+            self._gen_failed = None              # its rows go; the Problems tab lists the result on screen whole
         self._rebuild_tree()
+        from . import problems_ui
+        problems_ui.refresh(self)
 
     def _selected(self):
         self.selection_changed.emit()
@@ -3270,7 +3789,7 @@ class Studio(QMainWindow):
     CHECKLIST = (("cell", "1  Cell: robot, spindle, table"), ("part", "2  Part loaded"),
                  ("frame", "3  Work frame within reach"), ("stock", "4  Stock defined"),
                  ("feeds", "5  Material and feeds"), ("ops", "6  Operations added"),
-                 ("gen", "7  Generated (F5)"), ("check", "8  Reach and collisions checked"),
+                 ("gen", "7  Generate program (F5)"), ("check", "8  Reach and collisions checked"),
                  ("post", "9  Posted (Ctrl+P)"))
 
     def _update_checklist(self):
@@ -3302,8 +3821,9 @@ class Studio(QMainWindow):
                  "post": m.is_in(SM.Result, SM.Result.FRESH) and ex is not None and self._posted_key == ex.key}
         tips = {"frame": "Select the Station item and move the work frame; the stock top centre must be reachable",
                 "feeds": "A step marked 'no feed' needs a feed (or a material with cutting data)",
-                "check": "See the Issues tab", "part": "Part button on the toolbar, or open an example",
-                "ops": "Machining toolbar or the Operations palette", "gen": "Generate (F5) after every change",
+                "check": "See the Problems tab", "part": "Part button on the toolbar, or open an example",
+                "ops": "Machining toolbar or the Operations palette",
+                "gen": "{} after every change".format(self.NEXT_GENERATE),
                 "post": "Post (Ctrl+P) writes the controller program"}
         if not fresh:                                 # the reason in the machine's words
             tips["gen"] = SM.WORDS[m.state(SM.Result)][2] or tips["gen"]
@@ -3457,11 +3977,58 @@ class Studio(QMainWindow):
         self._posted_key = None
         self._fire(SM.Event.TABLE_MODE_CHANGED)      # the stock run and the report go; the key marks the result
         self._update_checklist()
+        self._cell_page_refresh()
+
+    def _cell_page_refresh(self):
+        """The Cell setup page reads the station again (a change made elsewhere: the table mode, the controller
+        generation, an imported controller profile), so its rows are the checklist's (one source of truth)."""
+        page = getattr(self, "cell_page", None)
+        if page is not None:
+            page.set_station(self.station, self)
 
     def _station_edited(self):
         self._refresh_scene()
         self._update_checklist()
         self.station_changed.emit()
+
+    def _cell_changed(self):
+        """A value of the Cell setup page changed the station: the same as an edit on the Station page."""
+        if self.props.step is None and getattr(self.props, "_shown", (None,))[0] == "station":
+            self.props.show_station(self.station, self._station_edited, self)
+        self._station_edited()
+
+    def _cell_teach_source(self) -> Optional[dict]:
+        """The pose the Cell setup page takes (Set from current pose): the robot shown, as jogged or dragged with
+        the TCP handle in 3D."""
+        if getattr(self, "robot", None) is None:
+            return None
+        q = np.asarray(self.robot_panel.q, float)
+        from .posture import classify_code
+        try:
+            code = int(classify_code(self.robot, q[None])[0])
+        except Exception:   # noqa: BLE001 - a robot without a closed-form configuration rule: no code
+            code = None
+        # where the pose shown comes from (audit 2026-12-06 round 2): "jogged" (the robot panel or the TCP handle),
+        # "simulation frame" (the simulation bar, a replayed result included) or "startup pose"; and whether the jog
+        # check found it colliding. The page refuses to teach from any but a jogged pose clear of the cell
+        origin = getattr(self, "_pose_origin", "startup pose")
+        ex = getattr(self, "_expansion", None)
+        if origin == "simulation frame" and ex is not None and getattr(ex, "origin", ""):
+            origin = "simulation frame ({})".format(ex.origin)
+        return {"joints_deg": [math.degrees(v) for v in q], "tcp": self.robot.tcp(q), "code": code,
+                "origin": origin, "colliding": bool(getattr(self.view, "_alert", False))}
+
+    def show_cell_item(self, key: str):
+        """Open the Cell setup page at a checklist item (or a Station place name of a cell field); the field."""
+        page = getattr(self, "cell_page", None)
+        if page is None:
+            return None
+        self.objects_tabs.setCurrentWidget(page)
+        for d in self.findChildren(QDockWidget):
+            if d.widget() is not None and d.widget().isAncestorOf(page):
+                d.show()
+                d.raise_()
+        return page.focus_item(key)
 
     def _objects_tab(self, *_):
         """The Model tab shows its chosen row in Properties; leaving the Select tab ends picking."""
@@ -3595,22 +4162,36 @@ class Studio(QMainWindow):
         self.part = (self.part_tris, trimesh(self.part_tris))
         self.station.stock = cam.stock_box(self.part_tris, 5.0)
         self.station.stock["zmin"] = 0.0
-        self.station.programs = [program.Program("Main", [
+        # an EXAMPLE home (and unwind pose) in the arm configuration the dome is cut in (closed-form code 0, tool down
+        # over the stock; owner 2026-12-06: home in the work configuration, no configuration change in a program)
+        from . import link_limits as _ll
+        hq = _ll.set_example_home(self.station, self.robot, DEMO_HOME_CODE)
+        hq = self.station.home_joints(self.robot.dof) if hq is None else hq
+        home = [math.degrees(v) for v in (hq if hq is not None else program.HOME[self.station.robot])]
+        if hq is not None:
+            self.robot_panel.set_q(np.asarray(hq, float), emit=False)
+        self.station.programs = [program.Program("Program1", [
             program.Step("set_tool", {"tool": "W7"}),
-            program.Step("movej", {"joints": [math.degrees(v) for v in program.HOME[self.station.robot]]}),
+            program.Step("movej", {"joints": home}),
             program.Step("comment", {"text": "Demo feeds are example values for a soft material; set the feeds "
                                              "for your stone and tools before posting"}),
             program.Step("rough_plane", {"tool": "W2", "stepdown": 8.0, "stepover": 4.0, "allowance": 1.0,
                                          "feed": 600.0}),
             program.Step("raster", {"tool": "W7", "stepover": 2.0, "feed": 600.0}),
-            program.Step("movej", {"joints": [math.degrees(v) for v in program.HOME[self.station.robot]]}),
+            program.Step("movej", {"joints": home}),
         ])]
+        # EXAMPLE link data, the values the skill examples use (studio.link_limits.set_example_link_data, each
+        # labelled EXAMPLE in its note): link speed 25 % and travel 90 deg, the unwind pose (tool down; HOME on the
+        # UR10e), a 10 s spindle run-down, a safe plane 100 mm over the stock top and a 20 mm approach. Entered only
+        # where the station has none. Not the values of any cell: without them the demo's links are refused.
+        from . import link_limits as _ll
+        _ll.set_example_link_data(self.station)
         self._mount(self._first_tool())
         self._refresh_scene()
         self._undo_reset_due = True          # a demo is a new station: nothing before it is undone
         self._rebuild_tree()
         self.say("Demo station: a dome on a {:.0f} mm stock; the program roughs, finishes and lists a polish step. "
-                 "Press Simulate.".format(size + 10))
+                 "Next: {}. ".format(size + 10, self.NEXT_GENERATE) + DEMO_EXAMPLE_NOTE)
 
     def _load_part(self):
         fn, _ = QFileDialog.getOpenFileName(self, "Part", "", "Part (*.stl *.npz);;STL (*.stl);;Height field (*.npz)")
@@ -3663,6 +4244,14 @@ class Studio(QMainWindow):
         self.view.set_part(self.part_tris, W)
         self.view.set_stock(self.station.stock, W)
         self.view.set_table(self.station.turntable, W)
+        from . import cell_setup as _cs                 # the enclosure bodies, zones and cones of the cell
+        try:
+            self.view.set_cell(_cs.display(self.station))
+        except (ValueError, TypeError, KeyError) as e:   # a cell entry that is not valid: its row on the page says so
+            self.view.set_cell(None)
+            self.say("Cell display: {}".format(e))
+        if getattr(self, "cell_page", None) is not None:
+            self.cell_page.set_station(self.station, self)
         self.robot_panel.work = W
         if getattr(self, "stock_run", None) is not None:      # the cut stock turns with the table too
             self._show_stock(self.sim.value(), force=True)
@@ -3828,6 +4417,7 @@ class Studio(QMainWindow):
             return
         self._gen_flight = None
         self._expander = None
+        self._gen_failed = None                  # the rows of a Generate that made nothing: this one replaces them
         gp, self._gen_progress = self._gen_progress, None
         keep = "Nothing changed. The previous result is still shown."
         if err == Expander.CANCELLED:
@@ -3837,8 +4427,29 @@ class Studio(QMainWindow):
             self.statusBar().showMessage("Generate cancelled")
         elif err or ex is None or not len(ex.joints()):
             self._fire(SM.Event.GEN_FAILED)
-            self.progress_panel.end(gp, "fail", note="Nothing changed. The Log tab has the reason.")
-            self.say("Generate failed (the previous result stays):\n" + (err or "nothing to simulate"))
+            from . import problems_ui
+            rows = [] if err or ex is None else problems_ui.nothing_to_simulate(
+                self.station, f["prog"], ex, self._tools(), self.part is not None)
+            if rows:
+                # what is missing, in one place: the Problems tab, one row per missing thing with a button that
+                # adds it. The Log has every row; the progress strip and the status bar point there (UI journeys D5)
+                self._gen_failed = {"prog": f["prog"], "rows": rows}
+                self.progress_panel.end(gp, "fail", note="Nothing to simulate. The Problems tab says what is "
+                                        "missing.", check=len(rows), on_show=self.show_problems)
+                self.say("Generate failed (the previous result stays): nothing to simulate in '{}':\n  ".format(
+                    f["name"]) + "\n  ".join("{}: {}".format("Whole program" if p.step is None else "Step {}".format(p.step + 1),
+                                               p.text) for p in rows))
+                self.statusBar().showMessage("Generate failed: nothing to simulate in '{}'. The Problems tab says "
+                                             "what is missing.".format(f["name"]))
+                pp = getattr(self, "problems_panel", None)
+                if pp is not None:
+                    pp.refresh(True)
+                    fw = QApplication.focusWidget()
+                    if fw is None or not self.bottom_tabs.isAncestorOf(fw):   # never moves the keyboard focus
+                        self.show_tab(pp)
+            else:
+                self.progress_panel.end(gp, "fail", note="Nothing changed. The Log tab has the reason.")
+                self.say("Generate failed (the previous result stays):\n" + (err or "nothing to simulate"))
             if getattr(self, "record", None) or getattr(self, "smoke", None):   # batch modes never hang
                 out = self.record[0] if getattr(self, "record", None) else str(Path(self.smoke[0]).parent)
                 Path(out).mkdir(parents=True, exist_ok=True)
@@ -3993,7 +4604,33 @@ class Studio(QMainWindow):
                               program.Step("surfacing5", {"tool": ball.id, "stepover": 4.0, "feed": 600.0}))
         self._undo_reset_due = True          # part of the example, not an edit
         self._rebuild_tree()
-        self.say("Example: dome with raster and 5-axis surfacing. Press Simulate.")
+        self.say("Example: dome with raster and 5-axis surfacing. Next: {}. ".format(self.NEXT_GENERATE)
+                 + DEMO_EXAMPLE_NOTE)
+
+    def _example_dome(self):
+        """Examples > Dome: a new station as at start-up (the UR10e, the built-in tools, no turntable, no cell data),
+        then the dome program. Nothing of the station shown before stays: its tool library, robot, table, cable and
+        controller entries go with it (UI journeys D2, 2026-12-05: a disc example left every milling card "no tool")."""
+        if not self._discard_ok("Open the Dome example"):
+            return
+        self._gen_failed = None
+        self.station = program.Station()
+        self._fire(SM.Event.STATION_REPLACED)       # the plan, the stock run and a Generate in flight go
+        self.part = self.part_tris = None
+        self._yaw = 0.0
+        self.view.set_path(None, None)
+        self.view.set_pieces([], self.station.work_frame())
+        self.table_box.blockSignals(True)
+        self.table_box.setChecked(False)
+        self.table_box.blockSignals(False)
+        self._load_builtin_tools()
+        self._set_robot(self.station.robot, first=True)
+        self._demo_five_axis()
+        self.modeller.load_station()
+        self._view("iso")
+        self._station_path = ""
+        self._mark_saved()
+        self.station_changed.emit()
 
     def _teach_smoke(self, out):
         """--teach-smoke: turn the TCP handle on, drag the z arrow 80 mm down and the z ring 30 deg through the same
@@ -4158,13 +4795,18 @@ class Studio(QMainWindow):
             robot.tcp_offset = seg.tcp_offset
             self.sim_label.setToolTip(seg.label)
         self._turn_part(k, i)
+        self._pose_origin = "simulation frame"           # not a jogged pose (the Cell setup page will not teach it)
         self.robot_panel.set_q(q, emit=False)
         self.view.update_robot(robot.link_transforms(q), robot.tcp(q))
         if getattr(self.view, "_alert", False):         # the simulation shows its own red samples; the jog check
             self._jog_seq += 1                          # result belongs to the jogged pose, not this one
             self.view.set_robot_alert(False)
             self.robot_panel.contact.setText("")
-        self.sim_label.setText("{}/{}".format(i + 1, len(self.sim_q)))
+        n = len(self.sim_q)
+        need = self.sim_label.fontMetrics().horizontalAdvance("{0}/{0}".format(n)) + 2
+        if self.sim_label.minimumWidth() < need:            # the counter never cut ("101/4869" in 35 px, journeys)
+            self.sim_label.setMinimumWidth(need)
+        self.sim_label.setText("{}/{}".format(i + 1, n))
         self.traj.set_cursor(i)
         self._show_stock(i)
 
@@ -4193,8 +4835,8 @@ class Studio(QMainWindow):
 
     def closeEvent(self, e):
         """Closing stops every worker this window started and waits for it: each is told to stop (its cancel
-        token), then its thread is waited for. A thread still running after the wait is kept alive (never destroyed
-        running) and named in the log."""
+        token), then its thread is waited for. A thread still running after the wait is parked (_park: kept alive,
+        never destroyed running), named on stderr, and waited for again when the process exits (drain_orphans)."""
         import time
         if not self.machine.is_in(SM.Window, SM.Window.CLOSING, SM.Window.CLOSED) and \
                 not self._discard_ok("Close the window"):
@@ -4206,7 +4848,9 @@ class Studio(QMainWindow):
         self._jog_timer.stop()
         self.modeller.shutdown()
         t_end = time.monotonic() + self.CLOSE_WAIT_S
-        slow = []
+        slow = list(getattr(self.modeller, "parked", []))
+        self._jog_worker.cancel.set()                 # told first: it stops at its next stage while the rest wait
+        self._jog_thread.quit()
         for th, wk in list(self._threads):
             if hasattr(wk, "cancel"):
                 wk.cancel.set()
@@ -4214,17 +4858,15 @@ class Studio(QMainWindow):
         for th, wk in list(self._threads):
             if not th.wait(int(max(0.05, t_end - time.monotonic()) * 1000)):
                 slow.append(type(wk).__name__)
-                th.setParent(None)                    # outlives the window instead of being destroyed running
-                _ORPHANS.append((th, wk))
-        self._jog_thread.quit()
+                _park(th, wk)                         # outlives the window instead of being destroyed running
         if not self._jog_thread.wait(int(self.JOG_CLOSE_WAIT_S * 1000)):
             slow.append("JogChecker")
-            self._jog_thread.setParent(None)
-            _ORPHANS.append((self._jog_thread, self._jog_worker))
+            _park(self._jog_thread, self._jog_worker)
         self._threads = []
         self.close_report = {"still_running": slow}
         if slow:
-            print("lithocam studio: still running after the close wait: " + ", ".join(slow), file=sys.stderr)
+            print("lithocam studio: still running after the close wait: " + ", ".join(slow) +
+                  " (told to stop; the process waits for them before it exits)", file=sys.stderr)
         self._fire(SM.Event.CLOSED, quiet=True)
         super().closeEvent(e)
 
@@ -4286,6 +4928,7 @@ class Studio(QMainWindow):
         self._fill_dialects()
         self._controller_refresh_ui()
         self._update_checklist()
+        self._cell_page_refresh()
         return True
 
     def _controller_restore(self):
@@ -4307,8 +4950,16 @@ class Studio(QMainWindow):
                                                                               "; ".join(d.readback)))
         folder = folder or QFileDialog.getExistingDirectory(self, "Save the dry run package")
         if folder:
-            from .api import _write_files
-            for f in _write_files(str(Path(folder) / (d.name + post.EXTENSIONS[d.dialect])), d.files, d.dialect):
+            from . import pagebundle
+            try:        # always paged: one program folder <folder>/<name>/, read back whole (pagebundle)
+                b = pagebundle.dry_run_bundle(self.station, self.robot, d, Path(folder) / d.name)
+                saved = [str(Path(b.folder) / b.wrapper)] + [str(Path(b.folder) / p.file) for p in b.pages]
+                self.say(b.message())
+            except program.PostRefused as e:
+                self.say("Dry run package not saved: " + str(e).replace("not posted: ", "", 1))
+                self._controller_refresh_ui()
+                return d
+            for f in saved:
                 self.say("Saved {}".format(f))
             self.say("Load it on the controller or its simulator at reduced override, then press Record outcome.")
         self._controller_refresh_ui()
@@ -4375,30 +5026,110 @@ class Studio(QMainWindow):
             return
         self.say("Controller profile imported: {}".format(controller.confidence(controller.of_station(self.station))))
         self._controller_refresh_ui()
+        self._update_checklist()
+        self._cell_page_refresh()
 
     def _confirm(self, title: str, text: str) -> bool:
         """Ask the user to acknowledge a post gate warning (default No)."""
         return QMessageBox.question(self, title, text, QMessageBox.Yes | QMessageBox.No,
                                     QMessageBox.No) == QMessageBox.Yes
 
+    def _cable_refusal_choice(self, e) -> str:
+        """A refusal for the cable allowance (PostRefused.place names a cable_ field): ask what to do. "enter"
+        opens the field, "sim" posts SIMULATION ONLY (owner 2026-12-04), "" cancels (default)."""
+        place = getattr(e, "place", None)
+        cable_place = bool(place and place[0] == "station" and str(place[1].get("name", "")).startswith("cable_"))
+        # required cell data not entered (cable, E1, body clearance; PostRefused.sim_only), or a refusal naming a cable
+        # field (the dialog's own rule before the merge with dev/paged-posts): the sim-only post runs every check again
+        if not (getattr(e, "sim_only", False) or cable_place):
+            return ""
+        from . import cable_ui
+        raw = str(e).replace("not posted: ", "", 1)
+        raw = raw[:1].upper() + raw[1:]
+        # plain sentences first (no cell data keys); the text with the keys is the details, and the Log has it
+        box = QMessageBox(QMessageBox.Warning, "Cable allowance not entered",
+                          cable_ui.plain_refusal(raw)
+                          + "\n\nPost for simulation only? The file is marked SIMULATION ONLY - NOT FOR MACHINING.",
+                          QMessageBox.NoButton, self)
+        box.setDetailedText(raw)
+        b_enter = box.addButton("Enter it now", QMessageBox.AcceptRole)
+        b_sim = box.addButton("Post SIMULATION ONLY", QMessageBox.DestructiveRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(b_enter)
+        box.exec()
+        return {b_enter: "enter", b_sim: "sim"}.get(box.clickedButton(), "")
+
+    def _open_refusal_place(self, e) -> None:
+        """Open the field a refusal names (PostRefused.place): the Station page with the field in view, red, its
+        Advanced part open when it is there, and the keyboard focus on it."""
+        place = getattr(e, "place", None)
+        if not place:
+            return
+        from . import problems_ui
+        why = str(e).replace("not posted: ", "", 1).split("\n")[0]
+        try:
+            target = problems_ui.open_fix(self, None, problems_ui.Fix(why, tuple(place)))
+        except Exception as x:     # noqa: BLE001 - the refusal text in the Log still says what to enter
+            self.say("  (could not open the field: {})".format(x))
+            return
+        cab = getattr(getattr(self, "props", None), "cable", None)
+        if place[0] == "station" and cab is not None and callable(getattr(cab, "reveal", None)):
+            cab.reveal(str(place[1].get("name", "")), why)
+        self._refusal_opened = target is not None
+
+    def _mark_refusal_place(self, e) -> None:
+        """The preview post's refusal (Simulate, before Post is pressed): the field it names red on the Station
+        page when that page is shown, with "Post will refuse". No selection, no focus."""
+        place = getattr(e, "place", None)
+        props = getattr(self, "props", None)
+        if not place or place[0] != "station" or getattr(props, "_shown", (None,))[0] != "station":
+            return
+        cab = getattr(props, "cable", None)
+        if cab is None or not callable(getattr(cab, "reveal", None)):
+            return
+        why = str(e).replace("not posted: ", "", 1).split("\n")[0]
+        try:
+            cab.reveal(str(place[1].get("name", "")), why, will=True)
+        except RuntimeError:          # the group of a page that was replaced meanwhile
+            pass
+
     def _post(self, show_only=False, prog=None):
         """Post (Ctrl+P). The post gate is _post_run and is unchanged. A refusal is shown beside the Post button
         (window.why_label) as well as in the Log tab and the Posted program tab."""
-        if show_only:
-            return self._post_run(True, prog)
         n = len(self.log.toPlainText())
-        self._post_refusal = ""
-        self._post_run(False, prog)
+        try:
+            if show_only:
+                return self._post_run(True, prog)
+            self._post_refusal = ""
+            self._refusal_opened = False
+            self._post_run(False, prog)
+        except Exception as e:      # noqa: BLE001 - no raw exception leaves Post (audit 2026-12-05 round 4)
+            self.say("Not posted: {}: {}".format(type(e).__name__, e))
+            self.output.setPlainText("; not posted: {}: {}\n".format(type(e).__name__, e))
+            if show_only:
+                return None
         tail = self.log.toPlainText()[n:].splitlines()
         self._post_refusal = next((ln for ln in tail if ln.startswith("Not posted")), "")
         if self._post_refusal:
+            # nothing is deleted (owner 2026-12-05): an older program of this program at the file it was last saved
+            # to in this session, or its numbered parts, is named in the Log and the Posted program tab
+            p_ = prog or self._expanded_prog
+            name_ = getattr(p_, "name", "")
+            note = program.older_program_note(getattr(self, "_post_files", {}).get(name_), name_)
+            if note and note not in self._post_refusal:     # a refused save names it in its own line already
+                self.say(note)
+                self.output.setPlainText(self.output.toPlainText().rstrip("\n") + "\n; " + note + "\n")
+            # a whole sentence and its place (the Log keeps every line of it)
+            self._post_refusal = self.refusal_pointer(self._post_refusal)
             self.statusBar().showMessage(self._post_refusal)          # stays until the next message
             # the problem behind the refusal, in words, where the user can fix it: the Problems tab in front with
-            # its first Blocked row selected and open (no dialog beyond Post's own questions)
+            # its first Blocked row selected and open (no dialog beyond Post's own questions). A refusal that names
+            # its field (the cable allowance) has opened that field instead and keeps the focus there
             pp = getattr(self, "problems_panel", None)
-            if pp is not None and callable(getattr(pp, "reveal_first_blocked", None)):
-                if callable(getattr(pp, "refresh", None)):
-                    pp.refresh(True)
+            if pp is not None and callable(getattr(pp, "refresh", None)):
+                pp.refresh(True)
+            if (pp is not None and not getattr(self, "_refusal_opened", False)
+                    and callable(getattr(pp, "reveal_first_blocked", None))):
                 pp.reveal_first_blocked()
         self._apply_states()
 
@@ -4452,7 +5183,9 @@ class Studio(QMainWindow):
         files = None
         recs = ex.records
         allow_ur = False
-        if dialect != "gcode":
+        sim_only = False
+        cable_sim = False       # round 11: the cell-data note only after a cable SIMULATION ONLY answer
+        if True:     # every dialect, G-code included (audit 2026-12-05), goes through the post gate (block kept)
             # the robot post gate (program.gate_records): unreachable samples and a plan without collision checks
             # post only after the user acknowledges them; the acknowledgement goes into the program header
             allow_ur = allow_nc = bool(show_only)     # the preview after Generate asks nothing and saves nothing
@@ -4466,23 +5199,56 @@ class Studio(QMainWindow):
             try:
                 recs = program.gate_records(self.station, ex, allow_ur, allow_nc, self._tools())
             except program.PostRefused as e:
-                self.say("Not posted: " + str(e).replace("not posted: ", "", 1))
-                self.output.setPlainText("; " + str(e).replace("\n", "\n; ") + "\n")
-                return
+                choice = "" if show_only else self._cable_refusal_choice(e)
+                if choice == "sim":
+                    # owner 2026-12-04: a missing cable allowance is a warning for a simulation-only post
+                    try:
+                        recs = program.gate_records(self.station, ex, allow_ur, allow_nc, self._tools(),
+                                                    cable_sim_only=True)
+                        sim_only = cable_sim = True
+                    except program.PostRefused as e2:
+                        e = e2
+                        choice = ""
+                if choice != "sim" and show_only:
+                    # the preview Simulate runs, before Post is pressed: what Post will do. The field stays red
+                    # and the Problems row Blocked; the selection and the keyboard focus stay where they are
+                    rest = str(e).replace("not posted: ", "", 1)
+                    self.say("Post will refuse: " + rest)
+                    self.output.setPlainText("; post will refuse: " + rest.replace("\n", "\n; ") + "\n")
+                    self._mark_refusal_place(e)
+                    return
+                if choice != "sim":
+                    self.say("Not posted: " + str(e).replace("not posted: ", "", 1))
+                    self.output.setPlainText("; " + str(e).replace("\n", "\n; ") + "\n")
+                    self._open_refusal_place(e)
+                    return
         if dialect == "gcode":
             # a CNC machine file: tip positions and tool axes read back from the G-code by forward kinematics
             mfile = self.gcode_machine or str(_examples_dir().parent / "gcode_machines" / "generic_3axis.json")
             warn = []
             try:
-                texts = post.write_files(self.expansion.records, "gcode", machine=mfile,
+                texts = post.write_files(recs, "gcode", machine=mfile,
                                          work_frame=self.station.work_frame(), warnings=warn)
-            except ValueError as e:
+            except Exception as e:     # a refusal, a missing machine file or any writer error: never raw
                 self.say("Not posted (G-code, {}): {}".format(Path(mfile).name, e))
                 self.output.setPlainText("; not posted: {}\n".format(e))
                 return
             text = "\n".join(texts)
-            chk = post.compare_gcode(self.expansion.records, texts, machine=mfile,
-                                     work_frame=self.station.work_frame())
+            try:
+                chk = post.compare_gcode(recs, texts, machine=mfile,
+                                         work_frame=self.station.work_frame(), account=True)
+                why = "" if chk.ok else "{} of {} points read back, tip {:.4f} mm, axis {:.3f} deg{}".format(
+                    chk.matched, chk.n, chk.max_tip_err, chk.max_axis_err,
+                    "; " + chk.unaccounted if chk.unaccounted else "")
+            except Exception as e:                 # a word the reader does not model (GcodeError), any reader error
+                why = "{}: {}".format(type(e).__name__, e) if not isinstance(e, ValueError) else str(e)
+            if why:
+                # claim C3 (audit 2026-12-05): a program that does not read back equal to the plan is refused and
+                # nothing is written; the Posted program tab says why
+                self.say("Not posted (G-code, {}): the program does not read back equal to the plan: read-back FAIL "
+                         "({})".format(Path(mfile).name, why))
+                self.output.setPlainText("; not posted: read-back FAIL ({})\n".format(why))
+                return
             same = chk.ok
             for w in warn:
                 self.say("  " + w)
@@ -4494,14 +5260,35 @@ class Studio(QMainWindow):
         elif posts_compat.is_post(dialect):
             # a plug-in post of the robot's controller family; options of its native dialect (base frame, blend)
             info = posts_compat.info(dialect)
+            # owner decision 2026-12-06: no plug-in post is verified for machine use; it posts SIMULATION ONLY after a
+            # Yes (the preview after Generate asks nothing), else it is refused. Round 9: asked also after a
+            # simulation-only answer for missing cell data (the cable), which is another reason
+            if not show_only and not self._confirm(
+                    "Plug-in post: SIMULATION ONLY", "The plug-in post {} is {}. Post it SIMULATION ONLY (program "
+                    "name ..._SIMONLY; a post that cannot carry the mark saves into a folder <program>_SIMONLY with "
+                    "SIMULATION_ONLY.txt; for the controller's simulator)? Otherwise choose the robot's own language."
+                    .format(dialect, posts_compat.MACHINE_REFUSAL)):
+                self.say("Not posted: " + posts_compat.machine_refusal(dialect).replace("not posted ", "", 1))
+                self.output.setPlainText("; " + posts_compat.machine_refusal(dialect) + "\n")
+                return
+            recs = posts_compat.simulation_only(recs, dialect)
+            sim_only = True
+            self.say("  " + posts_compat.sim_warning(dialect))
             try:
                 plug = posts_compat.post_program(recs, dialect,
                                                  **program.post_options(self.station.robot, info.native))
-            except (ValueError, posts_compat.PostSandboxError) as e:
+            except Exception as e:     # any exception from a post is a refusal, never a raw error or a file
                 self.say("Not posted ({}): {}".format(dialect, e))
                 self.output.setPlainText("; not posted: {}\n".format(e))
                 return
-            text = plug.text()
+            if plug.readback.startswith("FAIL"):
+                # a failed read-back (a paged program, a changed target) is refused: nothing is offered or written
+                self.say("Not posted ({}): the program does not read back equal to the plan: {}".format(
+                    dialect, plug.readback))
+                self.output.setPlainText("; not posted: {}\n".format(plug.readback.replace("\n", "\n; ")))
+                return
+            # round 11: the unmarked text of a folder-mode program is never shown; its warning and files are
+            text = posts_compat.sim_folder_preview(dialect, plug) if plug.sim_folder else plug.text()
             self.output.setPlainText(text)
             same = plug.readback == "PASS"
             for w in plug.warnings + ["blocked: " + b for b in plug.blocked]:
@@ -4514,13 +5301,13 @@ class Studio(QMainWindow):
             # lithocam's own writers: write, then read back (program.write_checked); a failed check is not posted.
             # KRL and RAPID carry the tool load: an unknown mass posts a PLACEHOLDER only after a Yes (ruling D10)
             extra = {}
-            unknown = program.unknown_payload_tools(recs) if dialect in ("krl", "rapid") else []
+            unknown = program.unknown_payload_tools(recs) if dialect in ("krl", "rapid", "fanuc") else []
             if unknown and (show_only or self._confirm(
                     "Payload unknown", "The mass of tool(s) {} is not known. The {} program needs load data. Post a "
                     "PLACEHOLDER to set on the controller before running? Otherwise enter the spindle mass "
                     "(Station spindle).".format(", ".join(unknown), dialect.upper()))):
                 extra["allow_unknown_payload"] = True
-            cogs = program.placeholder_cog_tools(recs) if dialect in ("krl", "rapid") else []
+            cogs = program.placeholder_cog_tools(recs) if dialect in ("krl", "rapid", "fanuc") else []
             if cogs and (show_only or self._confirm(
                     "Centre of gravity is a placeholder", "The centre of gravity of tool(s) {} is a PLACEHOLDER "
                     "estimate on the tool axis (the spindle has no body sizes or masses). Check it against your "
@@ -4531,12 +5318,22 @@ class Studio(QMainWindow):
             if controller.needs_ack(prof, dialect) and (show_only or self._confirm(
                     "Controller limits not verified", controller.ack_message(prof).capitalize() + ". Post anyway?")):
                 extra["allow_unverified_controller"] = True
+            if dialect in ("krl", "rapid"):        # a split program is saved as a bundle folder (pagebundle)
+                extra["bundle_header"] = True
             try:
                 done = program.write_checked(self.station, self.robot, recs, dialect,
                                              unreachable_ok=ex.unreachable if allow_ur else 0, **extra)
             except program.PostRefused as e:
-                self.say("Not posted ({}): {}".format(dialect, str(e).replace("not posted: ", "", 1)))
+                rest = str(e).replace("not posted: ", "", 1)
+                # (the controller generation: the Problems tab comes to the front with its Blocked row, whose fix
+                # opens the red Controller generation field of the Station page; journeys D4)
+                if show_only:                   # the preview of Simulate: what Post will do; no focus, no selection
+                    self.say("Post will refuse ({}): {}".format(dialect, rest))
+                    self.output.setPlainText("; post will refuse: " + rest.replace("\n", "\n; ") + "\n")
+                    return
+                self.say("Not posted ({}): {}".format(dialect, rest))
                 self.output.setPlainText("; " + str(e).replace("\n", "\n; ") + "\n")
+                self._open_refusal_place(e)
                 return
             text, files, same = done.text, done.files, True
             self.output.setPlainText(text)
@@ -4547,24 +5344,71 @@ class Studio(QMainWindow):
                 "; ".join(done.readback)))
         if show_only:
             return
-        fn, _ = QFileDialog.getSaveFileName(self, "Save robot program", prog.name + post.EXTENSIONS[dialect])
+        # the alpha banner (owner decision 2026-12-07): in the Log and on the save dialog of every post, as in the
+        # program's header block
+        self.say(post.ALPHA_BANNER)
+        fn, _ = QFileDialog.getSaveFileName(self, ("Save robot program (SIMULATION ONLY)" if sim_only else
+                                                   "Save robot program") + " - " + post.ALPHA_BANNER,
+                                            prog.name + ("_SIMONLY" if sim_only else "") + post.EXTENSIONS[dialect])
         if not fn:
             self.say("Not posted: no file was chosen. The program is in the Posted program tab; nothing was written.")
             return
+        folder_mode = posts_compat.is_post(dialect) and bool(plug.sim_folder)
+        if sim_only and not folder_mode and not Path(fn).stem.upper().endswith("_SIMONLY"):
+            # round 9: a SIMULATION ONLY program is saved as <stem>_SIMONLY<ext> whatever name is chosen, so it never
+            # overwrites a machine program (Main.mod) and its file name keeps the mark
+            fn = str(Path(fn).with_name(Path(fn).stem + "_SIMONLY" + Path(fn).suffix))
+            self.say("SIMULATION ONLY: saved as {} (the file name carries _SIMONLY)".format(Path(fn).name))
         if fn:
-            Path(fn).write_text(text)
-            if files is not None and len(files) > 1:   # a split program: the main file, then its parts beside it
-                from .api import _write_files
-                for f in _write_files(fn, files, dialect)[1:]:
-                    self.say("Saved {}".format(f))
-            if posts_compat.is_post(dialect):          # the plug-in post's bytes, and its other files beside them
-                Path(fn).write_bytes(plug.files[plug.main])
-                for rel, data in plug.files.items():
-                    if rel != plug.main:
-                        q = Path(fn).parent / rel
-                        q.parent.mkdir(parents=True, exist_ok=True)
-                        q.write_bytes(data)
+            # every file of the post, all or none, read back before it is moved into place (progwrite): a split
+            # program's parts beside the main file, a plug-in post's bytes and its other files
+            from . import pagebundle, progwrite
+            from .api import _plugin_entries, _program_entries, _sim_marks, _write_sim_folder
+            paged = files is not None and len(files) > 1 and dialect in ("krl", "rapid")
+            # owner decision 2026-12-06: a post that cannot keep the marks saves into <program>_SIMONLY/ with
+            # SIMULATION_ONLY.txt; every other plug-in post keeps the marks in its files, never the folder
+            why = _sim_marks(fn, plug) if posts_compat.is_post(dialect) and not folder_mode else ""
+            if why:         # round 9: the marks of a SIMULATION ONLY plug-in program, as saved
+                self.say("Not posted ({}, SIMULATION ONLY): {}".format(dialect, why))
+                self.output.setPlainText("; not posted (SIMULATION ONLY): {}\n".format(why))
+                return
+            try:
+                if paged:   # one folder <name>/ with the wrapper and every page, read back whole from disk
+                    self._last_bundle = b = pagebundle.post_bundle(
+                        self.station, self.robot, recs, done, dialect, Path(fn).parent / Path(fn).stem, ex.key,
+                        {}, ex.unreachable if allow_ur else 0, prog.name)
+                    self.say(b.message())
+                    fn = str(Path(b.folder) / b.wrapper)
+                    saved = [fn]
+                elif folder_mode:
+                    saved = _write_sim_folder(Path(fn).parent / str(recs[0].data["name"]), plug, recs, dialect,
+                                              ex.key, program.post_options(self.station.robot, info.native),
+                                              prog.name)
+                    fn = str(Path(fn).parent / str(recs[0].data["name"]))
+                    self.say("SIMULATION ONLY: the files carry no mark of their own; they are in the folder {} "
+                             "beside {}".format(fn, posts_compat.SIM_FILE))
+                else:
+                    saved = progwrite.write_files(
+                        _plugin_entries(fn, plug) if posts_compat.is_post(dialect) else
+                        _program_entries(fn, files, dialect) if files is not None and len(files) > 1 else
+                        [(fn, text)], prog.name, plugin=dialect if posts_compat.is_post(dialect) else "")
+            except program.PostRefused as e:
+                self.say("Not posted ({}): {}".format(dialect, str(e).replace("not posted: ", "", 1)))
+                self.output.setPlainText("; " + str(e).replace("\n", "\n; ") + "\n")
+                return
+            for f in saved[1:]:
+                self.say("Saved {}".format(f))
             self.say("Saved {}".format(fn))
+            if not hasattr(self, "_post_files"):
+                self._post_files = {}
+            self._post_files[prog.name] = fn              # a later refusal names an older file here
+            if sim_only:      # not for the machine: the program is not marked Posted; the cable field stays red
+                if not cable_sim:
+                    return
+                self.say("SIMULATION ONLY: required cell data is not entered (the cable allowance, the turntable E1 "
+                         "data or the body clearance; the program header names it). Enter it (Station page), "
+                         "generate again, then post for the machine.")
+                return
             if same:                                   # "Posted" only after the file is written
                 self._posted_key = self.expansion.key
                 self._fire(SM.Event.POSTED)
@@ -4645,7 +5489,14 @@ class Studio(QMainWindow):
             else:
                 self.view.show_part(True)
             return False
-        if self.stock_run is None or self.part is None:
+        if self.part is None:
+            # the map compares the cut stock with the part: without a part there is nothing to compare (the disc
+            # examples have a stock and no part; journeys D8 said "no stock run" right after a finished one)
+            self._hide_leftover("No leftover map: no part is loaded. The map compares the cut stock with the part; "
+                                "load a part (Part on the toolbar).")
+            self.say("Leftover map: no part is loaded; the map compares the cut stock with the part")
+            return False
+        if self.stock_run is None:
             self._hide_leftover("No leftover map: there is no stock run. Generate the program (F5) and tick Stock; "
                                 "the map is read from that run.")
             self.say("Leftover map: no stock run exists. Generate the program and tick Stock first"
@@ -4837,6 +5688,9 @@ class Studio(QMainWindow):
         from . import sheet
         prog = self._expanded_prog
         text = sheet.setup_sheet(self.station, self.expansion, prog, self._tools(), self.stock_run)
+        b = getattr(self, "_last_bundle", None)
+        if b is not None and self.expansion.key and b.plan_key == self.expansion.key:
+            text = text.rstrip("\n") + "\n\n" + b.sheet()     # the posted pages of this plan and their checksums
         fn, _ = QFileDialog.getSaveFileName(self, "Save setup sheet", prog.name + "_setup_sheet.md", "Markdown (*.md)")
         if not fn:
             return
@@ -4983,6 +5837,7 @@ class Studio(QMainWindow):
     def _new(self):
         if not self._discard_ok("Make a new station"):
             return
+        self._gen_failed = None
         self.station = program.Station(robot=self.station.robot)
         self._saved_json = self.station.to_json()
         self.part = self.part_tris = None
@@ -5004,11 +5859,14 @@ class Studio(QMainWindow):
             return
         try:
             st = program.Station.load(fn)
+            self._gen_failed = None
             self.station = st
             self._fire(SM.Event.STATION_REPLACED)   # the plan, the stock run and a Generate in flight go
             if st.tool_library:
                 self.tool_lib = list(lc.read_tool_library(st.tool_library).tools)
                 self._tools_changed()
+            else:                                  # "" = the built-in tools, never the station shown before
+                self._load_builtin_tools()
             self.part_tris, self.part = None, None
             if st.part_path and Path(st.part_path).exists():
                 # read in this thread: the panel is painted once before it, so the screen says what is happening
@@ -5050,10 +5908,34 @@ class Studio(QMainWindow):
     def _save(self):
         fn, _ = QFileDialog.getSaveFileName(self, "Save station", "station.lcs.json", "lithocam station (*.json)")
         if fn:
+            note = self._save_part_beside(fn)
             Path(fn).write_text(self.station.to_json())
             self._station_path = fn
             self._mark_saved()
-            self.say("Saved {}".format(fn))
+            self.say("Saved {}{}".format(fn, note))
+
+    def _save_part_beside(self, fn) -> str:
+        """A part that lives only in memory (the built-in dome: no part file, no model stack) is written as an STL
+        beside the station file and the station points to it, so reopening it brings the part back (UI journeys D7,
+        2026-12-05). Returns the words for the Saved line. When it cannot be written, the station is saved without
+        it and a dialog says so and why."""
+        st = self.station
+        if self.part_tris is None or st.part_path or st.part_model:
+            return ""
+        name = Path(str(fn)).name
+        stem = name[:-len(".lcs.json")] if name.endswith(".lcs.json") else Path(name).stem
+        part_fn = Path(str(fn)).with_name(stem + ".part.stl")
+        try:
+            from ..printing.geom import write_stl
+            write_stl(part_fn, self.part_tris)
+        except Exception as e:   # noqa: BLE001
+            msg = ("The part could not be written beside the station ({}): {}. The station file is saved without a "
+                   "part; reopened, it has no part. Load the part again (Part) before you save.".format(part_fn, e))
+            self.say("Part not saved: " + msg)
+            QMessageBox.warning(self, "Part not saved", msg)
+            return " (without its part: see the message)"
+        st.part_path = str(part_fn)
+        return "; the part (it had no file) is saved beside it as {}".format(part_fn.name)
 
     # ---------------------------------------------------------------- saved results and replay (studio.result)
     def _show_loaded(self, ex, run=None, prog=None, sig=None):
@@ -5127,6 +6009,64 @@ class Studio(QMainWindow):
 
 
 _ORPHANS: List[tuple] = []     # worker threads that had not stopped when their window closed (kept, not destroyed)
+ORPHAN_EXIT_WAIT_S = 600.0     # at exit, the wait for parked threads (a native cell build on a slow CPU, minutes)
+_EXIT_HOOK = []                # the atexit drain, registered once, on the first park
+
+
+def _park(th, wk) -> None:
+    """A worker thread that had not stopped by its window's close wait: told to stop (its cancel token and quit),
+    unparented so the window's teardown cannot destroy it running, and kept in _ORPHANS until it finishes. The
+    process waits for it before Python and Qt tear down (_drain_orphans_at_exit): Qt aborts the process when a
+    QThread is destroyed while running."""
+    import atexit
+    if hasattr(wk, "cancel"):
+        wk.cancel.set()
+    th.quit()
+    th.setParent(None)
+    _ORPHANS.append((th, wk))
+    if not _EXIT_HOOK:            # registered after QtCore and the QApplication: runs before their exit hooks
+        atexit.register(_drain_orphans_at_exit)
+        _EXIT_HOOK.append(True)
+
+
+def drain_orphans(timeout: float, report_every: float = 10.0) -> List[str]:
+    """Wait up to `timeout` s for the parked worker threads; the finished ones are dropped. Returns the names of
+    those still running. Names the running ones on stderr every `report_every` s while it waits."""
+    import time
+    t0 = time.monotonic()
+    said = None
+    while True:
+        _ORPHANS[:] = [(th, wk) for th, wk in _ORPHANS if not th.wait(0)]
+        left = [type(wk).__name__ for _, wk in _ORPHANS]
+        now = time.monotonic()
+        if not left or now - t0 >= timeout:
+            return left
+        if said is None or now - said >= report_every:
+            print("lithocam studio: waiting for worker thread(s) to stop: {} ({:.0f} s of at most {:.0f} s)".format(
+                ", ".join(left), now - t0, timeout), file=sys.stderr, flush=True)
+            said = now
+        _ORPHANS[0][0].wait(int(max(1, min(200, (t0 + timeout - now) * 1000))))
+
+
+def _drain_orphans_at_exit() -> None:
+    """atexit: wait for the parked threads. One still running after ORPHAN_EXIT_WAIT_S is named and the process
+    ends at once (exit code 70) instead of letting Qt destroy a running QThread (abort, exit 134)."""
+    if not _ORPHANS:
+        return
+    left = drain_orphans(ORPHAN_EXIT_WAIT_S)
+    if left:
+        import os
+        print("lithocam studio: {} still running {:.0f} s after exit was asked; the process ends without destroying "
+              "them (exit code 70)".format(", ".join(left), ORPHAN_EXIT_WAIT_S), file=sys.stderr, flush=True)
+        sys.stdout.flush()
+        os._exit(70)
+
+
+# examples kept on disk but not offered in the Examples menu of this release: stem -> why
+PULLED_EXAMPLES = {
+    "disc_saw_kr120": "pulled from 0.1.0a3; a4: needs a saw-planner unwind between profile edges or measured cable data "
+                      "(the profile cut turns axis 4 + axis 6 to 296 deg, outside the placeholder wrist window)",
+}
 
 
 def _examples_dir() -> Path:

@@ -52,17 +52,21 @@ collision managers are used by every tier when the backend checks collisions.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import enum
 import math
 import os
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-ACC_TIME_S = 0.5          # placeholder: each joint reaches its URDF velocity limit in this time (no URDF accel data)
+from . import decisions as _dec
+
+ACC_TIME_S = 0.5         # placeholder: each joint reaches its URDF velocity limit in this time (no URDF accel data)
 DEFAULT_E1_SPEED_DEG_S = 30.0
 
 
@@ -156,6 +160,10 @@ class LinkScene:
     table_disc: Optional[Tuple[float, float]] = None
     # the obstacle envelope for clearance links (tier 4, shell_envelope): None = no clearance links
     shell: Optional["Shell"] = None
+    # positioner fix 14: the E1 (tilt, radians) a two-axis positioner holds and the link posts (the station's
+    # positioner fixed_tilt_deg); a link on two axes is checked only when the held E1 is exactly this one. None = not
+    # stated: refused on two axes
+    e1_hold: Optional[float] = None
 
 
 # ---------------------------------------------------------------------------------------------------- shell
@@ -294,8 +302,14 @@ def scene_from_station(station, setup: Optional[dict] = None, part=None) -> Link
     driven = bool(ts and ts["driven"] == "e1")
     lim = tuple(math.radians(v) for v in ts["e1_limits_deg"]) if ts else (-2 * math.pi, 2 * math.pi)
     spd = math.radians(ts["e1_speed_deg_s"]) if ts else math.radians(DEFAULT_E1_SPEED_DEG_S)
-    return LinkScene(W, floor, top, math.radians(ys), math.radians(yg), driven, lim, spd,
-                     urdf_velocity_limits(station.robot), program.table_disc(station))
+    sc = LinkScene(W, floor, top, math.radians(ys), math.radians(yg), driven, lim, spd,
+                   urdf_velocity_limits(station.robot), program.table_disc(station))
+    pos = getattr(station, "positioner", None)
+    if isinstance(pos, dict) and pos.get("fixed_tilt_deg") is not None:
+        from .positioner import real_check     # positioner fix 14: the E1 the link posts (a bad tilt: NaN, refused)
+        a, why = real_check(pos["fixed_tilt_deg"], "positioner fixed_tilt_deg", ())
+        sc.e1_hold = float("nan") if why else math.radians(float(a))
+    return sc
 
 
 # ---------------------------------------------------------------------------------------------------- result
@@ -316,6 +330,31 @@ class LinkResult:
     motion_s: float = 0.0               # timed duration of the posted waypoints (timelaw)
     times: np.ndarray = field(default_factory=lambda: np.zeros(0))
     reason: str = ""
+    # a refused link's typed cause (2026-12-02, PLANNER_MATH.md section 5): FAIL_START, FAIL_GOAL, FAIL_TIMEOUT,
+    # FAIL_ITERATIONS or FAIL_OTHER ("" when ok); `contact` the body pair and depth when an end is in collision
+    failure: str = ""
+    contact: Optional[Dict[str, object]] = None
+    # the other end postures tried before an end was refused (plan_link `alternates`): one row per candidate,
+    # {"end", "label", "ok", "why"}; `used` {"start" | "goal": (label, joints)}: the alternate the link starts or
+    # ends at (the caller posts its end sample there)
+    tried: List[Dict[str, object]] = field(default_factory=list)
+    used: Dict[str, object] = field(default_factory=dict)
+
+    @property
+    def status(self) -> "LinkStatus":
+        """The outcome as a LinkStatus (2026-12-02, PLANNER_INTERFACE_PLAN item 2): EXACT_SOLUTION when ok, else the
+        typed failure one to one (FAIL_START -> INVALID_START, FAIL_GOAL -> INVALID_GOAL, FAIL_TIMEOUT -> TIMEOUT,
+        FAIL_ITERATIONS -> ITERS_LIMIT, FAIL_OTHER -> OTHER). Read from ok and failure; not a stored field."""
+        return LinkStatus.of(self.ok, self.failure)
+
+    def typed(self) -> Dict[str, object]:
+        """The refusal as a record row: failure type, end pair and depth, the postures tried."""
+        out = {"failure": self.failure, "reason": self.reason}
+        if self.contact:
+            out["contact"] = dict(self.contact)
+        if self.tried:
+            out["tried"] = [dict(t) for t in self.tried]
+        return out
 
     def records(self, robot, linear_speed_mm_s: float = 100.0, e1_deg: bool = True):
         """post.Rec list for the link (the start is not posted: the robot is there). Joint moves post as movej,
@@ -337,6 +376,242 @@ class LinkResult:
         return out
 
 
+FAIL_START = "start invalid"          # the start configuration is not valid (collision, limits, under the floor)
+FAIL_GOAL = "goal invalid"            # the goal configuration is not valid (or the goal pose is out of reach)
+FAIL_TIMEOUT = "timeout"              # the search stopped at its time budget
+FAIL_ITERATIONS = "iteration limit"   # the search stopped at its extend or node limit
+FAIL_OTHER = "other"                  # every tier failed for another reason (contact on the motion, limits, ...)
+
+
+class LinkStatus(enum.Enum):
+    """The typed outcome of a link (PLANNER_INTERFACE_PLAN item 2). The five refusals carry the FAIL_* strings as
+    their values (one to one); CANCELED is reserved for the cancel token of phase 2 (no tier produces it yet)."""
+    EXACT_SOLUTION = "exact solution"
+    INVALID_START = FAIL_START
+    INVALID_GOAL = FAIL_GOAL
+    TIMEOUT = FAIL_TIMEOUT
+    ITERS_LIMIT = FAIL_ITERATIONS
+    CANCELED = "canceled"
+    OTHER = FAIL_OTHER
+
+    @classmethod
+    def of(cls, ok: bool, failure: str) -> "LinkStatus":
+        if ok:
+            return cls.EXACT_SOLUTION
+        try:
+            return cls(failure)
+        except ValueError:
+            return cls.OTHER
+
+
+def contact_detail(backend, q, e: Optional[float] = None) -> Optional[Dict[str, object]]:
+    """The body pair and depth (mm) that put configuration q (table angle e, radians; None = where the backend
+    holds the part) in collision, from the first layer of the backend chain (a guard's .inner) that names one: a
+    stone guard (studio.stock_guard.StockGuard: a robot link or a rigid tool body against the stone; a roughing
+    guard also the cutting part), a cutter guard (the mounted cutter against the part), the Tesseract cell (every
+    contact pair, the deepest under its clearance). {"a", "b", "depth_mm" (how far inside the clearance), "gap_mm"
+    (the distance; under 0 = penetration), "clearance_mm", "source"}; None when no layer names one. A diagnostic:
+    it never decides a link."""
+    q = np.asarray(q, float)
+    b, seen = _unview(backend), 0
+    while b is not None and seen < 8:
+        seen += 1
+        try:
+            out = _detail_of(b, q, e)
+        except Exception as ex:  # noqa: BLE001 - a layer that cannot read its pair: say so, go on
+            out = {"a": "?", "b": "?", "source": type(b).__name__, "error": str(ex)[:200]}
+        if out is not None:
+            return out
+        b = _unview(vars(b).get("inner") if hasattr(b, "__dict__") else None)
+    return None
+
+
+def _unview(b):
+    """The backend a view stands for: a wrist turn view (studio.posture.limited_backend: same scene, only the IK
+    window differs) or a pooled backend (studio.parallel.PooledBackend: the parent's backend when workers share the
+    checks) holds its backend in `_wb_orig` or `_inner`, not in `cell` or `inner`, so the pair is read from the
+    backend itself; with workers the steps plan under these views, and the detail must not depend on the worker
+    count."""
+    for _ in range(8):
+        d = getattr(b, "__dict__", None) if b is not None else None
+        if not d:
+            return b
+        if "_wb_orig" in d:
+            b = d["_wb_orig"]
+        elif "_inner" in d and "_run" in d:
+            b = d["_inner"]
+        else:
+            return b
+    return b
+
+
+def _detail_of(b, q, e):
+    vc = getattr(type(b), "verdict_contact", None)      # a planning.checkers.CheckerBackend: its checker's verdict
+    if vc is not None:
+        return vc(b, q, e)
+    from .studio.planner import ext_axes
+    ne, why = ext_axes(b)                               # positioner fix 11: the cell decides, never a cached flag
+    if why:
+        raise ValueError(why)
+    ang = None
+    if hasattr(b, "_angle_now"):
+        if e is None or not ne:
+            ang = b._angle_now()
+        elif hasattr(b, "_guard_angle"):                # a guard: its own angle of e (an E1/E2 pair: E2 at its tilt)
+            ang, why = b._guard_angle(e)
+            if why:
+                raise ValueError(why)
+        else:
+            ang = float(e)
+    if hasattr(b, "arm_gaps") and hasattr(b, "gaps_at") and hasattr(b, "_part_poses_many"):
+        Q, E = q[None], np.array([ang], float)
+        tips, axes = b._part_poses_many(b.robot.tcp_many(Q), E)
+        rows = []
+        m, g, k = b.gaps_at(tips, axes)
+        if not (m[0] >= 0):
+            st = list(getattr(b, "stack", []) or [])
+            nm = str(st[int(k[0])][0]) if 0 <= int(k[0]) < len(st) else "tool body"
+            rows.append({"a": nm, "b": "stone", "depth_mm": -float(m[0]), "gap_mm": float(g[0]),
+                         "clearance_mm": float(g[0] - m[0])})
+        if hasattr(b, "cutter_margins"):
+            cm = b.cutter_margins(tips, axes)
+            if not (cm[0] >= 0):
+                cc = float(getattr(b, "cut_clearance", 0.0))
+                rows.append({"a": "cutting part", "b": "stone", "depth_mm": -float(cm[0]),
+                             "gap_mm": float(cm[0]) + cc, "clearance_mm": cc})
+        if getattr(b, "arm", None) is not None:
+            am, ag, al = b.arm_gaps(Q, E)
+            if not (am[0] >= 0):
+                rows.append({"a": str(al[0]), "b": "stone", "depth_mm": -float(am[0]), "gap_mm": float(ag[0]),
+                             "clearance_mm": float(ag[0] - am[0])})
+        if rows:
+            r = max(rows, key=lambda x: x["depth_mm"] if math.isfinite(x["depth_mm"]) else math.inf)
+            return dict(r, source=type(b).__name__)
+        return None
+    if hasattr(b, "hits") and hasattr(b, "cutter"):
+        if bool(b.hits([q], [ang])[0]):
+            return {"a": "cutter", "b": "part", "depth_mm": float("nan"), "gap_mm": float("nan"),
+                    "clearance_mm": float("nan"), "source": type(b).__name__}
+        return None
+    cell = vars(b).get("cell") if hasattr(b, "__dict__") else None
+    if cell is not None and hasattr(cell, "env") and hasattr(cell, "joint_names"):
+        return _cell_detail(cell, q, e if ne else None)
+    return None
+
+
+def cell_ext(cell, e):
+    """(the values of the cell's external joints, None) or (None, the reason they are refused). Positioner fix 11: e
+    None = the values the cell holds (None); one angle on a cell with one external joint; one value per joint, in the
+    order of cell.ext_joints, otherwise (an (E1, E2) pair on a two-axis positioner). Never one angle copied to every
+    joint, never cast (positioner.real_check). On a cell with no external joint an angle is not part of the scene
+    (None), as planner.collides."""
+    joints = list(getattr(cell, "ext_joints", None) or [])
+    if e is None or not joints:
+        return None, None
+    from .positioner import real_check
+    a, why = real_check(e, "the external-axis values")
+    if why:
+        return None, why
+    ne = len(joints)
+    if a.shape == (ne,) or (ne == 1 and a.shape == ()):
+        return [float(v) for v in a.reshape(ne)], None
+    return None, "the external-axis values have shape {}, not one value per external joint {}".format(a.shape, joints)
+
+
+def held_ext(backend):
+    """Positioner fix 13: (the external-axis values a check with no value given holds, as a flat array, None) or (None,
+    reason). The backend's held pair (e12: CellBackend, and a guard or PooledBackend that forwards it), else its
+    cell's ext_values (TesseractBackend), else those of the checker a CheckerBackend wraps (its cell, or its
+    backend's). Checked with positioner.real_check, never cast."""
+    from .positioner import real_check
+    src = [backend]
+    point = getattr(backend, "point", None)
+    if point is not None:
+        src += [point, getattr(point, "backend", None)]
+    for b in src:
+        if b is None:
+            continue
+        v = getattr(b, "e12", None)
+        if v is None:
+            v = getattr(getattr(b, "cell", None), "ext_values", None)
+        if v is not None:
+            a, why = real_check(v, "the held axis values")
+            return (None, why) if why else (np.asarray(a, float).reshape(-1), None)
+    return None, "the backend holds no axis values"
+
+
+def _cell_detail(cell, q, e):
+    """The deepest contact pair of the Tesseract cell at q (every pair, each at its own clearance). External-axis values
+    as cell_ext (a refused value raises ValueError with the reason)."""
+    if hasattr(cell, "_refuse_bad_scene"):
+        cell._refuse_bad_scene()            # its own manager: no "no contact" (None, inf gap) on a refused cell
+    from tesseract_robotics.tesseract_collision import (ContactRequest, ContactResultMap, ContactResultVector,
+                                                        ContactTestType_ALL)
+    ext, why = cell_ext(cell, e)
+    if why:
+        raise ValueError("contact detail refused: " + why)
+    if cell._mgr is None:
+        cell.in_collision(q, 0.0, ext)
+    env = cell.env
+    m = env.getDiscreteContactManager()
+    m.setActiveCollisionObjects(env.getActiveLinkNames())
+    m.setCollisionMarginData(cell.margin_data(0.0))
+    if getattr(cell, "ext_joints", None):
+        ev = list(cell.ext_values) if ext is None else ext
+        cell._solver.setState(cell.joint_names + list(cell.ext_joints), np.concatenate([q, ev]))
+    else:
+        cell._solver.setState(cell.joint_names, q)
+    st = cell._solver.getState()
+    m.setCollisionObjectsTransform(st.link_transforms)
+    res = ContactResultMap()
+    m.contactTest(res, ContactRequest(ContactTestType_ALL))
+    vec = ContactResultVector()
+    res.flattenMoveResults(vec)
+    gaps = cell.pair_margins() if hasattr(cell, "pair_margins") else {}
+    best = None
+    for i in range(len(vec)):
+        a, b_ = str(vec[i].link_names[0]), str(vec[i].link_names[1])
+        d = 1000.0 * float(vec[i].distance)
+        c = float(gaps.get((a, b_), gaps.get((b_, a), 0.0)))
+        if best is None or c - d > best["depth_mm"]:
+            best = {"a": a, "b": b_, "depth_mm": c - d, "gap_mm": d, "clearance_mm": c, "source": "cell"}
+    return best
+
+
+def contact_text(c: Optional[Dict[str, object]]) -> str:
+    """" (a against b: d mm inside the c mm clearance, gap g mm)" for a contact_detail row ("" for None)."""
+    if not c:
+        return ""
+    if c.get("error"):
+        return " (pair not read: {})".format(c["error"])
+    d = c.get("depth_mm")
+    if d is None or not math.isfinite(float(d)):
+        return " ({} against {})".format(c.get("a", "?"), c.get("b", "?"))
+    if float(d) <= 0.0:
+        # not inside the clearance: a hit by the touch tolerance (robot.TOUCH_TOL_MM, touch-is-hit). Until 2026-12-07
+        # it read "-0.2 mm inside the 0.0 mm clearance, gap 0.2 mm" (S4)
+        from .robot import TOUCH_TOL_MM
+        return (" ({} against {}: gap {:.2f} mm, not more than the {:.1f} mm clearance plus the {:g} mm touch "
+                "tolerance: a contact)").format(c["a"], c["b"], float(c.get("gap_mm", 0.0)),
+                                                 float(c.get("clearance_mm", 0.0)), TOUCH_TOL_MM)
+    return " ({} against {}: {:.1f} mm inside the {:.1f} mm clearance, gap {:.1f} mm)".format(
+        c["a"], c["b"], float(d), float(c.get("clearance_mm", 0.0)), float(c.get("gap_mm", 0.0)))
+
+
+def failure_of(attempts) -> str:
+    """FAIL_TIMEOUT, FAIL_ITERATIONS or FAIL_OTHER for a link no tier found, from the search tier's stop rule (its
+    time budget, its extend or node limit)."""
+    stops = []
+    for a in attempts:
+        t3 = a.get("t3") or {}
+        stops += [str(t3.get("stop", "")), str(t3.get("stop_swept", ""))]
+    if "deadline" in stops:
+        return FAIL_TIMEOUT
+    if "extends" in stops or "nodes" in stops:
+        return FAIL_ITERATIONS
+    return FAIL_OTHER
+
+
 # ---------------------------------------------------------------------------------------------------- checks
 class _Checker:
     """Collision, guard and limit checks of one link, counting what it does."""
@@ -345,7 +620,6 @@ class _Checker:
         self.robot, self.backend, self.scene, self.opt = robot, backend, scene, opt
         self.coll = backend is not None and bool(getattr(backend, "checks_collision", False))
         self.swept_ok = self.coll and hasattr(backend, "in_collision_swept")
-        self.table_axis = bool(getattr(backend, "table_axis", False))
         self.lo, self.hi = np.asarray(robot.lower, float) - 1e-9, np.asarray(robot.upper, float) + 1e-9
         self.Wi = np.linalg.inv(np.asarray(scene.work, dtype=float))
         self.step = math.radians(opt.step_deg)
@@ -354,9 +628,67 @@ class _Checker:
         self.n_swept = 0
         self.t3 = None             # tier 3 (rrtc): its stop rule and counts (edge checks, why it stopped)
 
+    def axes(self) -> Optional[int]:
+        """Positioner fix 11: the external axes of the scene the backend checks, asked at every check from the cell that
+        runs it (studio.planner.ext_axes), never cached; None when the backend's flags disagree with its cell (every
+        check then fails, the reason in the cell's last_refusal). 1: a table joint, e is its angle. 0: a fixed
+        table, the part is placed at e. 2: a two-axis positioner holding its (E1, E2) pair through the link (e, a table
+        angle, is not its pose; the part rides on the turn link and is never placed)."""
+        if self.backend is None:
+            return 0
+        from .studio.planner import _axes_refused, ext_axes
+        ne, why = ext_axes(self.backend)
+        if why:
+            _axes_refused(self.backend, why)
+            return None
+        return ne
+
+    @property
+    def table_axis(self) -> bool:
+        return self.axes() == 1
+
+    def positioner_moves(self, E) -> Optional[str]:
+        """Positioner fix 12: the reason a motion whose axis values E change is refused on a scene with two or more
+        external axes (a two-axis positioner), else None. Its checks hold the positioner's (E1, E2) pair; a link that
+        moves the positioner is not checked at every swept pair yet, so it is never planned or accepted.
+        Positioner fix 13: a value that is not finite is refused on any scene; on a two-axis positioner a link's
+        angle is its turn E2 (the table angle the one-axis machinery posts as E2, records_for_post) and every one
+        must equal the held E2 exactly (held_ext), else the link would post another pose than the one checked.
+        Positioner fix 14: E is checked with positioner.real_check on every scene, with or without collision checks
+        (a bool, a string, NaN or inf refused, never cast); on two axes the held E1 must equal the scene's e1_hold
+        exactly too (the E1 the link posts)."""
+        from .positioner import real_check
+        a, why = real_check(E, "the link's axis values")
+        if why:
+            return "{}: refused (not all finite real numbers)".format(why)
+        if not self.coll:
+            return None
+        E = a.reshape(-1)
+        ne = self.axes()
+        if ne is None or ne < 2:
+            return None
+        if len(E) > 1 and np.any(E != E[0]):
+            return "the link moves a {}-axis positioner ({:g} to {:g}): a moving positioner link is not checked at " \
+                   "every swept (E1, E2) pair, refused".format(ne, float(E[0]), float(E[-1]))
+        held, why = held_ext(self.backend)
+        if why is None and held.shape != (2,):
+            why = "the held values {} are not an (E1, E2) pair".format(held.tolist())
+        if why:
+            return "a link on a {}-axis positioner is checked at the held pair, but {}: refused".format(ne, why)
+        off = E[E != held[1]]
+        if off.size:
+            return "the link's angle {!r} is not the held E2 {!r} of the 2-axis positioner (its checks hold the pair " \
+                   "{}): refused".format(float(off[0]), float(held[1]), held.tolist())
+        e1 = getattr(self.scene, "e1_hold", None)
+        e1a, why = (None, "not stated") if e1 is None else real_check(e1, "the scene's e1_hold", ())
+        if why or not float(held[0]) == float(e1a):
+            return "the link posts E1 {!r} but its checks hold E1 {!r} of the 2-axis positioner (pair {}): " \
+                   "refused".format(e1, float(held[0]), held.tolist())
+        return None
+
     def place(self, e: float):
-        """A part that is a fixed obstacle (no table joint) is moved to table angle e."""
-        if self.coll and not self.table_axis and hasattr(self.backend, "place_part"):
+        """A part that is a fixed obstacle (no table joint, no positioner) is moved to table angle e."""
+        if self.coll and self.axes() == 0 and hasattr(self.backend, "place_part"):
             if self.placed is None or abs(self.placed - e) > 1e-12:
                 self.backend.place_part(self.scene.work, float(e))
                 self.placed = float(e)
@@ -369,18 +701,27 @@ class _Checker:
         if not self.coll:
             return True
         self.n_discrete += 1
-        self.place(e)
-        if self.table_axis:
+        ne = self.axes()
+        if ne is None:
+            return False
+        if ne == 1:
             return not bool(self.backend.in_collision(q, e))
+        if ne == 0:
+            self.place(e)
         return not bool(self.backend.in_collision(q))
 
     def swept_free(self, qa, qb, ea: float, eb: float) -> bool:
         if not self.coll:
             return True
         if not self.swept_ok:
-            return self.free(qb, eb)
+            # a collision backend without a continuous check cannot prove the motion between samples: not free (fail
+            # closed; until 2026-12-06 the later sample's discrete check stood in for it and the link passed)
+            return False
         self.n_swept += 1
-        if self.table_axis:
+        ne = self.axes()
+        if ne is None:
+            return False
+        if ne == 1:
             if not self.scene.e1_driven:          # a fixed table: the arm moves after an index, at the later angle
                 ea = eb
             if abs(ea - eb) < 1e-12:
@@ -391,7 +732,8 @@ class _Checker:
                     extra = getattr(self.backend, "extra_swept", None)   # e.g. statue_ops.CutterGuard: the cutter
                     return not (extra is not None and extra(qa, qb, ea, eb))
             return not bool(self.backend.in_collision_swept(qa, qb, ea, eb))
-        self.place(eb)
+        if ne == 0:
+            self.place(eb)
         return not bool(self.backend.in_collision_swept(qa, qb))
 
     def _arm_swept(self, qa, qb, e) -> Optional[bool]:
@@ -403,12 +745,17 @@ class _Checker:
         cell = getattr(self.backend, "cell", None)
         if cell is None or not getattr(cell, "ext_joints", None):
             return None
+        if hasattr(cell, "_refuse_bad_scene"):
+            cell._refuse_bad_scene()            # its own managers: no verdict on a cell with set-up errors
+        ext, why = cell_ext(cell, e)                   # positioner fix 12: one value per joint, never one angle copied
+        if why or ext is None:
+            return None                                 # not available: the caller asks the backend's own check
         try:
             from tesseract_robotics.tesseract_collision import (ContactRequest, ContactResultMap,
                                                                 ContactResultVector, ContactTestType_FIRST)
             from tesseract_robotics.tesseract_common import CollisionMarginData, TransformMap
             if cell._mgr is None:
-                cell.in_collision(qa, 0.0, [e])                # builds the state solver for the present scene
+                cell.in_collision(qa, 0.0, ext)                # builds the state solver for the present scene
             if getattr(self, "_fast_for", None) is not cell._mgr:
                 names = cell.joint_names + list(cell.ext_joints)
                 n_ext = len(cell.ext_joints)
@@ -429,7 +776,6 @@ class _Checker:
                                   TransformMap)
             ContactRequest, ContactResultMap, ContactResultVector, FIRST, TransformMap = self._fast_api
             names = cell.joint_names + list(cell.ext_joints)
-            ext = [float(e)] * len(cell.ext_joints)
             cell._solver.setState(names, np.concatenate([np.asarray(qa, float), ext]))
             A = cell._solver.getState()
             cell._solver.setState(names, np.concatenate([np.asarray(qb, float), ext]))
@@ -577,6 +923,11 @@ class _Checker:
         cut across a waypoint's corner (decimate)."""
         Q = np.asarray(Q, dtype=float).reshape(-1, self.robot.dof)
         E = np.asarray(E, dtype=float).reshape(len(Q))
+        why = self.positioner_moves(E)
+        if why:                                         # positioner fix 12: never accepted as a held-pair check
+            return {"samples": int(len(Q)), "ok": False, "refused": why, "discrete_hits": 0, "swept_hits": 0,
+                    "limits": 0, "below_floor": 0, "coarse_steps": 0, "collision_checked": self.coll,
+                    "continuous": self.swept_ok}
         steps = np.max(np.abs(np.diff(Q, axis=0)), axis=1) if len(Q) > 1 else np.zeros(0)
         # a fixed table's angle jumps at an index while the arm holds (checked by the hold check, not here)
         esteps = np.abs(np.diff(E)) if len(E) > 1 and self.scene.e1_driven else np.zeros(len(steps))
@@ -718,7 +1069,9 @@ def _line_samples(robot, A, B, q0, step_mm: float = 5.0, step_rad: float = math.
     from .studio.program import interp_pose
     d = float(np.linalg.norm(B[:3, 3] - A[:3, 3])) * 1000.0
     ang = float(np.linalg.norm(rotation_error(A[:3, :3], B[:3, :3])))
-    n = max(1, int(math.ceil(max(d / step_mm, ang / step_rad))))
+    # the same 1e-9 guard as the joint sampling (lines 750, 770): a length that is a whole number of steps gives the
+    # same count on every platform (a 1-ulp libm sin difference flipped ceil(4.0) between Windows and Linux)
+    n = max(1, int(math.ceil(max(d / step_mm, ang / step_rad) - 1e-9)))
     poses = [interp_pose(A, B, t) for t in np.linspace(0, 1, n + 1)[1:]]
     qs, oks = solve_path(robot, poses, q0)
     return np.vstack([np.asarray(q0, float)[None], np.asarray(qs)]), bool(all(oks))
@@ -810,7 +1163,8 @@ def _why(c) -> str:
     if c.get("discrete_hits"):
         parts.append("contact at a sample (discrete check)")
     if c.get("swept_hits"):
-        parts.append("contact between samples (continuous check)")
+        parts.append("contact between samples (continuous check)" if c.get("continuous", True) else
+                     "the motion between samples is not proven (the collision backend has no continuous check)")
     if c.get("coarse_steps"):
         parts.append("{} steps above the check step".format(c["coarse_steps"]))
     return ", ".join(parts) or "refused"
@@ -1070,7 +1424,7 @@ def _ompl(chk, robot, backend, qa, qb, e, opt):
     prof.addProfile(ns, "DEFAULT", OMPLRealVectorMoveProfile())
     req = PlannerRequest()
     req.instructions = program([qa, qb])
-    req.env = cell.env
+    req.env = cell.tesseract_env() if hasattr(cell, "tesseract_env") else cell.env   # refuses on set-up errors
     req.profiles = prof
     with _quiet(opt.quiet):
         res = OMPLMotionPlanner(ns).solve(req)
@@ -1091,7 +1445,7 @@ def _ompl(chk, robot, backend, qa, qb, e, opt):
             treq = PlannerRequest()
             with _quiet(opt.quiet):
                 treq.instructions = generateInterpolatedProgram(res.results, cell.env, 3.14, 1.0, 3.14, 10)
-                treq.env = cell.env
+                treq.env = cell.tesseract_env() if hasattr(cell, "tesseract_env") else cell.env
                 treq.profiles = tp
                 tres = TrajOptMotionPlanner(tns).solve(treq)
             if tres.successful:
@@ -1572,6 +1926,7 @@ def _tier_retreat(robot, backend, chk, qs, qg, es, eg, opt, scene, hold_check):
     stuck = {"s": False, "g": False}
     whys = []
     done = set()
+    tr_ = _dec.Trial("link.retreat")
     for d in opt.retreat_mm:
         for nm, q, e in (("s", qs, es), ("g", qg, eg)):
             if stuck[nm] or best[nm][0] >= d:
@@ -1586,6 +1941,7 @@ def _tier_retreat(robot, backend, chk, qs, qg, es, eg, opt, scene, hold_check):
         if key in done or key == (0.0, 0.0):
             continue
         done.add(key)
+        tr_.next("{:g}/{:g}".format(*key))
         Qa, Qb = best["s"][1], best["g"][1]
         qa, qb = Qa[-1], Qb[-1]
         mid = None
@@ -1632,8 +1988,10 @@ def _tier_retreat(robot, backend, chk, qs, qg, es, eg, opt, scene, hold_check):
         c = chk.verify(Q, E, must=sorted(set(at)))
         if c["ok"]:
             c = dict(c, retreat={"start_mm": key[0], "goal_mm": key[1], "middle": engine})
+            tr_.finish(True)
             return (np.asarray(W), np.asarray(Ew), kinds, Q, E, "retreat+" + engine, c, None), ""
         whys.append("{:g}/{:g} mm: the assembled link: {}".format(key[0], key[1], _why(c)))
+    tr_.finish(False)
     return None, "; ".join(whys) or "no retreat passed at either end"
 
 
@@ -1669,10 +2027,12 @@ def _tier_reuse(robot, chk, qs, qg, es, eg, opt, scene, hold_check):
     lim = math.radians(float(opt.reuse_max_deg))
     whys = []
     tried = 0
+    tr_ = _dec.Trial("link.reuse")
     for d, i, rev in cands:
         if d > lim or tried >= int(opt.reuse_tries):
             break
         tried += 1
+        tr_.next("near{}{}".format(tried, "r" if rev else ""))
         m = mem[i]
         Wi, Ei = (m["W"][::-1], m["E"][::-1]) if rev else (m["W"], m["E"])
         W = np.vstack([qs[None], Wi[1:-1], qg[None]])
@@ -1681,19 +2041,27 @@ def _tier_reuse(robot, chk, qs, qg, es, eg, opt, scene, hold_check):
         c = chk.verify(Q, E, must=at)
         if c["ok"]:
             c = dict(c, reuse={"ends_deg": round(math.degrees(d), 2), "reversed": bool(rev), "tried": tried})
+            tr_.finish(True)
             return (W, Ew, ["start"] + ["movej"] * (len(W) - 1), Q, E, "reuse", c, None), ""
         whys.append("ends {:.1f} deg away: {}".format(math.degrees(d), _why(c)))
+    tr_.finish(False)
     return None, "; ".join(whys) or "no remembered link within {:g} deg".format(opt.reuse_max_deg)
 
 
 # ---------------------------------------------------------------------------------------------------- API
 def plan_link(robot, backend, q_start, goal, station, setup: Optional[dict] = None,
-              options: Optional[LinkOptions] = None, part=None) -> LinkResult:
+              options: Optional[LinkOptions] = None, part=None, alternates=None) -> LinkResult:
     """Plan and verify the non-cutting motion from q_start to `goal` (joints (dof,) or a TCP pose 4x4 in the robot
     base frame, metres). `station`: a studio Station (with `setup` {"yaw_start", "yaw_goal"} or {"yaw"} in degrees
     and `part` for the safe height) or a ready LinkScene. `backend`: a studio planner backend (collision checks
     when backend.checks_collision; None checks the guard and limits only). The robot's tcp_offset must be the
-    active tool's. Returns a LinkResult; ok=False when no tier gives a verified link."""
+    active tool's. Returns a LinkResult; ok=False when no tier gives a verified link, with its typed failure
+    (LinkResult.status: the LinkStatus). The arguments become a LinkRequest; new callers may build one and call
+    solve(request, checker) with a lithocam.planning.checkers checker instead.
+    `alternates`: callable (end "start" | "goal", joints, table angle) -> [(joints, label)]: other postures of that
+    end (other OPW branches, other spins of the end sample) that the CALLER has checked to keep the cut valid. When
+    an end is not valid they are tried in order before the link is refused (LinkResult.tried); the first valid one
+    is used (LinkResult.used; the caller posts its end sample at those joints)."""
     t0 = time.perf_counter()
     opt = options or LinkOptions()
     scene = station if isinstance(station, LinkScene) else scene_from_station(station, setup, part)
@@ -1702,32 +2070,76 @@ def plan_link(robot, backend, q_start, goal, station, setup: Optional[dict] = No
         scene.floor_mm = scene.floor_mm + program.BELOW_STOCK_MM - float(opt.floor_margin_mm)
     if not isinstance(station, LinkScene) and getattr(station, "rapid_speed", None):
         opt = LinkOptions(**{**opt.__dict__, "linear_speed_mm_s": float(station.rapid_speed)})
+    req = LinkRequest.of_call(q_start, goal, opt, alternates)
+    return _plan(robot, backend, req, scene, opt, t0)
+
+
+def _plan(robot, backend, req: "LinkRequest", scene: LinkScene, opt: LinkOptions, t0: float) -> LinkResult:
+    """The tiers of plan_link on one request (start, goal, alternates; the other request fields are applied by
+    solve before this)."""
+    alternates = req.alternates
     chk = _Checker(robot, backend, scene, opt)
-    qs = np.asarray(q_start, dtype=float)
-    es, eg = float(scene.e_start), float(scene.e_goal)
+    qs = np.asarray(req.start, dtype=float)
     res = LinkResult(False, 0)
-    g = np.asarray(goal, dtype=float)
+    # positioner fix 12: driven or an index, both refused; fix 14: the scene's angles checked before any cast
+    moving = chk.positioner_moves([scene.e_start, scene.e_goal])
+    if moving:
+        res.reason, res.failure = moving, FAIL_OTHER
+        res.plan_s = time.perf_counter() - t0
+        res.checks = {"positioner_moves": True}
+        return res
+    es, eg = float(scene.e_start), float(scene.e_goal)
+    g = np.asarray(req.goal, dtype=float)
     if g.shape == (4, 4):
         from .studio.program import solve_start
         qg, ok = solve_start(robot, g, qs)
         if not ok:
             res.reason = "the goal pose is out of reach"
+            res.failure = FAIL_GOAL
             res.plan_s = time.perf_counter() - t0
             return res
     else:
         qg = g.reshape(robot.dof)
-    for q, nm, e in ((qs, "start", es), (qg, "goal", eg)):
+
+    def end_why(q, nm, e):
         if chk.out_of_limits(q[None], [e]).any():
-            res.reason = "the {} is outside the joint or table limits".format(nm)
-        elif chk.below(q[None]).any():
-            res.reason = "the {} puts the TCP under the stock bottom".format(nm)
-        elif not chk.free(q, e):
-            res.reason = "the {} configuration is in collision".format(nm)
-        if res.reason:
+            return "the {} is outside the joint or table limits".format(nm), None
+        if chk.below(q[None]).any():
+            return "the {} puts the TCP under the stock bottom".format(nm), None
+        if not chk.free(q, e):
+            c = contact_detail(backend, q, e) if chk.coll else None
+            return "the {} configuration is in collision{}".format(nm, contact_text(c)), (c or {"a": "?", "b": "?"})
+        return "", None
+
+    ends = {"start": qs, "goal": qg}
+    for nm, e in (("start", es), ("goal", eg)):
+        why, c = end_why(ends[nm], nm, e)
+        if why and alternates is not None:
+            # the other postures of this end, in the caller's order, before the end is refused (2026-12-02)
+            tr_ = _dec.Trial("link.end_alt")
+            for qa_, lab in (alternates(nm, ends[nm].copy(), e) or []):
+                tr_.next(lab)
+                qa_ = np.asarray(qa_, float).reshape(robot.dof)
+                w2, c2 = end_why(qa_, nm, e)
+                res.tried.append({"end": nm, "label": str(lab), "ok": not w2, "why": w2,
+                                  **({"contact": c2} if c2 else {})})
+                if not w2:
+                    ends[nm] = qa_
+                    res.used[nm] = (str(lab), qa_.tolist())
+                    why, c = "", None
+                    break
+            tr_.finish(not why)
+        if why:
+            n_t = sum(t["end"] == nm for t in res.tried)
+            if n_t:
+                why += " ({} other postures tried, none valid)".format(n_t)
+            res.reason, res.contact = why, c
+            res.failure = FAIL_START if nm == "start" else FAIL_GOAL
             chk.restore()
             res.plan_s = time.perf_counter() - t0
             res.checks = {"endpoint": nm}
             return res
+    qs, qg = ends["start"], ends["goal"]
 
     hold_check = None
     if not scene.e1_driven and abs(es - eg) > 1e-12:
@@ -1736,7 +2148,11 @@ def plan_link(robot, backend, q_start, goal, station, setup: Optional[dict] = No
         angles = np.linspace(es, eg, n + 1)
 
         def hold_check(q):
-            """The table angle (deg) at which the held configuration q touches the part, or 0 when clear."""
+            """The table angle (deg) at which the held configuration q touches the part, or 0 when clear. Positioner fix
+            12: only a table (one axis) or a fixed part (none) turns by a table angle; any other scene counts as a
+            touch at the first angle (a moving positioner is refused before the tiers, positioner_moves)."""
+            if chk.coll and chk.axes() not in (0, 1):
+                return math.degrees(float(angles[0])) or 1e-9
             for e in angles:
                 if not chk.free(q, float(e)):
                     return math.degrees(float(e)) or 1e-9
@@ -1779,12 +2195,215 @@ def plan_link(robot, backend, q_start, goal, station, setup: Optional[dict] = No
             res.checks.update({"discrete_checks": chk.n_discrete, "swept_checks": chk.n_swept})
             res.motion_s, res.times = _timing(W, E, kinds, robot, scene, opt, drv)
             break
+    _dec.record("link.tier", [("t{}".format(a["tier"]), a["seconds"]) for a in res.attempts],
+                len(res.attempts) - 1 if res.ok else None)
     if not res.ok:
-        res.reason = " | ".join("tier {}: {}".format(a["tier"], a["reason"]) for a in res.attempts)
+        res.failure = failure_of(res.attempts)
+        res.reason = "{}: ".format(res.failure) + " | ".join("tier {}: {}".format(a["tier"], a["reason"])
+                                                             for a in res.attempts)
         res.checks = {"discrete_checks": chk.n_discrete, "swept_checks": chk.n_swept}
     chk.restore()
     res.plan_s = time.perf_counter() - t0
     return res
+
+
+# ---------------------------------------------------------------------------------------------------- request
+@dataclass
+class LinkRequest:
+    """One link to plan (PLANNER_INTERFACE_PLAN item 3). plan_link builds one from its arguments (start, goal,
+    alternates; the rest at their neutral values, so its calls do what they did); solve(request, checker) applies
+    every field. Angles in radians.
+      start, goal    joints (dof,); the goal may be a TCP pose 4x4 (robot base frame, metres) when a robot is given
+      mid            optional joints the link passes through: planned as start -> mid and mid -> goal, joined
+      lower, upper   per-axis joint limits (None = the robot's); with no robot, both are needed
+      scales         per-axis distance weights; None or all ones (the tiers measure the largest joint step; other
+                     weights are refused until the tiers read them)
+      active         per-axis flags: an inactive axis keeps its start value (its limits close on it)
+      safe_distance_mm  a configuration whose checker passes with a distance under this fails (None = the
+                     checkers' own clearances decide)
+      timeout_s      the search tier's wall-time budget (tier 3 stops at it: LinkStatus.TIMEOUT); None = the options'
+      reverse        search from the goal to the start; the result is turned back (start first)
+      alternates     callable (end "start" | "goal", joints, table angle) -> [(joints, label)], as plan_link's"""
+    start: np.ndarray
+    goal: np.ndarray
+    mid: Optional[np.ndarray] = None
+    lower: Optional[np.ndarray] = None
+    upper: Optional[np.ndarray] = None
+    scales: Optional[np.ndarray] = None
+    active: Optional[Sequence[bool]] = None
+    safe_distance_mm: Optional[float] = None
+    timeout_s: Optional[float] = None
+    reverse: bool = False
+    alternates: Optional[Callable] = field(default=None, compare=False, repr=False)
+
+    @classmethod
+    def of_call(cls, q_start, goal, opt: LinkOptions, alternates=None) -> "LinkRequest":
+        """The request plan_link's arguments describe (the timeout is the options' deadline budget, if any)."""
+        return cls(start=q_start, goal=goal, alternates=alternates,
+                   timeout_s=float(opt.budget_s) if str(opt.tier3_budget) == "deadline" else None)
+
+
+class _JointRobot:
+    """A robot of joints alone, for solve without a kinematic model: limits and a fixed TCP (the joint-space tiers 1
+    and 3 do not read it; a straight TCP tier needs a real robot)."""
+
+    def __init__(self, lower, upper):
+        self.lower, self.upper = np.asarray(lower, float), np.asarray(upper, float)
+        self.dof = len(self.lower)
+        self.tcp_offset = np.eye(4)
+
+    def tcp(self, q):
+        return np.eye(4)
+
+    def tcp_many(self, Q):
+        return np.tile(np.eye(4), (len(np.asarray(Q).reshape(-1, self.dof)), 1, 1))
+
+
+class _LimitedRobot:
+    """A robot with the request's limits (everything else is the robot's)."""
+
+    def __init__(self, robot, lower, upper):
+        self.__dict__["_robot"] = robot
+        self.__dict__["lower"], self.__dict__["upper"] = np.asarray(lower, float), np.asarray(upper, float)
+
+    def __getattr__(self, name):
+        return getattr(self.__dict__["_robot"], name)
+
+    def __setattr__(self, name, value):
+        setattr(self.__dict__["_robot"], name, value)
+
+
+def _request_robot(req: LinkRequest, robot):
+    start = np.asarray(req.start, float).reshape(-1)
+    if robot is None:
+        if req.lower is None or req.upper is None:
+            raise ValueError("solve without a robot needs the request's lower and upper limits")
+        lo, hi = np.asarray(req.lower, float).copy(), np.asarray(req.upper, float).copy()
+    else:
+        lo = np.asarray(robot.lower if req.lower is None else req.lower, float).copy()
+        hi = np.asarray(robot.upper if req.upper is None else req.upper, float).copy()
+    if len(lo) != len(start) or len(hi) != len(start):
+        raise ValueError("the limits have {} and {} axes, the start {}".format(len(lo), len(hi), len(start)))
+    if req.active is not None:
+        act = np.asarray(req.active, bool).reshape(-1)
+        if len(act) != len(start):
+            raise ValueError("active has {} axes, the start {}".format(len(act), len(start)))
+        lo[~act] = start[~act]
+        hi[~act] = start[~act]
+    if robot is None:
+        return _JointRobot(lo, hi)
+    if req.lower is None and req.upper is None and req.active is None:
+        return robot
+    return _LimitedRobot(robot, lo, hi)
+
+
+def solve(request: LinkRequest, checker, robot=None, scene: Optional[LinkScene] = None,
+          options: Optional[LinkOptions] = None, segment=None) -> LinkResult:
+    """The tiers of plan_link through the checker interface (lithocam.planning.checkers): `checker` a PointChecker
+    (a Composite of them for several), `segment` a SegmentChecker (None = the point checker sampled at the options'
+    step). `robot`: None = joints alone (the request's limits; tiers (1, 3) by default: the direct joint move and
+    RRT-Connect); a lithocam robot for the TCP tiers. `scene`: None = a fixed table at angle 0, no floor guard.
+    Returns a LinkResult whose .status is the typed outcome."""
+    from .planning.checkers import CheckerBackend
+    req = request
+    if req.scales is not None and not np.allclose(np.asarray(req.scales, float), 1.0):
+        raise ValueError("per-axis scales other than 1 are not read by the tiers yet (PLANNER_INTERFACE_PLAN "
+                         "phase 2)")
+    opt = options or (LinkOptions(tiers=(1, 3)) if robot is None else LinkOptions())
+    if req.timeout_s is not None:
+        opt = dataclasses.replace(opt, tier3_budget="deadline", budget_s=float(req.timeout_s))
+    rb = _request_robot(req, robot)
+    sc = scene if scene is not None else LinkScene(work=np.eye(4), floor_mm=None, top_mm=0.0)
+    be = CheckerBackend(checker, segment, step=math.radians(opt.step_deg), safe_mm=req.safe_distance_mm)
+    return _solve_legs(rb, be, req, sc, opt)
+
+
+def _only_end(alternates, end: str):
+    if alternates is None:
+        return None
+    return lambda nm, q, e: alternates(nm, q, e) if nm == end else []
+
+
+def _solve_legs(robot, backend, req: LinkRequest, scene: LinkScene, opt: LinkOptions) -> LinkResult:
+    t0 = time.perf_counter()
+    fixed_turn = not scene.e1_driven and abs(float(scene.e_start) - float(scene.e_goal)) > 1e-12
+    if req.mid is not None:
+        if fixed_turn or scene.e1_driven and abs(float(scene.e_start) - float(scene.e_goal)) > 1e-12:
+            raise ValueError("a mid point is planned with the table at one angle")
+        mid = np.asarray(req.mid, float)
+        r1 = _solve_legs(robot, backend, dataclasses.replace(req, goal=mid, mid=None,
+                                                             alternates=_only_end(req.alternates, "start")),
+                         scene, opt)
+        if not r1.ok:
+            r1.reason = "start -> mid: " + r1.reason
+            return r1
+        r2 = _solve_legs(robot, backend, dataclasses.replace(req, start=r1.waypoints[-1], mid=None,
+                                                             alternates=_only_end(req.alternates, "goal")),
+                         scene, opt)
+        if not r2.ok:
+            r2.reason = "mid -> goal: " + r2.reason
+            r2.attempts = r1.attempts + r2.attempts
+            r2.tried = r1.tried + r2.tried
+            return r2
+        return _joined(r1, r2)
+    if req.reverse:
+        g = np.asarray(req.goal, float)
+        if g.shape == (4, 4):
+            raise ValueError("a reverse search needs the goal as joints")
+        if fixed_turn:
+            raise ValueError("a reverse search with a fixed-table index is not built")
+        swap = {"start": "goal", "goal": "start"}
+        alt = None if req.alternates is None else \
+            (lambda nm, q, e: req.alternates(swap[nm], q, e))
+        rs = dataclasses.replace(scene, e_start=scene.e_goal, e_goal=scene.e_start)
+        r = _plan(robot, backend, dataclasses.replace(req, start=g, goal=req.start, reverse=False, alternates=alt),
+                  rs, opt, t0)
+        return _reversed(r)
+    return _plan(robot, backend, req, scene, opt, t0)
+
+
+def _reversed(r: LinkResult) -> LinkResult:
+    """A result planned from the goal to the start, turned back (start first); the ends' names swap back."""
+    swap = {"start": "goal", "goal": "start"}
+    r.failure = {FAIL_START: FAIL_GOAL, FAIL_GOAL: FAIL_START}.get(r.failure, r.failure)
+    r.tried = [dict(t, end=swap.get(t["end"], t["end"])) for t in r.tried]
+    r.used = {swap.get(k, k): v for k, v in r.used.items()}
+    if "endpoint" in r.checks:
+        r.checks["endpoint"] = swap.get(r.checks["endpoint"], r.checks["endpoint"])
+    r.checks["reversed"] = True
+    if not r.ok:
+        return r
+    n = len(r.waypoints)
+    r.waypoints = np.asarray(r.waypoints)[::-1].copy()
+    r.kinds = ["start"] + [r.kinds[n - j] for j in range(1, n)]
+    if r.e1 is not None:
+        r.e1 = np.asarray(r.e1)[::-1].copy()
+    r.samples = np.asarray(r.samples)[::-1].copy()
+    if r.samples_e is not None:
+        r.samples_e = np.asarray(r.samples_e)[::-1].copy()
+    if len(r.times):
+        r.times = (r.times[-1] - np.asarray(r.times)[::-1]).copy()
+    return r
+
+
+def _joined(r1: LinkResult, r2: LinkResult) -> LinkResult:
+    """Two accepted legs (start -> mid, mid -> goal) as one link."""
+    out = LinkResult(True, max(r1.tier, r2.tier), engine="{}+{}".format(r1.engine, r2.engine))
+    out.waypoints = np.vstack([r1.waypoints, r2.waypoints[1:]])
+    out.kinds = list(r1.kinds) + list(r2.kinds[1:])
+    if r1.e1 is not None and r2.e1 is not None:
+        out.e1 = np.concatenate([r1.e1, r2.e1[1:]])
+    out.samples = np.vstack([r1.samples, r2.samples[1:]])
+    if r1.samples_e is not None and r2.samples_e is not None:
+        out.samples_e = np.concatenate([r1.samples_e, r2.samples_e[1:]])
+    out.checks = {"legs": [dict(r1.checks), dict(r2.checks)], "mid_at": int(len(r1.waypoints) - 1)}
+    out.attempts = list(r1.attempts) + list(r2.attempts)
+    out.plan_s = r1.plan_s + r2.plan_s
+    out.motion_s = r1.motion_s + r2.motion_s
+    out.times = np.concatenate([r1.times, r1.times[-1] + np.asarray(r2.times)[1:]]) if len(r1.times) else r2.times
+    out.tried = list(r1.tried) + list(r2.tried)
+    out.used = {**r1.used, **r2.used}
+    return out
 
 
 def verify_link(robot, backend, samples, samples_e, station, setup: Optional[dict] = None, part=None,
@@ -1794,6 +2413,12 @@ def verify_link(robot, backend, samples, samples_e, station, setup: Optional[dic
     scene = station if isinstance(station, LinkScene) else scene_from_station(station, setup, part)
     chk = _Checker(robot, backend, scene, opt)
     Q = np.asarray(samples, float)
+    if samples_e is not None:                  # positioner fix 14: real numbers, checked before any cast
+        why = chk.positioner_moves(samples_e)
+        if why:
+            return {"samples": int(len(Q)), "ok": False, "refused": why, "discrete_hits": 0, "swept_hits": 0,
+                    "limits": 0, "below_floor": 0, "coarse_steps": 0, "collision_checked": chk.coll,
+                    "continuous": chk.swept_ok}
     E = np.zeros(len(Q)) if samples_e is None else np.asarray(samples_e, float)
     out = chk.verify(*chk.densify(Q, E)) if len(Q) > 1 else chk.verify(Q, E)
     chk.restore()

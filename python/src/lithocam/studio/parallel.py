@@ -160,6 +160,9 @@ def scan(station, program, tools, part, q0=None) -> tuple:
                     continue
                 tool = tid
                 cutter = _cutter_guess(station, tools, tid, p, cutter)
+            if k == "statue_rest_rough":           # generated and planned by the parent (the bodies need its cell)
+                band = None
+                continue
             if tool in (None, "?") or part is None or station.stock is None:
                 continue
             gp = _gen_params(k, p)
@@ -168,9 +171,12 @@ def scan(station, program, tools, part, q0=None) -> tuple:
                 continue
             lt = p.get("link_tiers")
             from . import stock_guard as _sg      # the stone present before the step (program._expand does the same)
-            ref = _sg.step_ref(station, program, i, k)
+            ref = _sg.step_ref(station, program, i, k, part)
             if ref is not None:
                 p = dict(p, **{_sg.REF_KEY: ref})
+            if k == "statue_rough":                # the stone present at its ends (statue_ops, as program._expand)
+                from .statue_ops import ROUGH_STONE_KEY
+                p = dict(p, **{ROUGH_STONE_KEY: True})
             j = _CamJob(i, k, gp, tool, tilt, yaw, p, spec.label, lt if lt not in (None, "", []) else None, q_known,
                         cutter)
             jobs[i] = j
@@ -184,13 +190,17 @@ def scan(station, program, tools, part, q0=None) -> tuple:
 def _station_key(station, robot, tools, part) -> tuple:
     import hashlib
     from ..worker.fingerprint import robot_fingerprint, tool_fingerprint
-    from .program import CELLS
+    from .program import CELLS, referenced_files
     tris = np.ascontiguousarray(part[0], dtype=float)
     tfp = {tid: tool_fingerprint(t) for tid, t in tools.items()}
     rfp = robot_fingerprint(robot)
     text = station.to_json()
+    # the bytes of every file the station references (fixture, enclosure and end-effector meshes, ...): a file edited
+    # on disk makes the workers load the cell again (until 2026-12-07 they kept the old mesh; a missing file never
+    # matches)
+    files = json.dumps(referenced_files(station), sort_keys=True)
     h = hashlib.sha1()
-    for s in (text, json.dumps(tfp, sort_keys=True), rfp, str(CELLS), station.robot):
+    for s in (text, json.dumps(tfp, sort_keys=True), rfp, str(CELLS), station.robot, files):
         h.update(s.encode("utf-8"))
         h.update(b"\0")
     h.update(tris.tobytes())
@@ -226,8 +236,25 @@ class PooledBackend:
         if cell is not None and hasattr(cell, "body_clearance"):   # the body clearances the worker's cell keeps
             s["clearance"] = [[list(k), v] for k, v in sorted(cell.body_clearance.items())]
             s["stock_extra"] = sorted(cell.stock_extra_mm.items())
-        if getattr(be, "table_axis", False):
-            s["e1"] = float(be.e1)
+        # positioner fix 11: the axes of the cell that runs the check (planner.ext_axes), never a cached flag alone
+        from .planner import ext_axes
+        ne, why = ext_axes(be)
+        if why:
+            return None                            # no workers: the local check refuses with the reason
+        if ne:
+            # positioner fix 12: the held values the backend holds (e1, e12), else the cell's own (a TesseractBackend
+            # has neither attribute), checked with real_check; anything else: no workers (the local check decides)
+            from .. import positioner as pz
+            held = getattr(be, "e1" if ne == 1 else "e12", None)
+            if held is None:
+                held = getattr(getattr(be, "cell", None), "ext_values", None)
+            v, why = pz.real_check(held, "the held axis values", () if ne == 1 and np.ndim(held) == 0 else (ne,))
+            if why:
+                return None
+            if ne == 1:
+                s["e1"] = float(np.reshape(v, -1)[0])
+            else:                                  # a two-axis positioner: the (E1, E2) pair the worker's cell must hold
+                s["e12"] = [float(x) for x in v]
         else:
             pl = getattr(be, "_placed", None)
             s["placed"] = None if pl is None else np.asarray(pl, float).tolist()
@@ -243,15 +270,26 @@ class PooledBackend:
         return [(int(a), int(b)) for a, b in zip(edges[:-1], edges[1:])]
 
     def in_collision_many(self, Q, e1=None, certify: bool = True):
+        if not hasattr(self._inner, "in_collision_many"):     # positioner fix 13: e.g. a TesseractBackend, row by row
+            from .planner import collides_many
+            return collides_many(self._inner, Q, e1)
         Q = np.asarray(Q, dtype=float)
         scene = self._scene()
         parts = self._split(len(Q), CHUNK_MIN) if scene is not None else None
         if not parts:
             return self._inner.in_collision_many(Q, e1, certify)
         E = None
-        if getattr(self._inner, "table_axis", False):
-            E = np.full(len(Q), self._inner.e1) if e1 is None else np.broadcast_to(np.asarray(e1, float),
-                                                                                    (len(Q),)).copy()
+        from .planner import ext_axes
+        ne, why = ext_axes(self._inner)                 # positioner fix 11: the cell decides
+        rows = "_rows1" if ne == 1 else "_rows2"
+        if why or (ne and not hasattr(self._inner, rows)):
+            return self._inner.in_collision_many(Q, e1, certify)      # unsplit: the backend refuses with its reason
+        if ne:      # positioner fix 12: rows checked as the backend does (CellBackend._rows1 / _rows2), never cast
+            E, why = getattr(self._inner, rows)(e1, len(Q))
+            if why:
+                return self._inner.in_collision_many(Q, e1, certify)
+            if ne == 1:
+                E = np.asarray(E, float).reshape(len(Q))
         futs = []
         for a, b in parts[1:]:
             obj = dict(scene, Q=Q[a:b], E=None if E is None else E[a:b], certify=certify)
@@ -271,8 +309,11 @@ class PooledBackend:
         A, B = np.asarray(A, dtype=float), np.asarray(B, dtype=float)
         scene = self._scene()
         parts = self._split(len(A), SWEPT_CHUNK_MIN) if scene is not None else None
-        local = lambda a, b: np.array([bool(self._inner.in_collision_swept(x, y))      # noqa: E731
-                                       for x, y in zip(A[a:b], B[a:b])], bool)
+        def local(a, b):
+            many = getattr(self._inner, "in_collision_swept_many", None)     # the GPU swept clear (LITHOCAM_GPU_SWEPT=1)
+            if many is not None and b > a:
+                return np.asarray(many(A[a:b], B[a:b]), bool)
+            return np.array([bool(self._inner.in_collision_swept(x, y)) for x, y in zip(A[a:b], B[a:b])], bool)
         if not parts:
             return local(0, len(A))
         futs = [self._run._submit_chunk("check_swept_many", dict(scene, A=A[a:b], B=B[a:b])) for a, b in parts[1:]]
@@ -669,12 +710,17 @@ def start(station, robot, program, tools, part, backend, leftover, q0, max_feed_
         if run.spec_args is not None:
             run.spec[i] = _Spec()                             # registered before the moves can arrive
             j.future.add_done_callback(lambda f, j=j: run._on_generated(j, f))
+    from . import reuse as _reuse                         # W4: the workers plan from the same store
+    if _reuse.folder() is not None:
+        _reuse.STATE["cell_key"] = _reuse.cell_key(station, robot, tools, part)
+    rcfg = _reuse.config()
     if use_bands:
         for b in bands:
             steps = [{"i": j.i, "kind": j.kind, "gp": j.gp, "tool": j.tool, "tilt": j.tilt, "yaw": j.yaw,
                       "p": j.p, "label": j.label, "link_tiers": j.link_tiers, "cutter": j.cutter} for j in b.steps]
             b.future = pool.submit("plan_band", {}, pickle.dumps(
-                {"steps": steps, "q0": b.q0, "collisions": bool(coll), "max_feed_points": int(max_feed_points)},
+                {"steps": steps, "q0": b.q0, "collisions": bool(coll), "max_feed_points": int(max_feed_points),
+                 "reuse": rcfg},
                 protocol=5), key=key, cell=bool(coll), tag=run.tag, prio=float(b.steps[0].i),
                 on_event=run._stage_frame)
     if deferred:

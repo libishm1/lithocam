@@ -1,9 +1,53 @@
 # Changelog
 
 All notable changes are listed here. The format follows Keep a Changelog. The project is pre-release. Its results come
-from simulation, tests and review. The CAM layer is under test with partner factories in India and the Middle East;
-no measured cut or controller run is published with this release. Read
-`docs/RELEASE_NOTES_0.1.0a1.md` ("Known limits") before you use a result.
+from simulation, tests and review. No measured cut or controller run is published with this release. Read
+`docs/RELEASE_NOTES_0.1.0a3.md` and `docs/KNOWN_GAPS_0.1.0a3.md` before you use a result.
+
+## [0.1.0a3] - 2026-12-08
+
+Tag `v0.1.0a3`. A normal GitHub release titled "lithocam 0.1.0a3 (alpha)". Release notes:
+`docs/RELEASE_NOTES_0.1.0a3.md`. Known S1 and S2 gaps: `docs/KNOWN_GAPS_0.1.0a3.md`. Simulation and dry-run alpha; not
+verified on hardware.
+
+### Added
+
+- Strict wrist, link and tool-upright rules: 180 degree default wrist window (axes 4 plus 6, `EXAMPLE` until measured),
+  no arm-configuration change inside a link, large axis turns with the spindle running refused, tool never above
+  horizontal on milling moves, touch counts as a hit (clearance plus 0.26 mm), and controlled unwind at a set pose with
+  the spindle off.
+- Cell setup page and `.lcc.json` cell reuse, driving the Problems panel and the post gate. `EXAMPLE` values never
+  satisfy a machine post from Studio or `Session.post`.
+- Enclosure bodies, Open cell (no enclosure) switch with a required reason, and the per-cell tool-direction cone checked
+  at plan and post time and drawn in 3D.
+- Paged KRL and RAPID posts (folder of pages with wrapper, inputs digest, version, per-page SHA-256 and read-back in
+  call order) and a native FANUC TP writer (joint targets, `FINE` moves, strict line-by-line read-back).
+- UR20 and UR30 cells with kinematics and built-in collision shapes (`tools/fetch_ur_meshes.py --accept-ur-terms`
+  fetches UR meshes; Studio shows UR's copyright line when drawn).
+- Opt-in GPU clearance, contact and swept kernels (`LITHOCAM_GPU_CLEAR=1`, OFF by default; identical verdicts to CPU,
+  0.7 to 0.9 times CPU speed on the benchmark cases) and an experimental independent checker (`LITHOCAM_VERIFY=1`, OFF
+  by default, known gaps in `docs/KNOWN_GAPS_0.1.0a3.md`).
+- Load diagram checks at post time, spindle template (`examples/spindles/my_spindle.json`, `docs/SPINDLE_TEMPLATE.md`),
+  real-Tesseract swept-cache tests, arm-configuration early-stop regression tests, and governance docs (`VERIFY.md`,
+  `SECURITY.md`, `CONTRIBUTING.md`, `BUG_BOUNTY.md`).
+
+### Changed
+
+- Every move is swept for collisions when collision checking is on, and every program is read back and gated; coarse
+  CPU planning is slower on 4 of 5 benchmark cases (up to 2.1 times) and strict wrist/link rules refuse more samples as
+  unreachable than in 0.1.0a2.
+- 21 vendored plug-in posts are `SIMULATION ONLY`; plug-ins `aubo`, `cpr` (linear) and `universal_robots_sync` are
+  refused. Default program name changed to `Program1` for RAPID compatibility. The KR120 disc-saw example is removed
+  from the Examples menu (known gap).
+- Studio UI pass: 3D view at least half the window width, `Fit part` and `Fit cell`, one primary action
+  (`Generate program (F5)`), refusal reason beside `Post`, and an always-visible alpha notice in the status bar.
+
+### Fixed
+
+- Spinning disc saw wrongly counted as covered by the tool-upright rule (S2).
+- Pose ladder repeated 3x during arm-configuration re-plans (identical verdicts across all 5 benchmark cases).
+- Wire planner wrist-window sample outside the limit (S3).
+- Linux Studio freeze when drawing the tool cone on PySide6 6.12.1.
 
 ## [0.1.0a2] - 2026-11-30
 
@@ -36,8 +80,7 @@ Tag `v0.1.0a2`. A normal GitHub release titled "lithocam 0.1.0a2 (alpha)". Relea
   wheels, with a release gate, verified third-party licences and an apps CI (`packaging/`,
   `.github/workflows/apps.yml`). The apps are unsigned. The Linux app has no robot planning (no Tesseract), because
   its wheel needs glibc 2.39.
-- `CITATION.cff` and the README citation stay at 0.1.0a1 and its DOI on purpose until Zenodo issues the a2 DOI;
-  the all-versions DOI 10.5281/zenodo.24643212 always points to the latest.
+- DOI 10.5281/zenodo.24689356 (all versions: 10.5281/zenodo.24643212). `CITATION.cff` and the README citation name 0.1.0a2.
 
 ### Fixed
 

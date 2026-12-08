@@ -85,7 +85,7 @@ def main():
         last = (cp.stdout.strip().splitlines() or [""])[-1]
         if cp.returncode != 0:
             raise SystemExit("FIX: the {} run failed: {}".format(label, (last or cp.stderr.strip()[-300:])))
-        progs = sorted(p for p in d.iterdir() if p.stem == "Main")
+        progs = sorted(p for p in d.iterdir() if p.stem == "Program1")
         # the station key line names the station's file paths (two folders here), so it is left out of the compare
         texts[label] = [ln for ln in (progs[0].read_bytes() if progs else b"").splitlines()
                         if b"station key" not in ln]

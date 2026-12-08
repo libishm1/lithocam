@@ -57,8 +57,10 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from ..cellscene import OBSTACLE_PREFIXES
+
 BODY_CLASSES = ("shank", "holder", "spindle", "arm")
-OBSTACLE_CLASSES = ("stock", "table", "pedestal")
+OBSTACLE_CLASSES = ("stock", "table", "pedestal", "positioner")
 CUTTER_HOLDER_LINK = "cutter_holder"
 LINK_CLASS = {"cutter_body": "shank", CUTTER_HOLDER_LINK: "holder", "spindle": "spindle"}
 NO_CLASS_LINKS = ("cutter_tip",)              # the cutting part: meant to touch the stone
@@ -73,8 +75,17 @@ INPUT_MAX_TURN_DEG = 720.0
 INPUT_MAX_LENGTH_M = 10.0
 INPUT_MAX_TORSION_DEG_PER_M = 3600.0
 CABLE_AXES = ("axis4", "axis6", "axis46_sum", "table")
-CABLE_KEYS = CABLE_AXES + ("wrist", "geometry", "neutral4_deg", "neutral6_deg", "table_neutral_deg")
-SOURCES = ("measured limit", "derived from geometry", "simulation placeholder", "no cable on the table", "not limited")
+CABLE_KEYS = CABLE_AXES + ("wrist", "geometry", "neutral4_deg", "neutral6_deg", "table_neutral_deg", "starter")
+SOURCES = ("measured limit", "derived from geometry", "simulation placeholder", "no cable on the table", "not limited",
+           "starter value")
+# a safe starter value (studio.cell_setup, owner 2026-12-05): "starter": {"wrist_deg", "table_deg", "accepted": date}.
+# It applies only where nothing of the cell is entered (a measured limit or the geometry rule wins), it is posted with
+# the cable_starter warning and STARTER VALUES in the header, and its limits are checked at every posted sample like a
+# measured one (axis_over_errors)
+STARTER_KEYS = ("wrist_deg", "table_deg", "accepted", "note")
+# the starter cap (studio.cell_setup's starter rule: the smallest plausible allowance; audit 2026-12-06 round 2): a
+# starter above it is not a starter (refused); a larger limit is entered as measured, with its date
+STARTER_MAX_DEG = 90.0
 
 WARNINGS = {
     "cable_not_entered": "No cable allowance is entered for this cell: the wrist was planned with a placeholder for "
@@ -90,6 +101,9 @@ WARNINGS = {
     "no_body_clearance": "No body clearance is set for {classes}: the planner keeps 0 mm from the stone, the table "
                          "and the pedestal for these bodies (contact only). Set the clearance per body class in the "
                          "cell data.",
+    "no_positioner_clearance": "No positioner clearance is set (body_clearance.positioner, mm): the planner keeps 0 mm "
+                               "between the robot, its tool and the wire bow and the positioner (contact only: a pose "
+                               "0.05 mm over the plate counts as clear). Enter the gap to keep.",
     "stock_not_modelled": "The stone present before step {step} is not modelled ({why}): its rigid bodies are checked "
                           "against the finished part only.",
     "arm_not_covered": "Step {step}: the robot's links have no capsule cover here; they are checked against the "
@@ -103,7 +117,21 @@ WARNINGS = {
                       "colliding, dropped, or a step that posts no cut) or had errors: more stone remains than the "
                       "model holds. The step is not posted.",
     "gaps_not_measured": "Body gaps are not measured: {why}.",
+    "cable_starter": "STARTER VALUES, verify on the cell: the cable allowance in use is a starter value accepted by "
+                     "the user, not measured. Measure the dressing's limit on the cell and enter it.",
+    "no_wire_clearance": "No wire clearance is set (body_clearance.wire): the wire and the bow of the wire saw keep "
+                         "only a gap above 0 mm from the stock box. Set the wire-and-bow to stock clearance in mm in "
+                         "the cell data.",
+    "wire_diameter_not_set": "Step {step}: the wire tool {tool} states no diameter: the wire step is refused (no "
+                             "default wire size). Enter the wire diameter in mm in the tool library.",
+    "wire_guard_off": "The wire-and-bow to stock guard is off: collision checks are off, so the wire and the bow are "
+                      "not checked against the stock box on any move.",
 }
+
+# The wire saw's own clearance class (task 3b, 2026-12-05): body_clearance {"wire": mm} or {"wire": {"stock": mm}}, the
+# least gap the wire (beyond its radius) and every rigid body of a wire_saw end effector keep from the stock box. No
+# built-in value: without it the guard refuses only a gap of 0 or less and the result carries "no_wire_clearance".
+WIRE_CLASS = "wire"
 
 
 def is_cell_warning(text: str) -> bool:
@@ -140,11 +168,16 @@ def warning_text(flag: str, **kw) -> str:
 # ------------------------------------------------------------------------------------------------ body clearance
 def body_class(link: str) -> Optional[str]:
     """Body class of a collision link: shank, holder, spindle, arm (a robot link), or None (the cutting part, the wire
-    bow, obstacles)."""
+    bow, obstacles: the part, a turntable, the station's table, floor and fixtures, also when an E1 table carries
+    them)."""
     link = str(link)
+    if link.startswith("positioner"):          # an obstacle (lithocam.positioner links), never a moving body class
+        return None
     if link in LINK_CLASS:
         return LINK_CLASS[link]
     if link in NO_CLASS_LINKS or link.startswith("wiresaw"):
+        return None
+    if link == "part" or link.startswith(("turntable",) + OBSTACLE_PREFIXES):
         return None
     return "arm"
 
@@ -152,6 +185,8 @@ def body_class(link: str) -> Optional[str]:
 def obstacle_class(link: str) -> str:
     """Obstacle class of a fixed (or table-carried) link: stock (the part), table, pedestal."""
     link = str(link)
+    if link.startswith("positioner"):
+        return "positioner"
     if link == "part":
         return "stock"
     if link.startswith("turntable") or link == "table":
@@ -160,20 +195,35 @@ def obstacle_class(link: str) -> str:
 
 
 def clearance_settings(value) -> Tuple[Dict[Tuple[str, str], float], List[str]]:
-    """({(body class, obstacle class): mm}, [body classes without any value]) from Station.body_clearance. Missing
-    pairs are 0. Raises ValueError on an unknown class or a negative value."""
+    """({(body class, obstacle class): mm}, [body classes not fully entered]) from Station.body_clearance. Missing
+    pairs are 0. A body class counts as entered only when every obstacle class (stock, table, pedestal) has a value:
+    one obstacle given leaves the class unset (audit 2026-12-05). Raises ValueError on an unknown class or a negative
+    or non-finite value."""
     out = {(b, o): 0.0 for b in BODY_CLASSES for o in OBSTACLE_CLASSES}
+    out[("*", "positioner")] = 0.0     # the gap EVERY robot-side link (arm, tool, wire bow) keeps from the positioner
     unset = list(BODY_CLASSES)
     if value in (None, {}, False):
         return out, unset
     if not isinstance(value, dict):
         raise ValueError("body_clearance is a dict {class: mm} or {class: {obstacle: mm}}")
     for b, v in value.items():
+        if b == "positioner":              # {"positioner": mm}: the gap of every robot-side link from every positioner link
+            if v is None:
+                continue
+            if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.integer, np.floating)):
+                raise ClearanceTypeError("body_clearance positioner: {!r} is not a number of mm".format(v))
+            if not (float(v) >= 0 and math.isfinite(float(v))):
+                raise ValueError("body_clearance positioner: {} mm (must be a finite 0 or more)".format(v))
+            out[("*", "positioner")] = float(v)
+            continue
+        if b == WIRE_CLASS:
+            continue                                   # the wire saw's own class: wire_clearance_mm
         if b not in BODY_CLASSES:
             raise ValueError("body_clearance: unknown body class '{}' (one of {})".format(b, ", ".join(BODY_CLASSES)))
         if v is None:
             continue
         per = {o: v for o in OBSTACLE_CLASSES} if not isinstance(v, dict) else dict(v)
+        given = set()
         for o, mm in per.items():
             if o not in OBSTACLE_CLASSES:
                 raise ValueError("body_clearance {}: unknown obstacle class '{}' (one of {})".format(
@@ -183,12 +233,41 @@ def clearance_settings(value) -> Tuple[Dict[Tuple[str, str], float], List[str]]:
             if isinstance(mm, (bool, np.bool_)) or not isinstance(mm, (int, float, np.integer, np.floating)):
                 raise ClearanceTypeError("body_clearance {} {}: {!r} is not a number of mm".format(b, o, mm))
             mm = float(mm)
-            if not mm >= 0:
-                raise ValueError("body_clearance {} {}: {} mm (must be 0 or more)".format(b, o, mm))
+            if not (mm >= 0 and math.isfinite(mm)):
+                raise ValueError("body_clearance {} {}: {} mm (must be a finite 0 or more)".format(b, o, mm))
             out[(b, o)] = mm
-            if b in unset:
-                unset.remove(b)
+            given.add(o)
+        # every obstacle class of the one-axis cell entered (merge of dev/paged-posts and dev/positioner, 2026-12-06): the
+        # positioner gap is its own entry ({"positioner": mm}, positioner_clearance_unset), as in clearance_text
+        if b in unset and given >= set(OBSTACLE_CLASSES) - {"positioner"}:
+            unset.remove(b)
     return out, unset
+
+
+def clearance_missing(value) -> List[str]:
+    """The body classes with no clearance entered (Station.body_clearance): planned at 0 mm for simulation, and the
+    Post gate refuses a machine post (owner 2026-12-05, claim C5; studio.program.cell_data_missing)."""
+    return clearance_settings(value)[1]
+def wire_clearance_mm(value) -> Optional[float]:
+    """The wire-and-bow to stock clearance (mm) from Station.body_clearance["wire"], or None when not set. Raises like
+    clearance_settings on a value that is not a number of mm 0 or more, or an obstacle class other than stock."""
+    if not isinstance(value, dict) or value.get(WIRE_CLASS) is None:
+        return None
+    v = value[WIRE_CLASS]
+    if isinstance(v, dict):
+        extra = [k for k in v if k != "stock"]
+        if extra:
+            raise ValueError("body_clearance wire: only the stock is an obstacle of the wire guard, not {}".format(
+                ", ".join(sorted(extra))))
+        v = v.get("stock")
+        if v is None:
+            return None
+    if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.integer, np.floating)):
+        raise ClearanceTypeError("body_clearance wire: {!r} is not a number of mm".format(v))
+    f = float(v)
+    if not (math.isfinite(f) and f >= 0):
+        raise ValueError("body_clearance wire: {} mm (must be 0 or more)".format(f))
+    return f
 
 
 def clearance_text(table: Dict[Tuple[str, str], float], unset: List[str]) -> str:
@@ -197,8 +276,28 @@ def clearance_text(table: Dict[Tuple[str, str], float], unset: List[str]) -> str
         if b in unset:
             parts.append("{} not set (0 mm)".format(b))
         else:
-            parts.append("{} {}".format(b, ", ".join("{} {:g} mm".format(o, table[(b, o)]) for o in OBSTACLE_CLASSES)))
+            parts.append("{} {}".format(b, ", ".join("{} {:g} mm".format(o, table[(b, o)]) for o in OBSTACLE_CLASSES
+                                                       if o != "positioner")))
+    pc = float(table.get(("*", "positioner"), 0.0))        # shown only when entered (1-axis text unchanged)
+    if pc > 0:
+        parts.append("positioner {:g} mm (all robot-side links)".format(pc))
     return "body clearance: " + "; ".join(parts)
+
+
+def positioner_gap_mm(table) -> float:
+    """The largest gap of the table that applies to the positioner links (any body class, or all robot-side links)."""
+    return max([0.0] + [float(v) for (b, o), v in table.items() if o == "positioner"])
+
+
+def positioner_clearance_unset(value) -> bool:
+    """True when Station.body_clearance does not keep every robot-side link off the positioner: neither the gap of all
+    robot-side links (("*", "positioner"), which also holds the tool's cutting part and the wire bow) nor a positioner
+    gap for every body class is over 0 (audit 2026-12-06 round 2: one class's gap left the others at 0 mm). The station
+    with a positioner shows the red warning."""
+    table, _ = clearance_settings(value)
+    if float(table.get(("*", "positioner"), 0.0)) > 0.0:
+        return False
+    return not all(float(table.get((b, "positioner"), 0.0)) > 0.0 for b in BODY_CLASSES)
 
 
 # ------------------------------------------------------------------------------------------------ cable allowance
@@ -456,6 +555,25 @@ def cable_settings(value, has_table: bool = True) -> dict:
         if no_rating:
             out["flags"].append("torsion_not_entered")
             out["postable"] = False
+    st = value.get("starter")
+    if st not in (None, {}, False):
+        if not isinstance(st, dict):
+            raise CableInputError("cable_allowance starter: a dict with wrist_deg, table_deg and accepted")
+        extra = [k for k in st if k not in STARTER_KEYS]
+        if extra:
+            raise CableInputError("cable_allowance starter: unknown key(s) {}".format(", ".join(sorted(extra))))
+        if not str(st.get("accepted") or "").strip():
+            raise ValueError("cable_allowance starter: a starter value needs the date it was accepted")
+    else:
+        st = {}
+    if out["wrist_rule"] is None and not measured and st.get("wrist_deg") is not None:
+        w = _num("starter.wrist_deg", st["wrist_deg"], 0.0, STARTER_MAX_DEG, lo_open=True)
+        how = "{} (accepted {})".format(WARNINGS["cable_starter"].split(":")[0], str(st["accepted"]).strip())
+        for k in ("axis4", "axis6", "axis46_sum"):
+            out[k] = {"deg": w, "source": "starter value", "how": how}
+        out["wrist"] = {"source": "starter value", "how": how}
+        out["flags"].append("cable_starter")
+        measured = True
     if out["wrist_rule"] is None and not measured:
         # no cable data for the wrist: the placeholder, for simulation only (LITHOCAM_CABLE_PLACEHOLDER=0 plans
         # without it; the program is not postable either way)
@@ -476,6 +594,12 @@ def cable_settings(value, has_table: bool = True) -> dict:
         if tb not in ("operator", "continuous axis"):
             raise ValueError("cable_allowance table: no_cable needs turned_by 'operator' or 'continuous axis'")
         out["table"] = {"deg": None, "source": "no cable on the table", "how": "stated by the user: turned by " + tb}
+    elif has_table and st.get("table_deg") is not None:
+        d = _num("starter.table_deg", st["table_deg"], 0.0, STARTER_MAX_DEG, lo_open=True)
+        out["table"] = {"deg": d, "source": "starter value", "how": "{} (accepted {})".format(
+            WARNINGS["cable_starter"].split(":")[0], str(st["accepted"]).strip())}
+        if "cable_starter" not in out["flags"]:
+            out["flags"].append("cable_starter")
     else:
         out["table"] = {"deg": None, "source": "not limited", "how": "no entry (the table's own joint limits)"}
         if has_table:
@@ -544,6 +668,18 @@ def table_window_deg(cab: dict) -> Optional[Tuple[float, float]]:
     return c - d, c + d
 
 
+def refusal_field(cab: dict) -> str:
+    """The object name of the Station page field to fill first (studio.cable_ui) for the Post gate's refusal."""
+    f = cab.get("flags", [])
+    if "cable_not_entered" in f:
+        return "cable_wrist_deg"
+    if "table_turn_not_checked" in f:
+        return "cable_table_deg"
+    if "torsion_not_entered" in f:
+        return "cable_torsion_deg_per_m"
+    return "cable_wrist_deg"
+
+
 def cable_warnings(cab: dict) -> List[str]:
     out = []
     for f in cab["flags"]:
@@ -554,6 +690,20 @@ def cable_warnings(cab: dict) -> List[str]:
 # ------------------------------------------------------------------------------------------------ cable report
 UNWIND_DEG = 180.0       # studio.posture.UNWIND_DEG: a net wrist turn over half a turn between two cuts
 SWING_DEG = 90.0         # a link that turns joint 1 over this between two cuts (a repositioning move)
+
+
+def named_move(qa, qb) -> Tuple[Optional[str], float, float]:
+    """(kind, wrist turn deg, joint 1 turn deg) of the move from joints qa to qb (rad, 6 axes): "unwind" when the
+    wrist turns over UNWIND_DEG (the larger of axis 4, axis 6 and their sum, the joints' own travel: a wrist flip, axis
+    5 changing sign, counts too; until 2026-12-06 a flip zeroed the turn, and a 540 deg spin after a 0.001 deg axis 5
+    flip passed every gate), "repositioning" when joint 1 turns over SWING_DEG, else None. The cable report and the
+    link limits (studio.link_limits) name moves by this rule."""
+    import numpy as np
+    qa, qb = np.asarray(qa, float), np.asarray(qb, float)
+    d4, d6 = np.degrees(qb[3] - qa[3]), np.degrees(qb[5] - qa[5])
+    turn = float(max(abs(d4), abs(d6), abs(d4 + d6)))
+    d1 = float(abs(np.degrees(qb[0] - qa[0])))
+    return ("unwind" if turn > UNWIND_DEG else "repositioning" if d1 > SWING_DEG else None), turn, d1
 
 
 def cable_report(segs, cab: dict, cut_flags=None) -> dict:
@@ -619,15 +769,22 @@ def cable_report(segs, cab: dict, cut_flags=None) -> dict:
             k = int(np.nonzero(hot)[0][np.argmax(np.abs(D["axis5"][hot]))])
             out["axis5_at_half_wrist"] = {"abs_deg": round(float(abs(D["axis5"][k])), 2), "sample": k,
                                           "samples_over_half": int(hot.sum())}
+    # every run of non-cutting samples, the one before the first cut and the one after the last too, by the post gate's
+    # rule (studio.post_validator): the wrist travel summed over the run on axes 4, 5, 6 and 4 + 6 (an out-and-back
+    # spin and an axis 5 turn count), named at UNWIND_DEG (the spindle-on limit), axis 1 summed likewise. Until
+    # 2026-12-06 the net turn between two cuts: four unwinds the gate refuses were not named here
+    # (handoffs/tool_upright_fix4_audit.md, focus 6)
     cuts = np.nonzero(feed)[0]
-    for x, y in zip(cuts[:-1], cuts[1:]):
-        if y == x + 1:
+    ends = ([0] if not len(cuts) or cuts[0] > 0 else []) + list(cuts) + \
+        ([len(Q) - 1] if not len(cuts) or cuts[-1] < len(Q) - 1 else [])
+    for x, y in zip(ends[:-1], ends[1:]):
+        if y == x + 1 and feed[x] and feed[y]:
             continue
-        d4, d6 = D["axis4"][y] - D["axis4"][x], D["axis6"][y] - D["axis6"][x]
-        flip = (Q[x, 4] < 0) != (Q[y, 4] < 0)
-        turn = 0.0 if flip else max(abs(d4), abs(d6), abs(d4 + d6))
-        d1 = abs(np.degrees(Q[y, 0] - Q[x, 0]))
-        kind = "unwind" if turn > UNWIND_DEG else "repositioning" if d1 > SWING_DEG else None
+        dd = np.abs(np.diff(np.degrees(Q[x:y + 1]), axis=0))
+        sd = np.abs(np.diff(np.degrees(Q[x:y + 1, 3] + Q[x:y + 1, 5])))
+        turn = float(max(dd[:, 3].sum(), dd[:, 4].sum(), dd[:, 5].sum(), sd.sum())) if len(dd) else 0.0
+        d1 = float(dd[:, 0].sum()) if len(dd) else 0.0
+        kind = "unwind" if turn >= UNWIND_DEG - 1e-9 else "repositioning" if d1 > SWING_DEG else None
         if kind is None:
             continue
         out["named_moves"].append({
@@ -649,9 +806,10 @@ def axis_over_errors(cab: dict, rep: dict) -> List[Tuple[str, int]]:
     out = []
     for k, name in (("axis4", "axis 4"), ("axis6", "axis 6"), ("axis46_sum", "|axis 4 + axis 6|")):
         a = (rep.get("axes") or {}).get(k) or {}
-        if cab[k]["source"] == "measured limit" and a.get("over"):
-            out.append(("{} posted samples turn {} beyond its measured cable allowance (+/-{:g} deg; peak {:+.1f} "
-                        "deg): not posted".format(a["over"], name, cab[k]["deg"], a["peak_deg"]), int(a["over"])))
+        if cab[k]["source"] in ("measured limit", "starter value") and a.get("over"):
+            out.append(("{} posted samples turn {} beyond its {} cable allowance (+/-{:g} deg; peak {:+.1f} "
+                        "deg): not posted".format(a["over"], name, "measured" if cab[k]["source"] == "measured limit"
+                                                  else "starter", cab[k]["deg"], a["peak_deg"]), int(a["over"])))
     return out
 
 

@@ -127,8 +127,9 @@ def _merge(young, old):
     return WindowCheck(young.age_cut_min, old.age_base_min, old.tau_y_Pa, old.force_N, V)
 
 
-def run(i, st, p, station, robot, backend, q, add, recs, msgs, errors, proc, part, ops_log):
-    """Expand one print_trim step (called through print_ops.run). Returns the joints at the end."""
+def run(i, st, p, station, robot, backend, q, add, recs, msgs, errors, proc, part, ops_log, motion_hits=None):
+    """Expand one print_trim step (called through print_ops.run). Returns the joints at the end. `motion_hits(Q)`: the
+    expansion's collision check of a motion (program.motion_hits: samples, the motion between them, the guards)."""
     from ..printing import buildability, trimming
     from .program import solve_start, tool_pose
     prev = [o for o in ops_log if isinstance(o, dict) and hasattr(o.get("result"), "trace")]
@@ -270,8 +271,24 @@ def run(i, st, p, station, robot, backend, q, add, recs, msgs, errors, proc, par
         qq, ok = robot.solve_pose(T, qq)
         qs.append(qq.copy())
         oks.append(bool(ok))
+    # the cell's collision checks on every trim move, cutting and travel: its samples and the motion between them
+    # (the same check as the movel step; until 2026-12-05 the trim moves ran none)
+    if qs and backend is not None and getattr(backend, "checks_collision", False):
+        if motion_hits is not None:
+            mh = np.asarray(motion_hits(np.asarray(qs, float)), bool)
+        else:
+            from .program import _swept_hits
+            mh = np.array([bool(backend.in_collision(x)) for x in qs], bool)
+            if len(qs) > 1:
+                mh[1:] |= _swept_hits(backend, np.asarray(qs, float), None, False)
+        if mh.any():
+            for k in np.nonzero(mh)[0]:
+                oks[int(k)] = False
+            errors.append("step {}: print_trim: the trim moves collide with the cell (samples or the motion between "
+                          "them) at {} of {} samples: not posted".format(i + 1, int(mh.sum()), len(qs)))
     add(i, st.title(), qs, [m[0] == "cut" for m in moves], oks)
-    recs.append(post.Rec("tool", {"id": "trim_" + tool_kind, "tcp": robot.tcp_offset.tolist(), "mass": 0.0}))
+    recs.append(post.Rec("tool", {"id": "trim_" + tool_kind, "tcp": robot.tcp_offset.tolist(), "mass": 0.0,
+                                 "upright": tool_kind != "wire"}))   # a ball-end tool: the tool-upright rule
     recs.append(post.Rec("comment", {"text": "trim ({}) {:.0f} min after the print ends; window {}".format(
         tool_kind, cure, "; ".join("{}: {}".format(ps["label"], ps["status"]) for ps in passes) or "not checked")}))
     if law is not None:

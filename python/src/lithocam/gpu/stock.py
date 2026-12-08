@@ -138,9 +138,8 @@ def move_prims(stock, model: Dict[str, object], P0: np.ndarray, P1: np.ndarray, 
         return prims
     if k == "cone":
         r1, r2, ab = float(model["r1"]), float(model["r2"]), float(model["ab"])
-        rep, tips, _, s = G.sweep_samples(cell, t0, t1, a0)
-        ax = a0[rep] * (1 - s)[:, None] + a1[rep] * s[:, None]
-        ax = ax / np.linalg.norm(ax, axis=1, keepdims=True)
+        # O92: the end axis a1 is blended by sweep_samples, which guards a zero-length blend
+        rep, tips, ax, s = G.sweep_samples(cell, t0, t1, a0, a1)
         A = tips + ax * r1
         G.cone_prims(stock, A, A + ax * ab, r1, r2, step[rep], prims)
         return prims

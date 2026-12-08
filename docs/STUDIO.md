@@ -147,8 +147,8 @@ The tool stays a radius off any wall that rises above the land and may overhang 
 **Setup sheet.** The toolbar action Setup sheet (after Generate) writes a Markdown sheet: per cutting step the tool, kind,
 feed, spindle speed, feed and rapid path lengths, an estimated time and, with the Stock box on, the removed volume. Feeds
 and speeds are the ones posted; the time has no acceleration, tool changes or table turns. From code:
-`Session.setup_sheet("Main", stock=False, path=None)`, or
-`python -m lithocam.studio.api sheet station.lcs.json Main sheet.md`.
+`Session.setup_sheet("Program1", stock=False, path=None)`, or
+`python -m lithocam.studio.api sheet station.lcs.json Program1 sheet.md`.
 
 **Polish.** The grit sequence comes from the station material (`lithocam.materials`, sourced for granite only). A
 material without a sourced sequence needs `grits` on the step; the step reports the module's message and refuses to
@@ -324,13 +324,13 @@ s = api.Session("ur10e", material="granite")
 s.load_part("dome.stl")                     # mm, z up; the stock box follows the part
 s.set_work_frame([0.7, 0.0, 0.0])           # metres, robot base frame
 s.add_target("approach", joints=[0, -90, 90, -90, -90, 0])
-p = s.program("Main")
+p = s.program("Program1")
 p.add("set_tool", tool="W7")
 p.add("movej", target="approach")
 p.add("raster", tool="W7", stepover=4.0, feed=600.0)
-r = s.simulate("Main", collisions=True)     # r.ok, r.errors, r.issues, r.messages, r.unreachable
+r = s.simulate("Program1", collisions=True)     # r.ok, r.errors, r.issues, r.messages, r.unreachable
 print(r.summary())
-text = s.post("Main")                       # the cell's own dialect; posts r (unchanged station and program)
+text = s.post("Program1")                       # the cell's own dialect; posts r (unchanged station and program)
 s.save("station.lcs.json")                  # the studio opens the same file
 ```
 

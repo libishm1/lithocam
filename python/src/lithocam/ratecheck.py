@@ -45,7 +45,7 @@ if not CELLS.is_dir():                       # a wheel bundles cells/ inside the
 # rad/s2 per joint. EXAMPLE values, not manufacturer data: 3.0 rad/s2 is the test assumption of the Pilz comparison
 # (outputs/2026-11-14/pilz_compare/REPORT.txt, section 2). Set the controller's limits for real use.
 EXAMPLE_JOINT_ACCEL: Dict[str, float] = {"ur10e": 3.0, "kr120": 3.0, "kr480_r3330_mt": 3.0, "kr500_r2830_mt": 3.0,
-                                         "irb6700": 3.0}
+                                         "irb6700": 3.0, "ur20": 3.0, "ur30": 3.0}
 EXAMPLE_NOTE = "example 3.0 rad/s2 (the Pilz comparison's test assumption; not a manufacturer value)"
 
 

@@ -18,14 +18,28 @@ Mechanisms (what spends it; exclusive seconds add up to the wrapped total):
   cell.contact   the collision cell's discrete contact test
   cell.swept     the collision cell's continuous cast
   field          the distance-field proofs (discrete and swept)
+  gpu.clear      the GPU clear pre-filter's batch (mirror poses, kernels; LITHOCAM_GPU_CLEAR=1); gpu.self the
+                 Bullet check of a cleared sample's self pairs. Counters (group gpu_clear): cleared, to_bullet,
+                 spot_checked, disagree, gpu_rows, gpu_ms, self_checks, refused, errors
   generate, solve, split, tier, tree, shortcut, verify, ladder, link_ends, link_moves: the planner's own Python
   (and whatever it calls that is not wrapped) around them
+  W5 (2026-12-03, GPU_PLAN.md): the stages that were untimed: rough_chain (the roughing chain), occupancy, edt (part
+  distance transform), mesh.closest, posture, posture.mask, ik.layer (batched ladder IK), ik.mask, ladder.dp (the
+  least-cost run), ladder.edge (edge weights), collide.many and collide.one (the lazy loop around the Bullet test),
+  stock.edt, stock.freecubes, stock.lower_bound, stock.excess, cutter.gap (the stone guard) and record.
+  Decision counters (group decisions, lithocam.decisions) and their bounded log (decision_log): the tries, order,
+  winner and time of every place the planner tries alternatives (bandit audit phase A).
+
+With LITHOCAM_CAPTURE_DIR set the same finder also loads tools/bench_stages.py and lets it patch lithocam.robot and
+lithocam.studio.planner (input capture for the GPU harness, and the ladder oracle study).
 
 The wrapped set is small on purpose: about 1 microsecond per wrapped call, a few million calls per program. The
 code paths are unchanged; only timers are added."""
 import os
 
 _DIR = os.environ.get("LITHOCAM_STAGE_DIR")
+_CAP = os.environ.get("LITHOCAM_CAPTURE_DIR")
+_TARGETS = {}              # module name -> patch functions, run in order after the module is executed
 if _DIR:
     import atexit
     import importlib.abc
@@ -69,6 +83,12 @@ if _DIR:
             out["collfield"] = dict(cf.COUNTS) if cf is not None else {}
             out["robot"] = dict(rb.COUNTS) if rb is not None and hasattr(rb, "COUNTS") else {}
             out["guard_query"] = dict(getattr(so, "GUARD_QUERY_COUNTS", {})) if so is not None else {}
+            gcm = sys.modules.get("lithocam.gpu.clear")       # cleared, to_bullet, spot_checked, disagree, gpu_ms, ...
+            out["gpu_clear"] = dict(gcm.COUNTS) if gcm is not None else {}
+            dm = sys.modules.get("lithocam.decisions")        # bandit audit phase A: tries, order, winner, time
+            if dm is not None:
+                out["decisions"] = dict(dm.COUNTS)
+                out["decision_log"] = list(dm.LOG)
         except Exception:  # noqa: BLE001 - counters are optional
             pass
         try:
@@ -156,15 +176,50 @@ if _DIR:
         _setm(G, "_moves_hit", "guard.poses", _after_phase)
         _setm(G, "_hits_at", "guard")
         _setm(G, "_distances", "guard.query")
+        _setf(m, "_rough_chain", "rough_chain", "chain")
         m._finishing = _wrap(m._finishing, "generate", "generate")
         m.solve_e1_moves = _wrap(m.solve_e1_moves, "solve", "solve")
         m.split_unfollowed = _wrap(m.split_unfollowed, "split", "split")
         m.fix_link_ends = _wrap(m.fix_link_ends, "link_ends", "link_ends")
         m.check_link_moves = _wrap(m.check_link_moves, "link_moves", "link_moves")
 
+    def _setf(m, nm, label, phase=None):
+        f = getattr(m, nm, None)
+        if f is not None:
+            setattr(m, nm, _wrap(f, label, phase))
+
     def _patch_planner(m):
         if hasattr(m, "ladder"):
             m.ladder = _wrap(m.ladder, "ladder", "ladder")
+        _setf(m, "_solve_layers", "ladder.dp")
+        _setf(m, "_edge_w", "ladder.edge")
+        _setf(m, "collides_many", "collide.many")
+        _setf(m, "collides", "collide.one")
+        T = getattr(m, "TesseractBackend", None)
+        if T is not None:
+            _setm(T, "ik_layer_fn", "ik.layer")
+            _setm(T, "ik_branch_mask", "ik.mask")
+
+    def _patch_statue(m):
+        for nm, lb in (("occupancy", "occupancy"), ("_edt_pass", "edt")):
+            _setf(m, nm, lb)
+        if getattr(m, "MeshQuery", None) is not None:
+            _setm(m.MeshQuery, "closest", "mesh.closest")
+
+    def _patch_posture(m):
+        _setf(m, "plan", "posture")
+        if getattr(m, "_Solver", None) is not None:
+            _setm(m._Solver, "mask", "posture.mask")
+
+    def _patch_stock_guard(m):
+        if getattr(m, "StockModel", None) is not None:
+            _setm(m.StockModel, "_edt_g", "stock.edt")
+            _setm(m.StockModel, "_lower_bound", "stock.lower_bound")
+            _setm(m.StockModel, "excess_meets", "stock.excess")
+        if getattr(m, "FreeCubes", None) is not None:
+            _setm(m.FreeCubes, "build", "stock.freecubes")
+        _setf(m, "cylinder_gap", "cutter.gap")
+        _setf(m, "record_rough", "record")
 
     def _patch_robot(m):
         C = getattr(m, "Cell", None)
@@ -180,9 +235,36 @@ if _DIR:
         for nm in ("proven", "proven_clear", "proven_swept", "proven_many", "check_sequence"):
             _setm(P, nm, "field")
 
-    _TARGETS = {"lithocam.linkplan": _patch_linkplan, "lithocam.studio.statue_ops": _patch_statue_ops,
-                "lithocam.studio.planner": _patch_planner, "lithocam.robot": _patch_robot,
-                "lithocam.collfield": _patch_collfield}
+    def _patch_gpu_clear(m):
+        G = getattr(m, "GpuClear", None)
+        if G is not None:
+            _setm(G, "verdicts", "gpu.clear")             # mirror poses, kernels, copies (LITHOCAM_GPU_CLEAR=1)
+            _setm(G, "self_check", "gpu.self")            # Bullet on the self pairs of a cleared sample
+
+    for _n, _f in (("lithocam.linkplan", _patch_linkplan), ("lithocam.studio.statue_ops", _patch_statue_ops),
+                   ("lithocam.gpu.clear", _patch_gpu_clear),
+                   ("lithocam.studio.planner", _patch_planner), ("lithocam.robot", _patch_robot),
+                   ("lithocam.collfield", _patch_collfield), ("lithocam.statue", _patch_statue),
+                   ("lithocam.studio.posture", _patch_posture), ("lithocam.studio.stock_guard", _patch_stock_guard)):
+        _TARGETS.setdefault(_n, []).append(_f)
+
+if _CAP:
+    import sys as _sys
+
+    def _cap_patch(which):
+        def f(module):
+            here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if here not in _sys.path:
+                _sys.path.append(here)
+            import bench_stages
+            getattr(bench_stages, which)(module)
+        return f
+    _TARGETS.setdefault("lithocam.robot", []).append(_cap_patch("patch_robot"))
+    _TARGETS.setdefault("lithocam.studio.planner", []).append(_cap_patch("patch_planner"))
+
+if _DIR or _CAP:
+    import importlib.abc
+    import sys
 
     class _Finder(importlib.abc.MetaPathFinder):
         def find_spec(self, name, path, target=None):
@@ -201,10 +283,11 @@ if _DIR:
 
             def exec_module(module, _orig=orig, _name=name):
                 _orig(module)
-                try:
-                    _TARGETS[_name](module)
-                except Exception as e:  # noqa: BLE001 - a timer that cannot patch must not stop the run
-                    sys.stderr.write("stage_poll: {} not patched: {!r}\n".format(_name, e))
+                for fn in _TARGETS[_name]:
+                    try:
+                        fn(module)
+                    except Exception as e:  # noqa: BLE001 - a timer that cannot patch must not stop the run
+                        sys.stderr.write("stage_poll: {} not patched: {!r}\n".format(_name, e))
             ld.exec_module = exec_module
             return spec
 

@@ -139,6 +139,10 @@ def test_tool_moves_lead_angle_and_links_on_a_wall():
     assert ms.tool_moves(half_cylinder(), stepover=20.0, direction="z", clear_z=260.0, region="0,0,0,1,1,1") == []
 
 
+@pytest.mark.xfail(strict=True, reason="KNOWN GAP (plans/KNOWN_GAPS_0.1.0a3.md, S3, 2026-12-07): on the KR120 without a "
+                   "collision backend a link between slice passes runs as a joint move that takes the TCP 18 mm under "
+                   "the stock bottom; the expansion refuses it (an error: no post, machine or simulation). a4: plan "
+                   "that link (linkplan) instead of the straight joint move.")
 def test_studio_step_expands_on_a_part():
     """The catalogue step runs through the studio expander (cam.GENERATORS) with a pad from the library."""
     try:

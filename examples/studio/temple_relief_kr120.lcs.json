@@ -11,6 +11,10 @@
  "robot_factor": 1.0,
  "ruled_path": "",
  "turntable": null,
+ "safe_height_mm": {"mm": 163.0, "note": "EXAMPLE value (stock top + 100 mm), set for your cell"},
+ "approach_mm": {"mm": 20.0, "note": "EXAMPLE value, set for your cell"},
+ "link_limits": {"joint_speed_pct": 25.0, "max_travel_deg": 90.0, "note": "EXAMPLE values, set for your cell"},
+ "unwind": {"pose_deg": [0.0, -90.0, 90.0, 0.0, 90.0, 0.0], "spindle_rundown_s": 10.0, "note": "EXAMPLE values: teach the unwind pose and measure the run-down on your cell"},
  "programs": [
   {
    "name": "Relief",

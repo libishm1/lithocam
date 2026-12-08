@@ -15,7 +15,7 @@ np = pytest.importorskip("numpy")
 
 from lithocam import post  # noqa: E402
 from lithocam.machine import CODES  # noqa: E402
-from test_post_gcode import ac_machine, pose, recs_from  # noqa: E402
+from test_post_gcode import ac_machine, machine, pose, recs_from  # noqa: E402
 from test_post_gcode_chain import HAND_PROGRAM, SAW, recs_at, saw  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,8 +52,8 @@ def insert(text, line, before=None, after=None):
 
 def programs():
     """(name, machine, records, text) for each shipped machine file."""
-    m3 = post.MillMachine.load(MACHINES / "generic_3axis.json")
-    m5 = post.MillMachine.load(MACHINES / "generic_5axis_ac.json")
+    m3 = machine("generic_3axis.json")
+    m5 = machine("generic_5axis_ac.json")
     mc = post.MillMachine.load(SAW)
     out = []
     for name, m, recs in (("3axis", m3, recs_from(CUT3)), ("table", m5, recs_from(CUT5)),
@@ -97,7 +97,7 @@ def test_a_word_that_is_not_modelled_is_refused(line):
 
 
 def test_words_that_depend_on_the_machine_file():
-    m3 = post.MillMachine.load(MACHINES / "generic_3axis.json")
+    m3 = machine("generic_3axis.json")
     mc = post.MillMachine.load(SAW)
     assert post.readback_words(m3) == {
         "g": [0.0, 1.0, 4.0, 17.0, 18.0, 19.0, 21.0, 40.0, 80.0, 90.0, 93.0, 94.0], "work_offsets": [54.0],
@@ -141,7 +141,7 @@ def test_words_that_depend_on_the_machine_file():
 
 
 def test_motion_the_program_would_not_make_as_read():
-    m3 = post.MillMachine.load(MACHINES / "generic_3axis.json")
+    m3 = machine("generic_3axis.json")
     io = dict(m3.io, tool_change={"mode": "manual", "pockets": {"T1": 1}})
     recs = recs_from(CUT3)
     text = post.write_gcode(recs, m3, io=io)[0]
@@ -182,7 +182,7 @@ def test_subprogram_calls_must_name_the_files_that_follow():
 
 # ---------------------------------------------------------------- the writer refuses what the reader cannot read
 def test_a_machine_file_with_a_word_that_is_not_modelled_is_not_posted():
-    m3 = post.MillMachine.load(MACHINES / "generic_3axis.json").to_dict()
+    m3 = machine("generic_3axis.json").to_dict()
     recs = recs_from(CUT3)
     for kw, word in (({"header": ["G91 G28 Z0", "G90"]}, "G91"), ({"header": ["G17 G21 G90 G40 G80", "G55"]}, None),
                      ({"header": ["G20"]}, "G20"), ({"header": ["G64"]}, "G64"),

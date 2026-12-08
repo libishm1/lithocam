@@ -699,6 +699,184 @@ def test_wire_diameter_from_the_tool(robot, tmp_path_factory):
 
 
 # ----------------------------------------------------------------------------- station obstacles (cellscene)
+@pytest.mark.parametrize("name", ["feasmap_run.py", "o72_cyl.py", "o72_referee.py"])
+def test_an_offline_tool_sets_its_cell_up_as_the_planner(name):
+    """Audit of 2026-12-06: an offline tool that builds a planner backend for a station gives it the station's table,
+    floor, fixtures and clearances (cellscene.prepare), right after make_backend, before any check."""
+    from pathlib import Path
+    src = (Path(__file__).resolve().parents[1] / "tools" / name).read_text(encoding="utf-8")
+    lines = [ln.strip() for ln in src.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    built = [i for i, ln in enumerate(lines) if re.search(r"\bbe = planner\.make_backend\(station,", ln)]
+    assert built, name
+    for i in built:
+        assert any(re.match(r"serr, swarn = cellscene\.prepare\(be, station\)", ln) for ln in lines[i + 1:i + 4]), name
+
+
+@pytest.mark.parametrize("name", ["feasmap_run.py", "o72_cyl.py", "o72_referee.py"])
+def test_an_offline_tool_prints_what_prepare_reports(name, monkeypatch, capsys):
+    """Round 4 audit: dropping the print of prepare's errors and warnings passed the source check above. The tool's own
+    statements from make_backend up to the backend's first use are run here (a stand-in backend and station; prepare
+    returns one error and one warning): prepare is called once with that backend and station, and both lines are
+    printed before the backend is used. Round 5 audit (fail closed, owner decision 2026-12-06): the tool then stops
+    (cellscene.SceneError) instead of checking on that cell; with a warning only it goes on."""
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    from lithocam import cellscene
+    path = Path(__file__).resolve().parents[1] / "tools" / name
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+
+    def built(st):
+        return (isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)
+                and st.targets[0].id == "be" and isinstance(st.value, ast.Call)
+                and ast.unparse(st.value.func) == "planner.make_backend")
+
+    def uses_be(st):
+        return any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "be"
+                   for n in ast.walk(st))
+    blocks = [body for node in ast.walk(tree) for body in (getattr(node, "body", None),) if isinstance(body, list)
+              and any(built(s) for s in body)]
+    assert len(blocks) >= 1, name
+    for body in blocks:
+        i = next(k for k, s in enumerate(body) if built(s))
+        stmts = []
+        for s in body[i + 1:]:
+            if uses_be(s):
+                break
+            stmts.append(s)
+        for errs in (["ERR planted by the test"], []):
+            calls = []
+            be, station = SimpleNamespace(cell=None), SimpleNamespace(robot="x")
+
+            def prepare(b, s):
+                calls.append((b, s))
+                return list(errs), ["WARNING planted by the test"]
+            monkeypatch.setattr(cellscene, "prepare", prepare)
+            capsys.readouterr()
+            code = compile(ast.Module(body=stmts, type_ignores=[]), str(path), "exec")
+            if errs:
+                with pytest.raises(cellscene.SceneError, match="ERR planted by the test"):
+                    exec(code, {"be": be, "station": station})
+            else:
+                exec(code, {"be": be, "station": station})
+            out = capsys.readouterr().out
+            assert len(calls) == 1 and calls[0][0] is be and calls[0][1] is station, (name, calls)
+            assert all(e in out for e in errs) and "WARNING planted by the test" in out, (name, out)
+
+
+def test_the_statue_example_counts_collisions_on_a_prepared_cell(monkeypatch, capsys):
+    """Round 4 audit: examples/statue_turntable.py counted the collisions-off pass of the first program on a backend no
+    expansion had set up yet (no table, floor, fixtures or clearances). count_collisions now takes the station and
+    runs cellscene.prepare before its first check, printing what it reports. Round 5 audit (fail closed): with an error
+    it counts nothing (cellscene.SceneError, never 0 collisions); with a warning only it counts."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+    from lithocam import cellscene
+    path = Path(__file__).resolve().parents[2] / "examples" / "statue_turntable.py"
+    spec = importlib.util.spec_from_file_location("statue_turntable_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    order = []
+    be, station = SimpleNamespace(table_axis=True), SimpleNamespace(robot="x")
+    errs = ["ERR planted by the test"]
+
+    def prepare(b, s):
+        order.append(("prepare", b, s))
+        return list(errs), ["WARNING planted by the test"]
+
+    def collides(b, q, e):
+        order.append(("check", b, None))
+        return True
+    monkeypatch.setattr(cellscene, "prepare", prepare)
+    monkeypatch.setattr(planner, "collides", collides)
+    seg = SimpleNamespace(q=np.zeros((3, 6)), e1=np.zeros(3), yaw=0.0)
+    ex = SimpleNamespace(segments=[seg, seg])
+    with pytest.raises(cellscene.SceneError, match="ERR planted by the test"):
+        mod.count_collisions(be, ex, station, every=1)
+    assert order == [("prepare", be, station)], order
+    out = capsys.readouterr().out
+    assert "ERR planted by the test" in out and "WARNING planted by the test" in out
+    errs.clear()
+    order.clear()
+    assert mod.count_collisions(be, ex, station, every=1) == 6
+    assert order[0] == ("prepare", be, station) and [o[0] for o in order[1:]] == ["check"] * 6, order
+    assert "WARNING planted by the test" in capsys.readouterr().out
+    # every call in the example passes the station (a call without it would count on a bare cell or fail)
+    src = path.read_text(encoding="utf-8")
+    uses = re.findall(r"count_collisions\(([^)]*)\)", src)
+    assert len(uses) >= 4 and all(u.split(",")[2].strip() for u in uses), uses
+    assert all("station" in u.split(",")[2] for u in uses), uses
+
+
+def test_the_bunny_example_posts_nothing_with_errors(monkeypatch, tmp_path, capsys):
+    """Round 5 audit: examples/bunny_wire_and_mill.py run() wrote post.write(ex.records) whatever ex.errors held, so a
+    cell with set-up errors (the expansion's errors) still gave a posted program. It now posts only an expansion
+    without errors and prints the errors of the one it refuses."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+    from lithocam import post
+    from lithocam.studio import cam
+    from lithocam.studio.core import lc
+    path = Path(__file__).resolve().parents[2] / "examples" / "bunny_wire_and_mill.py"
+    spec = importlib.util.spec_from_file_location("bunny_example_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # the example posts through post_gated (program.gate_records, then program.write_checked, then progwrite) since the
+    # round 5 audit: the station names its robot, and the gate stand-in refuses an expansion with errors as the real
+    # gate does ("not posted, fix first", test_cell_limits); the writer stand-in records what reaches it
+    st = SimpleNamespace(robot="ur10e", tool_library="", part_path="", programs=[SimpleNamespace(name="P")])
+    errors = ["the robot's base_link touches the fixed fixture_block (89.0 mm deep)"]
+    rec = post.Rec("movej", {"q": [0.0] * 6})
+    ex = SimpleNamespace(errors=errors, records=[rec], messages=[], unreachable=0, joints=lambda: np.zeros((0, 6)),
+                         collisions=False, key="")
+    written = []
+
+    def gate(st_, ex_, **k):
+        if ex_.errors:
+            raise program.PostRefused("not posted, fix first:\n  " + "\n  ".join(ex_.errors))
+        return list(ex_.records)
+    monkeypatch.setattr(program, "gate_records", gate)
+    monkeypatch.setattr(program, "write_checked",
+                        lambda st_, robot_, recs, dialect, **k: written.append(recs) or SimpleNamespace(files=["G0\n"]))
+    monkeypatch.setattr(program.Station, "load", staticmethod(lambda p: st))
+    monkeypatch.setattr(lc, "read_tool_library", lambda p: SimpleNamespace(tools=[]))
+    monkeypatch.setattr(cam, "load_stl", lambda p: np.zeros((0, 3, 3)))
+    monkeypatch.setattr(cam, "trimesh", lambda t: None)
+    monkeypatch.setattr(program, "load_robot", lambda n: None)
+    monkeypatch.setattr(planner, "make_backend", lambda s, c: None)
+    monkeypatch.setattr(program, "expand", lambda *a, **k: ex)
+    monkeypatch.setattr(program, "post_options", lambda *a, **k: {})
+    monkeypatch.setattr(post, "write", lambda recs, *a, **k: written.append(recs) or "G0\n")
+    from lithocam.studio import progwrite
+    monkeypatch.setattr(progwrite, "write_files",
+                        lambda pairs, name: [p for p, data in pairs if Path(p).write_text(data) is not None])
+    mod.run(tmp_path, robots=("ur10e",))
+    out = capsys.readouterr().out
+    assert written == [] and "not posted" in out and errors[0] in out, out
+    assert not list(tmp_path.iterdir())
+    errors.clear()
+    mod.run(tmp_path, robots=("ur10e",))
+    assert written == [[rec]] and len(list(tmp_path.iterdir())) == 1
+
+
+def test_scan_poses_refuse_a_cell_with_setup_errors():
+    """Round 5 audit: studio.api Session.scan_poses(collisions=True) prepared the cell, dropped its errors and returned
+    every view's status as checked. It now refuses (ApiError) on a cell with set-up errors."""
+    from lithocam.studio import api
+    s = api.Session(robot="kr120")
+    s.set_stock(-100.0, 100.0, -100.0, 100.0, 0.0, 200.0)
+    W = s.station.work_frame()
+    s.station.fixtures = [{"name": "block", "size_mm": [200, 200, 200],
+                           "origin": {"xyz": (-W[:3, 3] * 1000 + [-450.0, 0.0, -11.0]).tolist(), "rpy": [0, 0, 0]}}]
+    with pytest.raises(api.ApiError, match="refused.*base_link"):
+        s.scan_poses(collisions=True)
+    s.station.fixtures = []
+    res = s.scan_poses(collisions=True)
+    assert len(res["views"]) > 0
+
+
 def _scene_backend(robot, station_kw):
     from lithocam import cellscene
     st = program.Station(robot=robot, **station_kw)

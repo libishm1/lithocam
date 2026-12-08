@@ -74,7 +74,13 @@ def test_ops_generators_are_registered_and_catalogued():
     # every parameter the generators read is a catalogue parameter (the api refuses unknown ones)
     s = api.Session("kr120")
     for k in ("drill", "core_drill", "tap", "bore", "rest", "pencil", "adaptive_raster", "polish", "disc_ruled"):
-        s._check_params(catalog.BY_ID[k], {key: d for key, _, _, d, _ in catalog.BY_ID[k].params})
+        params = {key: d for key, _, _, d, _ in catalog.BY_ID[k].params}
+        if k == "tap":
+            # 36964ab: step parameters (catalog.STEP_PARAMS) refuse 0 when 0 is not an automatic value; tap pitch is required
+            with pytest.raises(api.ApiError, match="pitch must be finite and greater than 0"):
+                s._check_params(catalog.BY_ID[k], params)
+            params["pitch"] = 1.0
+        s._check_params(catalog.BY_ID[k], params)
 
 
 def test_drill_tap_expand_with_dwell_and_no_motion_for_the_stop(tools):
@@ -128,7 +134,9 @@ def test_dwell_posts_in_every_dialect_and_gcode_reverses_with_m4_m3(tools):
     # G-code: a controller that reverses by M4: tap_out posts M4 S, the next forward move M3 S again
     ex = program.expand(st, program.load_robot("kr120"), _hole_program(), tools, part)
     mach = Path(__file__).parents[2] / "examples" / "gcode_machines" / "generic_3axis.json"
-    texts = post.write_files(ex.records, "gcode", machine=str(mach), work_frame=st.work_frame())
+    io = post.MillMachine.load(mach).io      # the drill's pocket: without it no length compensation, refused
+    io = dict(io, tool_change=dict(io["tool_change"], pockets={"DR6": 6, "TAP6": 7}))
+    texts = post.write_files(ex.records, "gcode", machine=str(mach), work_frame=st.work_frame(), io=io)
     g = "\n".join(texts)
     assert "G4 P0.5" in g and "G4 P0.2" in g
     lines = [ln.strip() for ln in g.splitlines()]

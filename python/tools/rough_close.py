@@ -2,7 +2,11 @@
 """Close a statue roughing program on the cuts it posts (planner round 10, stage 2 row 2).
 
     python tools/rough_close.py STATION.lcs.json OUT_DIR [--program Rough] [--rounds 12] [--per-setup]
-                                [--timeout 600] [--setups 1,9]
+                                [--timeout 600] [--setups 1,9] [--plane MM [--lift MM]]
+
+With --rest the loop closes the program's statue_rest_rough steps instead (studio.rough_closure, steps=REST): their
+own floors (rest_setups) rise on the rest cuts the plan does not post; the roughing chain's setups and floors are not
+touched.
 
 Run from python/ (src on the path), with the core as for the studio (LITHOCAM_CORE).
 
@@ -23,6 +27,17 @@ refused by the roughing-record rule (studio.stock_guard.rough_refusal), which th
 A setup left with no cut is taken out of the chain with its steps (reported), because a roughing step that posts
 no cut counts as left out.
 
+--plane D (mm, an EXAMPLE value the caller states; nothing is written without it): before the first round every
+setup gets `plane=D` (and `lift=L` with --lift L), the local retract plane of statue.rough_setup (O67(a)): its last
+retract and its lead-in end where the tool stands D outside everything standing, sideways and above, instead of at
+the setup's safe height. A `retract=` or `leadin=` the station states is taken out then (it would stand in place of
+the plane; reported), so the generator sets both ends from the stock of the chain it plans, round by round, also
+after a floor changes the first or last cut. The plane is not the link rule's clear height plus D: the stone guard
+(studio.statue_ops.RoughStoneGuard) reads stone beside the tool as well as under it, and a retract of
+retract_clear_mm + D can end beside a wall that the guard refuses (tests/test_rough_plane.py). Per round and setup the
+round file reports the two ends (lengths, the link rule's least values, the lifted links) and the record's trimmed
+rows of that setup: a lead-in or retract the robot does not reach stays left out, and the record stays not clean.
+
 --per-setup plans every setup as its own program (home, tool, setup, roughing step, home), one process each, and
 adds the records up: for a shared machine and for a look at one setup (--setups, 1-based). The moves between two
 setups of the full program are then not planned: the full program is the last word.
@@ -30,7 +45,11 @@ setups of the full program are then not planned: the full program is the last wo
 Files in OUT_DIR: round_NN.lcs.json (the station of round N), floors/setup_KK_round_NN.npz, round_NN.json (the
 record without the piece lists, what was taken out per setup and cause), round_NN.record.json (the roughing record
 with its piece lists) and close.json (all rounds, the skipped area per cause from the last chain). Nothing is posted
-and no check is changed."""
+and no check is changed.
+
+The loop and its helpers live in lithocam.studio.rough_closure (close_loop, Session.plan_closed: the one-button
+planning of the studio, which also stops when nothing changes between two rounds, at the job's round budget
+Station.close_rounds and on a cancel token). This tool keeps its command line and the per-setup planning."""
 from __future__ import annotations
 
 import argparse
@@ -39,142 +58,14 @@ import json
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
-import numpy as np
-
-ROUGH = "statue_rough"
-NO_CAUSE = "not posted (no cause recorded)"
-
-
-# ------------------------------------------------------------------------------------------------ the chain
-def chain_of(session, program_name: str):
-    """(chain parameters, parsed setups, the chain) of the program's roughing steps, generated as the stone model
-    generates it (studio.stock_guard.model_of)."""
-    from lithocam.studio import catalog, statue_ops as SO, stock_guard as SG
-    st = session.station
-    steps = [s for s in session._prog(program_name).steps if s.kind == ROUGH]
-    if not steps:
-        raise SystemExit("program '{}' holds no {} step".format(program_name, ROUGH))
-    spec = catalog.BY_ID.get(ROUGH)
-    ps = [dict(catalog.default_params(spec), **s.params) for s in steps]
-    c = {k: ps[0].get(k) for k in SG.CHAIN_KEYS}
-    if any({k: p.get(k) for k in SG.CHAIN_KEYS} != c for p in ps[1:]):
-        raise SystemExit("the roughing steps of '{}' are not one chain".format(program_name))
-    part = session.part
-    tris = np.asarray(part[0] if isinstance(part, (tuple, list)) else part, float).reshape(-1, 3, 3)
-    setups = SO.parse_setups(c["setups"])
-    ch = SO._rough_chain(tris, SG._tools_of(st)[str(c["tool"])], st.stock, setups, c["stepdown"], c["stepover"],
-                         c["allowance"], c.get("cell") or 0.0, c["spindle"], c["table_radius"], c["table_height"],
-                         c["clearance"], c.get("stock_cell") or 0.0, c["facing_deg"], c.get("blank") or "")
-    return c, setups, ch
-
-
-# ------------------------------------------------------------------------------------------------ what to take out
-def not_posted(result, cuts: dict):
-    """Per level of a setup's generated cut rows: (mask of the row pixels to take out, cause per such pixel).
-    A pixel is taken out when no posted piece passes it, or when a "drop" run does (studio.statue_ops.rough_cover,
-    plain cover). The cause is that of the nearest left-out sample of the level within two pixels, else "link" for
-    a drop run, else that of the nearest left-out sample on the pixel's own row, else NO_CAUSE. `cuts`: the setup's entry of the roughing record ({} = nothing posted)."""
-    from lithocam.studio import statue_ops as SO
-    rc = result.row_cuts
-    out = []
-    if rc is None:
-        return out
-    g, rows, levels = rc[0], int(rc[1]), rc[2]
-    R = np.asarray(result.setup.frame, float)
-    posted = SO.rough_cover(rc, R, cuts.get("posted") or [], travel=False)
-    drop = SO.rough_cover(rc, R, cuts.get("drop") or [], travel=False)
-    left = [(np.asarray(a[:3], float) @ R.T, str(a[3]) or NO_CAUSE) for a in (cuts.get("left") or [])]
-    for k, (z, m) in enumerate(levels):
-        m = np.asarray(m, bool)
-        take = m & (~posted[k] | drop[k])
-        cause = np.full(m.shape, "", dtype=object)
-        if take.any():
-            near = [(p, c) for p, c in left if abs(p[2] - z) <= 0.5]
-            for i, r in zip(*np.nonzero(take)):
-                x, y = g.lo[0] + i * g.cell, g.lo[1] + r * rows * g.cell
-                best, why = 2.0 * g.cell, ""
-                for p, c in near:
-                    d = float(np.hypot(p[0] - x, p[1] - y))
-                    if d <= best:
-                        best, why = d, c
-                if not why and not drop[k][i, r]:
-                    # farther along the same row: a left-out sample ends a posted move, and the row pixels from
-                    # the last posted point up to it are not passed either
-                    best = np.inf
-                    for p, c in near:
-                        if abs(p[1] - y) <= 0.5 * g.cell and abs(p[0] - x) < best:
-                            best, why = abs(p[0] - x), c
-                cause[i, r] = why or ("link" if drop[k][i, r] else NO_CAUSE)
-        out.append((float(z), take, cause))
-    return out
-
-
-def raise_floor(result, taken, stepdown: float, old):
-    """(statue.Floor, cause names, cause index per floor pixel) of a setup after the cuts `taken` (not_posted) are
-    taken out: each raises its pixel to its level plus the setup's stepdown (the level above). `old`: the setup's
-    floor so far with its cause arrays, or None. The floor keeps its lattice; one made here takes the grid's."""
-    from lithocam import statue as S
-    g, rows = result.row_cuts[0], int(result.row_cuts[1])
-    if old is None:
-        pad = 8                              # pixels around the grid, should the grid of a later round be larger
-        shape = (g.shape[0] + 2 * pad, g.shape[1] + 2 * pad)
-        fl = S.Floor(np.asarray(g.lo, float) - pad * g.cell, g.cell, np.full(shape, -np.inf))
-        names, code = [], np.full(shape, -1, np.int32)
-    else:
-        fl, names, code = old
-        fl = S.Floor(fl.lo.copy(), fl.cell, fl.z.copy())
-        names, code = list(names), code.copy()
-    for z, take, cause in taken:
-        for i, r in zip(*np.nonzero(take)):
-            p = np.array([g.lo[0] + i * g.cell, g.lo[1] + r * rows * g.cell])
-            u = np.rint((p - fl.lo) / fl.cell).astype(int)
-            if not (0 <= u[0] < fl.z.shape[0] and 0 <= u[1] < fl.z.shape[1]):
-                raise SystemExit("a cut to take out lies outside its setup's floor lattice (the grid moved by more "
-                                 "than the lattice holds): start again from a station without floors")
-            new = float(z) + float(stepdown)
-            if new > fl.z[u[0], u[1]]:
-                fl.z[u[0], u[1]] = new
-                c = str(cause[i, r])
-                if c not in names:
-                    names.append(c)
-                code[u[0], u[1]] = names.index(c)
-    return fl, names, code
-
-
-def skipped_by_cause(result, floor_state) -> dict:
-    """{cause: cm2} of the wanted, gouge-free tool positions on the rows that the setup's floor keeps the tip from
-    in the chain as generated now (statue.RoughResult.floor_rows), each row pixel counted as one pixel along the
-    row times the row spacing, by the cause that raised its floor pixel."""
-    out: dict = {}
-    if floor_state is None or not getattr(result, "floor_rows", None):
-        return out
-    fl, names, code = floor_state
-    g, rows = result.row_cuts[0], int(result.row_cuts[1])
-    a = g.cell * g.cell * rows / 100.0
-    for _, m in result.floor_rows:
-        for i, r in zip(*np.nonzero(m)):
-            p = np.array([g.lo[0] + i * g.cell, g.lo[1] + r * rows * g.cell])
-            u = np.clip(np.rint((p - fl.lo) / fl.cell).astype(int), 0, np.array(fl.z.shape) - 1)
-            c = names[code[u[0], u[1]]] if code[u[0], u[1]] >= 0 else "beside a floored pixel"
-            out[c] = out.get(c, 0.0) + a
-    return {k: round(v, 1) for k, v in sorted(out.items())}
+from lithocam.studio.rough_closure import (  # noqa: F401 - the helpers, as this tool had them
+    NO_CAUSE, REST, ROUGH, chain_of, rest_chain_of, rewrite_rest, clean, close_loop, ends_of, not_posted, plan_full, raise_floor, rewrite,
+    skipped_by_cause, with_plane, _floor_state)
 
 
 # ------------------------------------------------------------------------------------------------ planning
-def plan_full(station_path: Path, program_name: str) -> dict:
-    from lithocam.studio import api
-    s = api.Session.open(str(station_path))
-    t0 = time.time()
-    ex = s.simulate(program_name, collisions=True).expansion
-    return {"record": ex.rough_record, "errors": [str(e) for e in ex.errors], "seconds": round(time.time() - t0, 1),
-            "not_ok": int(sum(int((~np.asarray(g.ok, bool)).sum()) for g in ex.segments)),
-            "cut_posted": int(sum(int((np.asarray(g.feed, bool) & np.asarray(g.ok, bool)).sum())
-                                  for g in ex.segments))}
-
-
 def one_setup_station(d: dict, program_name: str, index: int) -> dict:
     """The station with `program_name` cut down to one roughing setup: the program's first joint move (home), its
     first tool change, the setup step before the roughing step of `index`, that step, and home again."""
@@ -239,142 +130,22 @@ def plan_per_setup(station_path: Path, program_name: str, indexes, out_dir: Path
     return tot
 
 
-def clean(rec) -> bool:
-    return bool(rec) and not (rec.get("unreachable") or rec.get("errors") or rec.get("left_out") or
-                              rec.get("left_out_unknown"))
-
-
-# ------------------------------------------------------------------------------------------------ the station text
-def rewrite(d: dict, program_name: str, setups, removed) -> dict:
-    """The station with the chain's setups text replaced in every roughing step of the program, and the setups
-    `removed` (indexes into the old chain) taken out with their setup step and their roughing step; a joint move
-    right after a removed roughing step goes with it. The remaining steps keep their order and get their new index."""
-    from lithocam.studio import statue_ops as SO
-    d = copy.deepcopy(d)
-    prog = next(p for p in d["programs"] if p["name"] == program_name)
-    keep = [k for k in range(len(setups)) if k not in removed]
-    new_of = {k: j for j, k in enumerate(keep)}
-    text = SO.setups_text([setups[k] for k in keep])
-    out, skip = [], 0
-    steps = prog["steps"]
-    for i, s in enumerate(steps):
-        if skip:
-            skip -= 1
-            continue
-        nxt = steps[i + 1] if i + 1 < len(steps) else None
-        if s["kind"] == "setup" and nxt is not None and nxt["kind"] == ROUGH and \
-                int(nxt["params"].get("index", 0)) in removed:
-            skip = 2 if i + 2 < len(steps) and steps[i + 2]["kind"] == "movej" else 1
-            continue
-        if s["kind"] == ROUGH:
-            k = int(s["params"].get("index", 0))
-            if k in removed:
-                continue
-            s = dict(s, params=dict(s["params"], setups=text, index=new_of[k]))
-        out.append(s)
-    prog["steps"] = out
-    return d
-
-
-def _floor_state(spec: str):
-    from lithocam import statue as S
-    from lithocam.studio import statue_ops as SO
-    fl = SO.load_floor(spec)
-    with np.load(S.expand_data_path(SO._floor_parts(spec)[0]), allow_pickle=False) as z:
-        names = [str(x) for x in z["cause_names"]] if "cause_names" in z.files else []
-        code = z["cause"].astype(np.int32) if "cause" in z.files else np.full(fl.z.shape, -1, np.int32)
-    return fl, names, code
-
-
 def close(station: Path, out_dir: Path, program_name: str = "Rough", rounds: int = 12, per_setup: bool = False,
-          timeout: float = 600.0, only=None, log=print) -> dict:
-    from lithocam.studio import api, statue_ops as SO
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "floors").mkdir(exist_ok=True)
-    d = json.loads(Path(station).read_text())
-    for key in ("part_path", "ruled_path", "tool_library", "cell_io", "end_effector"):
-        # the copies live in OUT_DIR: the paths a station file gives relative to itself (program.Station.load)
-        v = d.get(key)
-        if v and v != "default" and "${LITHOCAM_DATA}" not in v and not Path(v).is_absolute():
-            d[key] = str((Path(station).parent / v).resolve())
-    summary = {"station": str(station), "program": program_name, "rounds": [], "removed_setups": []}
-    cur = out_dir / "round_00.lcs.json"
-    cur.write_text(json.dumps(d, indent=1))
-    for rnd in range(rounds + 1):
-        s = api.Session.open(str(cur))
-        c, setups, ch = chain_of(s, program_name)
-        n = len(setups)
-        idxs = [k for k in range(n) if only is None or k in only]
-        rdir = out_dir / "round_{:02d}".format(rnd)
-        rdir.mkdir(exist_ok=True)
-        got = plan_per_setup(cur, program_name, idxs, rdir, timeout) if per_setup else plan_full(cur, program_name)
-        rec = got["record"] or {}
-        if "cuts" not in rec or any(str(k) not in rec["cuts"] for k in idxs):
-            raise SystemExit("the roughing record holds no list of posted cuts for every setup: nothing is taken "
-                             "out on a record that does not say what was posted")
-        cuts = rec["cuts"]
-        (out_dir / "round_{:02d}.record.json".format(rnd)).write_text(json.dumps(rec))     # with the piece lists
-        row = {"round": rnd, "station": str(cur), "unreachable": rec.get("unreachable"), "errors": rec.get("errors"),
-               "left_out": rec.get("left_out"), "left_out_unknown": rec.get("left_out_unknown"),
-               "error_texts": got["errors"][:20], "samples_not_ok": got["not_ok"],
-               "cut_samples_posted": got["cut_posted"], "seconds": got["seconds"], "setups": {},
-               "per_setup": got.get("per_setup")}
-        floors, taken_total, empty = {}, 0, set()
-        for k in idxs:
-            r = ch["results"][k]
-            opt = dict(setups[k][2]) if len(setups[k]) > 2 else {}
-            old = _floor_state(opt["floor"]) if "floor" in opt else None
-            taken = not_posted(r, cuts.get(str(k)) or {})
-            by = {}
-            for _, take, cause in taken:
-                for cz in cause[take]:
-                    by[str(cz)] = by.get(str(cz), 0) + 1
-            n_take = int(sum(by.values()))
-            gen = int(sum(int(np.asarray(m).sum()) for _, m in (r.row_cuts[2] if r.row_cuts else [])))
-            row["setups"][str(k + 1)] = {
-                "generated_cut_pixels": gen, "taken_out_pixels": n_take, "taken_out_by_cause": by,
-                "floor_skipped_cm2": None if r.floor_skipped_mm2 is None else round(r.floor_skipped_mm2 / 100, 1),
-                "skipped_cm2_by_cause": skipped_by_cause(r, old), "moves": len(r.moves)}
-            taken_total += n_take
-            if n_take:
-                floors[k] = raise_floor(r, taken, float(opt.get("stepdown", c["stepdown"])), old)
-            if gen == 0 or n_take == gen:
-                empty.add(k)                  # nothing generated, or all of it taken out: the setup posts no cut
-        row["clean"] = clean(rec) and only is None
-        row["taken_out_pixels"] = taken_total
-        summary["rounds"].append(row)
-        (out_dir / "round_{:02d}.json".format(rnd)).write_text(json.dumps(row, indent=1))
-        log("round {}: unreachable {}, left out {}, errors {}, taken out {} cut pixels{}".format(
-            rnd, rec.get("unreachable"), rec.get("left_out"), rec.get("errors"), taken_total,
-            " (clean)" if row["clean"] else ""))
-        if row["clean"] or not taken_total or rnd == rounds:
-            summary["end"] = "clean" if row["clean"] else "nothing to take out, record not clean" \
-                if not taken_total else "round limit"
-            break
-        new = list(setups)
-        for k, (fl, names, code) in floors.items():
-            f = out_dir / "floors" / "setup_{:02d}_round_{:02d}.npz".format(k + 1, rnd + 1)
-            fl.save(f, cause=code, cause_names=np.array(names or [""], dtype=np.str_))
-            opt = dict(new[k][2]) if len(new[k]) > 2 else {}
-            opt["floor"] = SO.floor_text(str(f).replace("\\", "/"))
-            new[k] = (new[k][0], new[k][1], tuple((o, opt[o]) for o in SO.SETUP_OPTIONS if o in opt))
-        if empty and only is None:
-            summary["removed_setups"] += [{"round": rnd, "setup": k + 1, "table_deg": setups[k][0],
-                                           "tilt_deg": setups[k][1]} for k in sorted(empty)]
-        d = rewrite(json.loads(cur.read_text()), program_name, new, empty if only is None else set())
-        if only is not None:
-            only = {k - sum(1 for e in empty if e < k) for k in only}
-        cur = out_dir / "round_{:02d}.lcs.json".format(rnd + 1)
-        cur.write_text(json.dumps(d, indent=1))
-    summary["final_station"] = str(cur)
-    (out_dir / "close.json").write_text(json.dumps(summary, indent=1))
-    return summary
+          timeout: float = 600.0, only=None, log=print, plane=None, lift=None, steps: str = ROUGH,
+          reuse: bool = False, guard_every=None) -> dict:
+    """rough_closure.close_loop with this tool's planning: the full program (plan_full) or, with per_setup, every
+    setup in its own process (plan_per_setup)."""
+    def plan(cur, program_name_, idxs, rdir):
+        return plan_per_setup(cur, program_name_, idxs, rdir, timeout) if per_setup else plan_full(cur, program_name_)
+    return close_loop(station, out_dir, program_name, rounds, plan=plan, only=only, log=log, plane=plane, lift=lift,
+                      steps=steps, reuse=reuse, guard_every=guard_every)
 
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "--plan-one":                       # the child of --per-setup
         got = plan_full(Path(argv[1]), argv[2])
+        got.pop("rest", None)                                  # objects, not data: the rest closure plans in-process
         Path(argv[3]).write_text(json.dumps(got))
         return 0
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -385,12 +156,27 @@ def main(argv=None) -> int:
     ap.add_argument("--per-setup", action="store_true")
     ap.add_argument("--timeout", type=float, default=600.0)
     ap.add_argument("--setups", default="", help="1-based setup numbers to look at (with --per-setup)")
+    ap.add_argument("--rest", action="store_true",
+                    help="close the statue_rest_rough steps (their own floors, rest_setups) instead of the roughing "
+                         "steps; the roughing chain is left as it stands (not with --per-setup, --plane)")
+    ap.add_argument("--plane", type=float, default=None,
+                    help="mm, EXAMPLE: the local retract plane written in every setup (plane=); none = not written")
+    ap.add_argument("--lift", type=float, default=None,
+                    help="mm, EXAMPLE: a link between runs longer than this lifts to the plane (lift=; needs --plane)")
+    ap.add_argument("--reuse", action="store_true",
+                    help="W4: keep planned pieces and roughing step plans in OUT_DIR/reuse and reuse them when every "
+                         "input is the same; a sample is replanned fresh and compared (studio.reuse)")
+    ap.add_argument("--guard-every", type=int, default=None,
+                    help="with --reuse: one reused piece in N is planned fresh and compared (EXAMPLE default 8)")
     a = ap.parse_args(argv)
     only = {int(x) - 1 for x in a.setups.split(",") if x.strip()} or None
     if only is not None and not a.per_setup:
         ap.error("--setups needs --per-setup")
+    if a.rest and (a.per_setup or a.plane is not None or a.lift is not None):
+        ap.error("--rest is planned in this process, and writes no plane: not with --per-setup, --plane or --lift")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    s = close(Path(a.station), Path(a.out_dir), a.program, a.rounds, a.per_setup, a.timeout, only)
+    s = close(Path(a.station), Path(a.out_dir), a.program, a.rounds, a.per_setup, a.timeout, only, plane=a.plane,
+              lift=a.lift, steps=REST if a.rest else ROUGH, reuse=a.reuse, guard_every=a.guard_every)
     print(json.dumps({k: v for k, v in s.items() if k != "rounds"}, indent=1))
     return 0 if s.get("end") == "clean" else 1
 

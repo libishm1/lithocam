@@ -68,7 +68,7 @@ TOOL_MODES = ("none", "manual", "changer")
 FIELDS = {"rpm", "tool", "pocket", "flow"}
 _OPS = ("do", "ao", "wait_di", "register", "call", "mcode", "dwell")
 _TOP = {"schema", "name", "robot", "controller", "controller_generation", "placeholder", "note", "ready_inputs",
-        "fault_input", "spindle", "wire", "water", "air", "tool_change", "extruder"}
+        "fault_input", "spindle", "wire", "water", "air", "tool_change", "extruder", "routines"}
 _EXTRUDER = {"start", "stop", "retract", "ready", "prime_s", "max_flow_mm3_s", "flow", "note"}
 FLOW_KINDS = ("analog", "register", "call", "axis")
 _DRIVE = {"start", "stop", "speed", "ready", "dwell_s", "max_rpm", "reverse", "note"}
@@ -86,6 +86,11 @@ class CellIOError(ValueError):
 
 def _err(where: str, text: str):
     raise CellIOError("cell I/O {}: {}".format(where, text))
+
+
+def _wait_refusal(v) -> str:
+    from .post import wait_refusal
+    return wait_refusal(v, "dwell")
 
 
 def _check_template(where: str, t) -> None:
@@ -157,9 +162,10 @@ def _check_action(where: str, a, controller: str) -> None:
         if controller != "gcode":
             _err(where, "mcode actions are for the gcode controller only")
         _check_template(where, a["mcode"])
-    elif op == "dwell":
-        if not isinstance(a["dwell"], (int, float)) or a["dwell"] < 0:
-            _err(where, "dwell must be seconds >= 0")
+    elif op == "dwell":                    # round 8: the post's dwell rule (bool, nan, inf, < 0, > 16384 s refused)
+        from .post import wait_refusal
+        if wait_refusal(a["dwell"], "dwell"):
+            _err(where, "dwell must be seconds >= 0: " + wait_refusal(a["dwell"], "dwell"))
 
 
 def _check_actions(where: str, acts, controller: str) -> None:
@@ -224,6 +230,8 @@ def _check_extruder(ex, c: str) -> List[str]:
         v = ex.get(k)
         if v is not None and (not isinstance(v, (int, float)) or v < 0):
             _err("extruder", "{} must be a number >= 0 or null".format(k))
+        if k == "prime_s" and v is not None and _wait_refusal(v):            # round 8: the post's dwell rule
+            _err("extruder", "prime_s: " + _wait_refusal(v))
     f = ex.get("flow")
     if f is not None:
         if not isinstance(f, dict) or f.get("kind") not in FLOW_KINDS:
@@ -284,6 +292,12 @@ def validate(d: Dict) -> List[str]:
     if d.get("placeholder", False):
         warn.append("cell I/O '{}' holds PLACEHOLDER values: set every port, scaling and dwell for your cell before "
                     "running".format(d.get("name", "")))
+    if d.get("routines") is not None:                  # round 8: the cell's routines a template or call may name
+        from .post import declared_routines
+        try:
+            declared_routines({"routines": d["routines"]}, None, c)     # round 9: the dialect's name rules
+        except ValueError as e:
+            _err("routines", str(e))
     for k, r in enumerate(d.get("ready_inputs") or []):
         _check_input("ready_inputs[{}]".format(k), r, c)
     if d.get("fault_input") is not None:
@@ -313,6 +327,8 @@ def validate(d: Dict) -> List[str]:
             v = s.get(key)
             if v is not None and (not isinstance(v, (int, float)) or v < 0):
                 _err(drive, "{} must be a number >= 0 or null".format(key))
+            if key == "dwell_s" and v is not None and _wait_refusal(v):       # round 8: the post's dwell rule
+                _err(drive, "dwell_s: " + _wait_refusal(v))
         sp = s.get("speed") or {}
         if sp.get("kind") == "analog" and (sp.get("volts_per_rpm") is None or
                                            (sp.get("output", "fraction") == "fraction" and
@@ -359,6 +375,11 @@ class CellIO:
     @property
     def controller(self) -> str:
         return self.data["controller"]
+
+    @property
+    def routines(self) -> Dict[str, list]:
+        """The cell's routines a template or call record may name: {name: [argument types]} (round 8)."""
+        return dict(self.data.get("routines") or {})
 
     @property
     def placeholder(self) -> bool:

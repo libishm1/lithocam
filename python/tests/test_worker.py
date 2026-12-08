@@ -147,10 +147,23 @@ def test_cancel_kills_running_jobs_and_drops_queued(pool):
 
 
 @needs_core  # the job module (worker/tasks.py) loads the core
-def test_memory_cap():
+def test_memory_cap(monkeypatch):
+    # the host's free RAM moves while the test runs (audit of 2026-12-06: 2 == 1 when it rose), so the pool reads a
+    # host the test controls through its one RAM seam (sysmem.available_mb, sysmem.process_mb): free RAM falls only
+    # by what the pool's own workers take, as on a quiet host. The real reading is still taken and must be sane.
+    real = sysmem.available_mb()
+    assert 0.0 < real < float("inf")
+    pools, rss = [], 300.0
+
+    def available_mb():
+        return 64000.0 - rss * sum(1 for q in pools for w in q._alive() if w.pid)
+
+    monkeypatch.setattr(sysmem, "available_mb", available_mb)
+    monkeypatch.setattr(sysmem, "process_mb", lambda pid: {"rss_mb": rss})
     avail = sysmem.available_mb()
     # room for one estimated worker above the reserve: the pool starts one, never two
     p = Pool(4, threads=1, reserve_mb=avail - 1.5 * 600.0)
+    pools.append(p)
     try:
         futs = [p.submit("debug_sleep", {"seconds": 0.5}) for _ in range(4)]
         for f in futs:
@@ -161,6 +174,7 @@ def test_memory_cap():
         p.shutdown()
     # no room at all: nothing starts, the jobs fail at once (the expansion then runs serially)
     p = Pool(2, threads=1, reserve_mb=avail + 10000.0)
+    pools[:] = [p]
     try:
         with pytest.raises(WorkerError):
             p.submit("echo", {"text": "x"}).result(30)
@@ -233,6 +247,52 @@ def test_expand_with_workers_equals_serial(monkeypatch, collisions):
     for w in (2, 4):
         for k, name in enumerate(names):
             assert out[w][k] == out[1][k], "{} differ with {} workers".format(name, w)
+
+
+@needs_core
+def test_a_worker_cell_has_the_parents_clearances_and_plans_the_same(monkeypatch):
+    """A station with 60 mm body clearances (on the 3-band program they cut the samples planned ok from 19751 to
+    4066, probe of 2026-12-05): the worker's cell (worker.tasks.Ctx.cell) holds
+    the station's clearances, fixtures and table as soon as it is built, as the parent's cell after program._expand
+    set it up (stock_guard.apply_clearance, cellscene.prepare), so its reuse fingerprint (studio.reuse.backend_fp) is
+    the parent's; and LITHOCAM_WORKERS=1 and 2 give the same plan. Before 2026-12-05 the worker's cell had no
+    clearance until a step's plan put it on (reuse keys with no clearance)."""
+    pytest.importorskip("tesseract_robotics")
+    import pickle
+    from lithocam import cellscene
+    from lithocam.studio import cell_limits, parallel, program, reuse, stock_guard
+    from lithocam.studio.planner import make_backend
+    from lithocam.worker import pool as wpool
+    from lithocam.worker import tasks
+    s = _multiband_session(2)
+    st = s.station
+    st.body_clearance = {c: 60.0 for c in cell_limits.BODY_CLASSES}
+    pr, tools = s._prog(st.programs[0].name), s._tool_map()
+    want = {k: v for k, v in cell_limits.clearance_settings(st.body_clearance)[0].items() if v > 0}
+    key, blob = parallel._station_key(st, s.robot, tools, s.part)
+    wbe = tasks.Ctx(key, pickle.loads(blob)).cell()
+    assert wbe.cell.body_clearance == want
+    pbe = make_backend(st, program.CELLS)
+    stock_guard.apply_clearance(pbe, st, 0.0)                    # program._expand's order
+    cellscene.prepare(pbe, st)
+    assert wbe.cell.body_clearance == pbe.cell.body_clearance and wbe.cell.obstacles == pbe.cell.obstacles
+    old = reuse.STATE.get("cell_key")
+    try:
+        reuse.attach(pbe, "k")
+        reuse.attach(wbe, "k")
+        assert reuse.backend_fp(wbe) is not None and reuse.backend_fp(wbe) == reuse.backend_fp(pbe)
+    finally:
+        reuse.STATE["cell_key"] = old
+    out = {}
+    for w in (1, 2):
+        monkeypatch.setenv("LITHOCAM_WORKERS", str(w))
+        ex = program.expand(st, s.robot, pr, tools, s.part, None, backend=make_backend(st, program.CELLS))
+        out[w] = _summary(ex, st)
+        if w == 2:
+            assert ex.parallel_info["stats"].get("plan_worker", 0) == 4, ex.parallel_info
+    wpool.shutdown_pool()
+    for k, name in enumerate(["joints", "ok", "feed", "records", "posted text", "messages", "errors"]):
+        assert out[2][k] == out[1][k], "{} differ with 2 workers and a clearance".format(name)
 
 
 @needs_core

@@ -73,5 +73,5 @@ Read these before you use a result. The limits of 0.1.0a1 that this list does no
 
 ## Citation
 
-`CITATION.cff` and the README citation stay at 0.1.0a1 (DOI 10.5281/zenodo.24643213). The a2 DOI will be added after
-Zenodo issues it. The all-versions DOI 10.5281/zenodo.24643212 always points to the latest release.
+DOI of this version: 10.5281/zenodo.24689356. The all-versions DOI 10.5281/zenodo.24643212 always points to the latest release.
+`CITATION.cff` and the README citation name 0.1.0a2.

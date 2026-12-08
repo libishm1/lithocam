@@ -12,6 +12,11 @@ Third-party parts in this repository
    ABB IRB 6700: ROS-Industrial abb, Apache-2.0 (cells/meshes/irb6700/LICENSE and NOTICE).
    KUKA KR120: ROS-Industrial kuka_experimental, Apache-2.0 (cells/meshes/kr120/LICENSE).
    Universal Robots UR10e: Universal_Robots_ROS2_Description, BSD-3-Clause (cells/meshes/ur10e/LICENSE).
+   Universal Robots UR20 and UR30: kinematics and joint limits only, from Universal_Robots_ROS2_Description commit
+   0eb1a86 (BSD-3-Clause), in cells/make_cells.py. No UR20 or UR30 mesh is in this repository: UR licenses those
+   meshes under its Terms and Conditions for Use of Graphical Documentation, not open source. The cells use
+   lithocam's own cylinders and boxes (Apache-2.0). tools/fetch_ur_meshes.py lets a user download UR's meshes into
+   the user's cache folder, under UR's terms, for display only.
    Collision and visual files. See cells/meshes/NOTICE.
 
 3. Earlier work by the same author, relicensed Apache-2.0 by the author

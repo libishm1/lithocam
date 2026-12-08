@@ -37,6 +37,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..load_diagram import _bad_inertia
+from ..realnum import real_array, real_scalar
+
 HERE = Path(__file__).resolve().parent
 SCHEMA_PATH = HERE / "schema.json"
 LIBRARY = HERE / "library"
@@ -46,8 +49,167 @@ MOUNT_LINKS = ("tool0", "flange", "wrist_3_link", "link_6")   # the tool is bolt
 TOL_MM = 0.5
 
 
+def _filled(v) -> bool:
+    """A stated mass or density that counts: a finite real number above 0 (realnum.real_scalar: not a bool, a text,
+    bytes, a bytearray or a 0-d array, as load_diagram and post: wiresaw fixes 7, finding 2; not 10**400)."""
+    f, _ = real_scalar(v)
+    return f is not None and f > 0.0
+
+
+def _cog3(v) -> Optional[List[float]]:
+    """A stated centre of gravity that counts: exactly three finite real numbers (realnum.real_array: int, float or a
+    numpy real scalar; not a bool, a text or a nested list; not 10**400) as a list, a tuple or a 1-d real array; else
+    None."""
+    a, _ = real_array(v, (3,))
+    return None if a is None else [float(x) for x in a]
+
+
+def _inertia3x3(v) -> Tuple[Optional[List[List[float]]], str]:
+    """(3x3 list, "") of a stated inertia tensor that counts (load_diagram._bad_inertia: 3 rows of 3 finite real
+    numbers, no negative diagonal moment, symmetric, positive semi-definite), else (None, reason) (wiresaw fixes 7,
+    finding 1: diag(-500), a bool row and NaN passed as stated, a flat 9 or a text raised raw errors)."""
+    bad = _bad_inertia("mass.inertia_kgm2", v)
+    if bad:
+        return None, bad[0]
+    a, _ = real_array(v, (3, 3))
+    return a.tolist(), ""
+
+
+def _not_entered(v) -> bool:
+    """None or a real 0: a mass datum not filled in (ruling D10), never a bad value."""
+    f, _ = real_scalar(v)
+    return v is None or (f is not None and f == 0.0)
+
+
+def _stated_mass_problems(bodies, m) -> List[str]:
+    """[reason] for every stated mass datum that is present but not a value: a body's mass_kg or density_kg_m3,
+    mass.total_kg or mass.density_kg_m3 that is not a finite real number above 0, a mass.cog_mm that is not three
+    finite real numbers, a mass.inertia_kgm2 that is not an inertia tensor (load_diagram._bad_inertia). None and 0
+    are not entered and are no problem (wiresaw fixes 8, finding 1)."""
+    out: List[str] = []
+    for k, b in enumerate(bodies):
+        for key in ("mass_kg", "density_kg_m3"):
+            v = b.get(key)
+            if not _not_entered(v) and not _filled(v):
+                out.append("body {} {} is not a finite number above 0 ({})".format(
+                    b.get("name", k), key, _show(v)))
+    # per-body data are all or none: a body that states its mass while another does not dropped the stated mass and
+    # fell back to the volume case (wiresaw fixes 9, finding 3); the same for a body density with no density for the
+    # others (neither their own nor mass.density_kg_m3)
+    names = [str(b.get("name", k)) for k, b in enumerate(bodies)]
+    for key, cover in (("mass_kg", False), ("density_kg_m3", _filled(m.get("density_kg_m3")))):
+        has = [n for n, b in zip(names, bodies) if _filled(b.get(key))]
+        lack = [n for n, b in zip(names, bodies) if _not_entered(b.get(key))]
+        if has and lack and not cover:
+            out.append("body {} states {} but body {} does not: per-body {} are all or none".format(
+                ", ".join(has[:3]) + (" ..." if len(has) > 3 else ""), key,
+                ", ".join(lack[:3]) + (" ..." if len(lack) > 3 else ""), key))
+    for key in ("total_kg", "density_kg_m3"):
+        v = m.get(key)
+        if not _not_entered(v) and not _filled(v):
+            out.append("mass.{} is not a finite number above 0 ({})".format(key, _show(v)))
+    if m.get("cog_mm") is not None and _cog3(m.get("cog_mm")) is None:
+        out.append("mass.cog_mm is not three finite numbers ({})".format(_show(m.get("cog_mm"))))
+    if m.get("inertia_kgm2") is not None:
+        _, why = _inertia3x3(m.get("inertia_kgm2"))
+        if why:
+            out.append(why)
+    return out
+
+
+def _show(v, n: int = 60) -> str:
+    r = repr(v)
+    return r if len(r) <= n else r[:n] + "..."
+
+
 class EndEffectorError(ValueError):
     pass
+
+
+class EndEffectorMeshMissing(FileNotFoundError):
+    """A mesh body's file of the end effector is missing or holds no mesh: Tesseract would attach an empty body and every
+    check would pass through it, so the body is refused. code END_EFFECTOR_MESH_MISSING; place = the station's
+    end-effector file field (the body named)."""
+    code = "END_EFFECTOR_MESH_MISSING"
+
+    def __init__(self, path, body: str, why: str = "is missing"):
+        super().__init__("end-effector body {}: the mesh file {} {}: it cannot be collision geometry".format(body, path, why))
+        self.path, self.body = str(path), str(body)
+        self.place = ("station", {"name": "end_effector", "body": str(body)})
+SIZE_FIELDS = {"box": ("size",), "cylinder": ("diameter", "length"), "sphere": ("diameter",), "mesh": ("scale",)}
+
+# The bound of every length in an end-effector file (sizes, origins, scaled mesh vertices; mm) and of a mesh scale:
+# 1e6 mm (1 km), far beyond any tool a robot flange carries. It is a validity bound on the numbers, not a physical
+# value: nothing is filled with it. Within it every volume (<= 1e18 mm3) and every inertia the sizes give is finite
+# whatever the order of the sizes (wiresaw fixes 11: [1e-100, 1e155, 1e155] passed, [1e155, 1e155, 1e-100] did not).
+MAX_LENGTH_MM = 1e6
+
+
+def origin_problems(o, what: str) -> List[str]:
+    """[reason] unless `o` is an origin {"xyz": 3 finite real numbers within MAX_LENGTH_MM mm, "rpy": 3 finite real
+    numbers in degrees}, either key optional (10**400 raised a raw OverflowError: wiresaw fixes 11)."""
+    if o is None:
+        return []
+    if not isinstance(o, dict):
+        return ["{} origin is not an object {{xyz, rpy}} ({})".format(what, _show(o))]
+    out: List[str] = []
+    for key, bound in (("xyz", MAX_LENGTH_MM), ("rpy", None)):
+        if key not in o:
+            continue
+        a, _ = real_array(o[key], (3,))
+        if a is None or (bound is not None and not bool(np.all(np.abs(a) <= bound))):
+            out.append("{} origin {} is not three finite numbers{} ({})".format(
+                what, key, "" if bound is None else " within {:g} mm".format(bound), _show(o[key])))
+    return out
+
+
+def body_size_problems(b) -> List[str]:
+    """[reason] for each size of a body that is not a finite real number above 0 and at most MAX_LENGTH_MM (realnum:
+    no NaN, inf, bool, text or 10**400; a box size is three of them; a mesh scale only when stated, at most
+    MAX_LENGTH_MM), and for a body origin that is not one (origin_problems). A 1e200 mm diameter raised a raw
+    OverflowError in body_volume (wiresaw fixes 10, coordinator); a finite 1e155 mm box passed (wiresaw fixes 11)."""
+    nm, s = b.get("name", "?"), b.get("shape")
+    out: List[str] = []
+    for key in SIZE_FIELDS.get(s, ()):
+        v = b.get(key)
+        if key == "scale" and "scale" not in b:       # a stated scale of None is no scale (a raw TypeError: fixes 12)
+            continue
+        if key == "size":
+            a, _ = real_array(v, (3,))
+            if a is None or not bool(np.all(a > 0.0)) or not bool(np.all(a <= MAX_LENGTH_MM)):
+                out.append("body {} size is not three finite sizes above 0 mm and at most {:g} mm ({})".format(
+                    nm, MAX_LENGTH_MM, _show(v)))
+            continue
+        f, _ = real_scalar(v)
+        if f is None or not 0.0 < f <= MAX_LENGTH_MM:
+            out.append("body {} {} is not a finite {} above 0 and at most {:g}{} ({})".format(
+                nm, key, "factor" if key == "scale" else "size", MAX_LENGTH_MM, "" if key == "scale" else " mm",
+                _show(v)))
+    return out + origin_problems(b.get("origin"), "body {}".format(nm))
+
+
+def _checked_mesh(path, scale: float, what: str) -> Tuple[np.ndarray, np.ndarray]:
+    """read_mesh, then every scaled vertex finite and within MAX_LENGTH_MM mm, else EndEffectorError naming the body
+    (a 1e308 scale gave non-finite guard points: wiresaw fixes 11)."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        V, F = read_mesh(path, scale)
+    if not (bool(np.all(np.isfinite(V))) and float(np.max(np.abs(V), initial=0.0)) <= MAX_LENGTH_MM):
+        raise EndEffectorError("{}: the scaled mesh vertices are not finite numbers within {:g} mm".format(
+            what, MAX_LENGTH_MM))
+    return V, F
+
+
+def _sizes(b) -> List[float]:
+    """The checked sizes of a body (SIZE_FIELDS, floats), else EndEffectorError naming the body and the field."""
+    bad = body_size_problems(b)
+    if bad:
+        raise EndEffectorError("; ".join(bad))
+    s = b["shape"]
+    if s == "box":
+        return [float(x) for x in b["size"]]
+    if s == "mesh":
+        return [float(b.get("scale", 1.0))]
+    return [float(b[k]) for k in SIZE_FIELDS[s]]
 
 
 @dataclass
@@ -70,7 +232,10 @@ def rpy_matrix(rpy_deg) -> np.ndarray:
 
 
 def frame(o) -> np.ndarray:
-    """4x4 (mm) of {"xyz": mm, "rpy": deg}."""
+    """4x4 (mm) of {"xyz": mm, "rpy": deg}; EndEffectorError for an origin that is not one (origin_problems)."""
+    bad = origin_problems(o, "an")
+    if bad:
+        raise EndEffectorError("; ".join(bad))
     T = np.eye(4)
     T[:3, :3] = rpy_matrix(o.get("rpy", (0, 0, 0)))
     T[:3, 3] = np.asarray(o.get("xyz", (0, 0, 0)), float)
@@ -177,6 +342,56 @@ class EndEffector:
         M = self.mount()
         return tuple((M @ np.r_[np.asarray(w[k], float), 1.0])[:3] for k in ("guide_a", "guide_b"))
 
+    def wire_frame_m(self) -> np.ndarray:
+        """4x4 wire TCP frame in the flange frame (metres): x along guide_a -> guide_b, z along the wire travel
+        component perpendicular to x, origin at the wire TCP (default the first TCP)."""
+        if self.kind != "wire_saw":
+            raise EndEffectorError("{} is a {}, not a wire_saw".format(self.id, self.kind))
+        w = self.data["wire"]
+        a, b = self.wire_line()
+        x = (b - a) / np.linalg.norm(b - a)
+        tr = self.mount()[:3, :3] @ np.asarray(w["travel"], dtype=float)
+        z = tr - float(np.dot(tr, x)) * x
+        z /= np.linalg.norm(z)
+        T = np.eye(4)
+        T[:3, :3] = np.column_stack([x, np.cross(z, x), z])
+        T[:3, 3] = self.tcp(w.get("tcp"))[:3, 3] * 1e-3
+        return T
+
+    def guard_points_m(self) -> np.ndarray:
+        """Points (m, tool0 frame) for the below-stock guard on a wire_saw: flange origin [0], the wire's two guide
+        points [1:3] (matching studio.program.WIRE_GUARD_WIRE = 3), then every rigid body's corners or rim samples."""
+        if self.kind != "wire_saw":
+            raise EndEffectorError("{} is a {}, not a wire_saw".format(self.id, self.kind))
+        a, b = self.wire_line()
+        pts: List[List[float]] = [[0.0, 0.0, 0.0], (a * 1e-3).tolist(), (b * 1e-3).tolist()]
+        angles = np.radians(np.arange(0.0, 360.0, 15.0))
+        ca, sa = np.cos(angles), np.sin(angles)
+        for bd in self.data["bodies"]:
+            if bd.get("role") == "cutting":
+                continue
+            z = _sizes(bd)                        # EndEffectorError naming the body, never a raw OverflowError
+            T = self.body_frame(bd).copy()
+            T[:3, 3] *= 1e-3
+            s = bd["shape"]
+            if s == "box":
+                hx, hy, hz = (v * 0.5e-3 for v in z)
+                loc = np.array([[sx * hx, sy * hy, sz * hz]
+                                for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz in (-1.0, 1.0)])
+            elif s == "cylinder":
+                r, hl = z[0] * 0.5e-3, z[1] * 0.5e-3
+                ring = np.c_[r * ca, r * sa]
+                loc = np.vstack([np.c_[ring, np.full(len(angles), z0)] for z0 in (-hl, hl)])
+            elif s == "sphere":
+                r = z[0] * 0.5e-3
+                loc = np.array([[r, 0, 0], [-r, 0, 0], [0, r, 0], [0, -r, 0], [0, 0, r], [0, 0, -r]], float)
+            else:
+                V, _ = _checked_mesh(self.mesh_path(bd["file"]), z[0], "body {}".format(bd.get("name", "?")))
+                lo, hi = V.min(0) * 1e-3, V.max(0) * 1e-3
+                loc = np.array([[x0, y0, z0] for x0 in (lo[0], hi[0]) for y0 in (lo[1], hi[1]) for z0 in (lo[2], hi[2])])
+            pts.extend((loc @ T[:3, :3].T + T[:3, 3]).tolist())
+        return np.asarray(pts, dtype=float)
+
     def wire_diameter(self, tool_diameter_mm: float = 0.0) -> Tuple[float, str]:
         """(diameter used for the wire body, why): the mounted wire tool's, else the file's, else the centre line."""
         if tool_diameter_mm and tool_diameter_mm > 0:
@@ -195,22 +410,33 @@ class EndEffector:
         return self.mount() @ frame(b["origin"])
 
     def body_volume(self, b) -> Tuple[float, np.ndarray]:
-        """(volume mm3, centroid in the flange frame mm)."""
+        """(volume mm3, centroid in the flange frame mm). Sizes that are not finite sizes above 0, or a volume or
+        centroid that overflows a float, or a mesh whose volume is not finite and above 0: EndEffectorError naming the
+        body (never a raw OverflowError)."""
+        z = _sizes(b)
         T = self.body_frame(b)
         s = b["shape"]
-        if s == "box":
-            v = float(np.prod(b["size"]))
-            c = np.zeros(3)
-        elif s == "cylinder":
-            v = math.pi / 4 * b["diameter"] ** 2 * b["length"]
-            c = np.zeros(3)
-        elif s == "sphere":
-            v = math.pi / 6 * b["diameter"] ** 3
-            c = np.zeros(3)
-        else:
-            V, F = read_mesh(self.mesh_path(b["file"]), b.get("scale", 1.0))
-            v, c = mesh_volume(V, F)
-        return v, (T @ np.r_[c, 1.0])[:3]
+        nm = b.get("name", "?")
+        with np.errstate(over="ignore", invalid="ignore"):
+            if s == "box":
+                v = z[0] * z[1] * z[2]
+                c = np.zeros(3)
+            elif s == "cylinder":
+                v = math.pi / 4 * z[0] * z[0] * z[1]
+                c = np.zeros(3)
+            elif s == "sphere":
+                v = math.pi / 6 * z[0] * z[0] * z[0]
+                c = np.zeros(3)
+            else:
+                V, F = _checked_mesh(self.mesh_path(b["file"]), z[0], "body {}".format(nm))
+                v, c = mesh_volume(V, F)
+                if not (math.isfinite(v) and v > 0.0):
+                    raise EndEffectorError("body {}: the mesh volume {!r} mm3 is not a finite volume above 0".format(
+                        nm, v))
+            c = (T @ np.r_[c, 1.0])[:3]
+        if not (math.isfinite(v) and bool(np.all(np.isfinite(c)))):
+            raise EndEffectorError("body {}: its volume or centroid overflows a float".format(nm))
+        return v, c
 
     def mass_properties(self) -> Dict[str, object]:
         """{"mass": kg or None, "cog": mm (flange frame) or None, "case", "text"}. Never invented:
@@ -219,33 +445,92 @@ class EndEffector:
         density    every body has a density (its own or mass.density_kg_m3): mass = volume x density
         stated     mass.total_kg and mass.cog_mm
         volume     mass.total_kg only: spread over the bodies by volume (uniform density, said so in the text)
-        unknown    none of these: mass None (the post asks, ruling D10)"""
+        unknown    none of these: mass None (the post asks, ruling D10)
+        A mass or density counts only as a finite number above 0. A stated mass datum that is present but not a value
+        (a negative, NaN, inf, a bool, a text, 10**400; a cog_mm that is not three finite numbers; an inertia that is
+        not an inertia tensor) makes ALL the stated mass data not filled: the case is "unknown", the text says why, and
+        no other case is used in its place (wiresaw fixes 8, finding 1: a bad inertia fell back to the volume case and
+        passed an overloaded bow). None and 0 are "not entered" (ruling D10) and only those let the next case run."""
         bodies = self.data["bodies"]
-        m = self.data.get("mass") or {}
-        vols = [self.body_volume(b) for b in bodies]
-        if all(b.get("mass_kg") for b in bodies):
+        m = self.data.get("mass")
+        if m is not None and not isinstance(m, dict):
+            # a "mass" that is no object raised a raw AttributeError (wiresaw fixes 9, finding 4)
+            bad = ["mass is not an object {{total_kg, cog_mm, density_kg_m3, inertia_kgm2, source}} ({})".format(
+                _show(m))]
+            m = {}
+        else:
+            m = m or {}
+            bad = []
+        bad += _stated_mass_problems(bodies, m)
+        if bad:
+            return {"mass": None, "cog": None, "inertia_kgm2": None, "case": "unknown",
+                    "text": "the stated mass data are not used: {}; the mass is not known, so the machine post is "
+                            "refused (SIMULATION ONLY for simulation): correct the end-effector file".format(
+                                "; ".join(bad))}
+        # a body size that is not a size, or volumes that overflow: unknown with the body and field named (a 1e200 mm
+        # diameter raised a raw OverflowError here: wiresaw fixes 10, coordinator)
+        try:
+            vols = [self.body_volume(b) for b in bodies]
+        except EndEffectorError as e:
+            return self._unknown("the body sizes cannot give the mass: {}".format(e))
+        if all(_filled(b.get("mass_kg")) for b in bodies):
             ms = [float(b["mass_kg"]) for b in bodies]
             return self._combine(ms, vols, "per-body", "from the stated mass of every body")
-        rho = m.get("density_kg_m3")
-        if all(b.get("density_kg_m3") or rho for b in bodies):
-            ms = [float(b.get("density_kg_m3") or rho) * v * 1e-9 for b, (v, _) in zip(bodies, vols)]
+        rho = m.get("density_kg_m3") if _filled(m.get("density_kg_m3")) else None
+        if all(_filled(b.get("density_kg_m3")) or rho for b in bodies):
+            ms = [float(b.get("density_kg_m3") if _filled(b.get("density_kg_m3")) else rho) * v * 1e-9
+                  for b, (v, _) in zip(bodies, vols)]
             return self._combine(ms, vols, "density", "volume x stated density per body")
-        if m.get("total_kg") and m.get("cog_mm") is not None:
-            return {"mass": float(m["total_kg"]), "cog": [float(x) for x in m["cog_mm"]], "case": "stated",
+        # every value left is valid or not entered (None or 0): _stated_mass_problems refused the rest above
+        J = None if m.get("inertia_kgm2") is None else _inertia3x3(m.get("inertia_kgm2"))[0]
+        if _filled(m.get("total_kg")) and m.get("cog_mm") is not None:
+            return {"mass": float(m["total_kg"]), "cog": _cog3(m["cog_mm"]), "inertia_kgm2": J,
+                    "case": "stated",
                     "text": "stated mass and centre of gravity ({})".format(m.get("source") or "no source given")}
-        if m.get("total_kg"):
+        if _filled(m.get("total_kg")):
             vt = sum(v for v, _ in vols)
+            if not (math.isfinite(vt) and vt > 0.0):
+                return self._unknown("the bodies' volume ({:g} mm3) cannot share the stated total mass".format(vt))
             ms = [float(m["total_kg"]) * v / vt for v, _ in vols]
-            return self._combine(ms, vols, "volume", "stated total mass spread by volume (uniform density assumed)")
-        return {"mass": None, "cog": None, "case": "unknown",
+            return self._combine(ms, vols, "volume", "stated total mass spread by volume (uniform density assumed)" +
+                                 ("; mass.inertia_kgm2 is about the stated centre of gravity, which is not entered: "
+                                  "not used" if J is not None else ""))
+        return {"mass": None, "cog": None, "inertia_kgm2": None, "case": "unknown",
                 "text": "mass not stated: the program asks for it before posting (allow_unknown_payload)"}
 
     @staticmethod
-    def _combine(ms, vols, case, text):
-        M = sum(ms)
-        cog = sum(mi * c for mi, (_, c) in zip(ms, vols)) / M if M > 0 else None
-        return {"mass": float(M), "cog": None if cog is None else [float(x) for x in cog], "case": case,
-                "text": text}
+    def _unknown(why: str) -> Dict[str, object]:
+        return {"mass": None, "cog": None, "inertia_kgm2": None, "case": "unknown",
+                "text": "{}: the mass is not known, so the machine post is refused (SIMULATION ONLY for "
+                        "simulation): correct the end-effector file".format(why)}
+
+    @classmethod
+    def _combine(cls, ms, vols, case, text):
+        # finite stated values can overflow the sum or the moments (two bodies of 1e308 kg gave mass inf and CoG NaN,
+        # case per-body): not a load, case unknown (wiresaw fixes 9, finding 2)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            M = float(sum(ms))
+            cog = sum(mi * c for mi, (_, c) in zip(ms, vols)) / M if M > 0 else None
+        if not (math.isfinite(M) and M > 0.0 and cog is not None and bool(np.all(np.isfinite(cog)))):
+            return cls._unknown("the {} mass ({}) gives mass {:g} kg and a centre of gravity that is not finite: it "
+                                "overflows a float".format(case, text, M))
+        return {"mass": M, "cog": [float(x) for x in cog], "inertia_kgm2": None, "case": case, "text": text}
+
+    def wire_load(self, tool: str) -> Optional[Dict[str, object]]:
+        """Station.wire_load dict for wire tool `tool` from mass_properties of a wire_saw, every valid case (per-body,
+        density, stated, volume; a per-body 105 kg bow was posted as not known: wiresaw fixes 11), else None."""
+        if self.kind != "wire_saw":
+            raise EndEffectorError("{} is a {}, not a wire_saw".format(self.id, self.kind))
+        mp = self.mass_properties()
+        if mp["mass"] is None or mp["cog"] is None or mp["case"] == "unknown":
+            return None
+        src = (self.data.get("mass") or {}).get("source") if isinstance(self.data.get("mass"), dict) else None
+        out: Dict[str, object] = {"tool": str(tool), "mass_kg": mp["mass"], "cog_mm": mp["cog"],
+                                  "note": "end-effector file {}: {} ({})".format(self.id, src or "stated",
+                                                                                mp["case"])}
+        if mp.get("inertia_kgm2") is not None:
+            out["inertia_kgm2"] = mp["inertia_kgm2"]
+        return out
 
     # ------------------------------------------------------------------ studio spindle model
     def to_spindle(self):
@@ -354,19 +639,25 @@ class EndEffector:
         from tesseract_robotics.tesseract_geometry import Box, Cylinder, Sphere, createConvexMeshFromPath
         from tesseract_robotics.tesseract_scene_graph import Collision, Visual
         from lithocam.robot import _iso
+        z = _sizes(b)                             # EndEffectorError naming the body, never a raw OverflowError
         T = self.body_frame(b).copy()
         T[:3, 3] /= 1000.0
         s = b["shape"]
         if s == "box":
-            gs = [Box(*[float(v) / 1000 for v in b["size"]])]
+            gs = [Box(*[v / 1000 for v in z])]
         elif s == "cylinder":
-            gs = [Cylinder(float(b["diameter"]) / 2000, float(b["length"]) / 1000)]
+            gs = [Cylinder(z[0] / 2000, z[1] / 1000)]
         elif s == "sphere":
-            gs = [Sphere(float(b["diameter"]) / 2000)]
+            gs = [Sphere(z[0] / 2000)]
         else:
-            sc = float(b.get("scale", 1.0)) / 1000
-            ms = createConvexMeshFromPath(str(self.mesh_path(b["file"])), np.array([sc, sc, sc]))
+            sc = z[0] / 1000
+            p = self.mesh_path(b["file"])
+            if not p.is_file():                       # Tesseract would attach an empty body: refused
+                raise EndEffectorMeshMissing(p, b.get("name", "?"))
+            ms = createConvexMeshFromPath(str(p), np.array([sc, sc, sc]))
             gs = [ms[i] for i in range(len(ms))]
+            if not gs:
+                raise EndEffectorMeshMissing(p, b.get("name", "?"), "holds no mesh")
         out = []
         for g in gs:
             c, v = Collision(), Visual()
@@ -408,7 +699,7 @@ def _point_in_body(ee: EndEffector, b, p) -> bool:
         return bool(math.hypot(q[0], q[1]) < b["diameter"] / 2 - eps and abs(q[2]) < b["length"] / 2 - eps)
     if s == "sphere":
         return bool(np.linalg.norm(q) < b["diameter"] / 2 - eps)
-    V, _ = read_mesh(ee.mesh_path(b["file"]), b.get("scale", 1.0))
+    V, _ = _checked_mesh(ee.mesh_path(b["file"]), float(b.get("scale", 1.0)), "body {}".format(b.get("name", "?")))
     return bool(np.all(q > V.min(0) + eps) and np.all(q < V.max(0) - eps))
 
 
@@ -447,6 +738,10 @@ def validate(ee: EndEffector, robot: Optional[str] = None, cell_io: Optional[dic
         if miss:
             rep.errors.append("body {}: {} needs {}".format(nm, s, ", ".join(miss)))
             continue
+        bad_size = body_size_problems(b)          # NaN, inf, 10**400 or an overflowing volume (wiresaw fixes 10)
+        if bad_size:
+            rep.errors += bad_size
+            continue
         if s == "box" and min(b["size"]) <= 0 or s in ("cylinder", "sphere") and b["diameter"] <= 0 or \
                 s == "cylinder" and b["length"] <= 0:
             rep.errors.append("body {}: sizes must be > 0".format(nm))
@@ -455,12 +750,27 @@ def validate(ee: EndEffector, robot: Optional[str] = None, cell_io: Optional[dic
             if not p.is_file():
                 rep.errors.append("body {}: mesh file {} not found".format(nm, p))
                 continue
-            V, F = read_mesh(p, b.get("scale", 1.0))
+            try:
+                V, F = _checked_mesh(p, float(b.get("scale", 1.0)), "body {}".format(nm))
+            except EndEffectorError as e:
+                rep.errors.append(str(e))
+                continue
             ok, why = mesh_closed(F)
+            vol = mesh_volume(V, F)[0]
             if not ok:
                 rep.errors.append("body {}: mesh is not closed: {}".format(nm, why))
-            elif mesh_volume(V, F)[0] <= 0:
-                rep.errors.append("body {}: mesh has no volume".format(nm))
+            elif not (math.isfinite(vol) and vol > 0):          # NaN or inf passed "<= 0" (wiresaw fixes 11)
+                rep.errors.append("body {}: mesh has no finite volume above 0 ({!r} mm3)".format(nm, vol))
+    # the mount and TCP origins: finite and bounded (10**400 raised a raw OverflowError: wiresaw fixes 11)
+    rep.errors += origin_problems((d.get("mount") or {}).get("origin"), "mount")
+    for t in d.get("tcp") or []:
+        rep.errors += origin_problems(t.get("origin") if isinstance(t, dict) else t, "TCP {}".format(
+            t.get("name", "?") if isinstance(t, dict) else "?"))
+    J = (d.get("mass") or {}).get("inertia_kgm2") if isinstance(d.get("mass"), dict) else None
+    if J is not None and _inertia3x3(J)[1]:
+        rep.errors.append("mass.inertia_kgm2 must be a symmetric positive semi-definite 3x3 matrix of finite "
+                          "numbers in kg m2 about the centre of gravity ({})".format(_inertia3x3(J)[1]))
+        return rep
     if rep.errors:
         return rep                       # the rules below need every body complete
     tcps = [t["name"] for t in d["tcp"]]
@@ -481,6 +791,14 @@ def validate(ee: EndEffector, robot: Optional[str] = None, cell_io: Optional[dic
         _validate_wire(ee, rep)
     elif "wire" in d:
         rep.errors.append("'wire' section on a {}: only a wire saw has a wire".format(ee.kind))
+    J = (d.get("mass") or {}).get("inertia_kgm2") if isinstance(d.get("mass"), dict) else None
+    if J is not None:
+        A = np.asarray(J, float)
+        sc = max(1e-12, float(np.max(np.abs(A)))) if np.all(np.isfinite(A)) else 0.0
+        if not np.all(np.isfinite(A)) or not np.allclose(A, A.T, rtol=0.0, atol=1e-9 * sc) or \
+                float(np.min(np.linalg.eigvalsh(A))) < -1e-9 * sc:
+            rep.errors.append("mass.inertia_kgm2 must be a symmetric positive semi-definite 3x3 matrix of finite "
+                              "numbers in kg m2 about the centre of gravity")
     mp = ee.mass_properties()
     if mp["mass"] is None:
         rep.warnings.append("mass and centre of gravity not stated: {}".format(mp["text"]))

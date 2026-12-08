@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from cable_example import EXAMPLE_CABLE, example_cable  # noqa: E402,F401
+from cable_example import EXAMPLE_CABLE, FIXTURE_NOTE, example_cable  # noqa: E402,F401
 
 from lithocam.printing import buildability, geom, materials, trimming
 from needs_core import needs_core  # noqa: E402
@@ -92,12 +92,13 @@ def test_window_scan_with_numpy_ages_reports_the_validity_limit():
 
 # ---------------------------------------------------------------- studio
 def _print_and_trim(tmp_path, **trim):
-    from lithocam.studio import api
+    from lithocam.studio import api, spindles
     stl = tmp_path / "c.stl"
     geom.write_stl(stl, geom.cylinder_mesh(100 + 27.5, 80, 32))
     s = api.Session("ur10e")
     example_cable(s, wide=True)   # EXAMPLE: the plan turns the wrist past 270 deg (tests/cable_example.py)
-    s.station.spindle = "ur10e_concrete_nozzle"
+    # Enter the extruder sizes as a TEST fixture (cell setup rule 8456b61: EXAMPLE presets block machine posts)
+    s.station.spindle = dict(spindles.to_dict(spindles.preset("ur10e_concrete_nozzle")), source=FIXTURE_NOTE)
     s.station.cell_io = str(Path(__file__).resolve().parents[2] / "examples" / "data" / "print_ur10e_concrete_io.json")
     s.set_work_frame([0.55, 0.0, -0.35])
     s.load_part(str(stl))
@@ -136,3 +137,41 @@ def test_trim_step_needs_a_print_before_it(tmp_path):
     s.program("P").add("print_trim", tool="wire", cure_min=5.0)
     r = s.simulate("P")
     assert any("needs a print step before it" in e for e in r.errors)
+
+
+def test_post_validator_exempts_nozzle_and_wire_trim_only_on_nozzle_station_without_spindle():
+    """Task 108 (S3): round 7 post_validator.covered returned True for every tool outside the milling library, so
+    printing nozzles and trim_wire accumulated >180 deg of wrist oscillation as non-cutting moves. Only the station's
+    non-rotating nozzle and trim_wire on a nozzle station with no milling spindle running are uncovered; unknown tools,
+    trim_ball, a running spindle, or a milling station stay covered and refused."""
+    from lithocam import post
+    from lithocam.studio import post_validator as PV, program, spindles
+
+    robot = program.load_robot("ur10e")
+    st_noz = example_cable(program.Station(robot="ur10e"), wide=True)
+    st_noz.spindle = dict(spindles.to_dict(spindles.preset("ur10e_concrete_nozzle")), source=FIXTURE_NOTE)
+    st_mill = example_cable(program.Station(robot="ur10e"), wide=True)
+    tcp = np.eye(4).tolist()
+    q0 = np.radians([20.0, -90.0, 90.0, -90.0, -90.0, 0.0])  # away from the UR10e unwind pose (J1 = 0)
+    # 210 deg cumulative wrist oscillation in 30 deg steps (inside wide cable window, over 180 deg non-cutting run)
+    mv = [post.Rec("movej", {"q": q0.tolist()})]
+    for k in range(1, 8):
+        qk = q0.copy()
+        qk[5] += math.radians(30.0 if k % 2 else 0.0)
+        mv.append(post.Rec("movej", {"q": qk.tolist()}))
+
+    # Nozzle and trim_wire on nozzle station without spindle: pass
+    for tid in ("ur10e_concrete_nozzle", "extruder", "trim_wire"):
+        recs = [post.Rec("tool", {"id": tid, "tcp": tcp, "upright": False})] + mv
+        assert PV.validate(st_noz, recs, robot=robot, require_swept=False) is None, tid
+    # Unknown tool, trim_ball, running spindle on nozzle station, or nozzle/trim_wire on milling station: all refused
+    for st, head in (
+        (st_noz, [post.Rec("tool", {"id": "NOT_IN_LIBRARY", "tcp": tcp, "upright": False})]),
+        (st_noz, [post.Rec("tool", {"id": "trim_ball", "tcp": tcp, "upright": True})]),
+        (st_noz, [post.Rec("tool", {"id": "trim_wire", "tcp": tcp, "upright": False}),
+                  post.Rec("spindle", {"rpm": 9000, "on": True})]),
+        (st_mill, [post.Rec("tool", {"id": "ur10e_concrete_nozzle", "tcp": tcp, "upright": False})]),
+        (st_mill, [post.Rec("tool", {"id": "trim_wire", "tcp": tcp, "upright": False})]),
+    ):
+        why = PV.validate(st, head + mv, robot=robot, require_swept=False)
+        assert why is not None and "unwind" in why[0] or (why is not None and "wrist" in why[0]), (head, why)

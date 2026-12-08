@@ -57,11 +57,21 @@ def _kind_name(tool) -> str:
     return str(getattr(k, "name", k))
 
 
-def wire_bow_geometry(robot_name: str, robot=None) -> Tuple[float, float, str]:
+def wire_bow_geometry(robot_name: str, robot=None, end_effector: str = "") -> Tuple[float, float, str]:
     """(half span mm, bow depth mm, source text) of the cell's diamond-wire bow saw.
 
-    The half span is read from cells/make_cells.py WIRE_TOOLS (pulley centres at x = -half and +half); when that
-    file is not shipped, from the pulley visuals of the robot URDF. The depth is studio.program.WIRE_BOW."""
+    When `end_effector` names a wire_saw end-effector file, its wire guides give the span and depth; otherwise the
+    half span is read from cells/make_cells.py WIRE_TOOLS (or the URDF pulley visuals) and the depth from
+    studio.program.WIRE_BOW."""
+    if end_effector:
+        from .. import endeffector as _ee
+        ee = _ee.load(end_effector)
+        if ee.kind == "wire_saw":
+            a, b = ee.wire_line()
+            half = 0.5 * float(np.linalg.norm(b - a))
+            mid = 0.5 * (a + b)
+            return half, float(mid[2]), "end-effector {}: span {:.1f} mm, wire mid ({:.1f}, {:.1f}, {:.1f}) mm".format(
+                ee.id, 2.0 * half, float(mid[0]), float(mid[1]), float(mid[2]))
     depth = program.WIRE_BOW.get(robot_name)
     if depth is None:
         raise ValueError("no wire bow depth for robot '{}' (studio.program.WIRE_BOW)".format(robot_name))
@@ -84,7 +94,7 @@ def wire_bow_geometry(robot_name: str, robot=None) -> Tuple[float, float, str]:
     raise ValueError("no wire bow span for robot '{}' (cells/make_cells.py WIRE_TOOLS)".format(robot_name))
 
 
-def tool_model(tool, robot_name: str = "", robot=None) -> Dict[str, object]:
+def tool_model(tool, robot_name: str = "", robot=None, end_effector: str = "") -> Dict[str, object]:
     """Cutting model of a library tool for the SDF stock (mm). Raises ValueError for tools without one."""
     from .core import lc
     K = lc.ToolKind
@@ -108,8 +118,15 @@ def tool_model(tool, robot_name: str = "", robot=None) -> Dict[str, object]:
     if tool.kind in (K.DiamondWire, K.MultiWireSaw):
         if D <= 0:
             raise ValueError("{}: diamond wire without a diameter".format(tool.id))
-        half, depth, src = wire_bow_geometry(robot_name, robot)
-        return {"kind": WIRE, "r": D / 2, "half": half, "depth": depth, "D": D, "bow_source": src}
+        half, depth, src = wire_bow_geometry(robot_name, robot, end_effector)
+        out = {"kind": WIRE, "r": D / 2, "half": half, "depth": depth, "D": D, "bow_source": src}
+        if end_effector:
+            from .. import endeffector as _ee
+            ee = _ee.load(end_effector)
+            if ee.kind == "wire_saw":
+                a, b = ee.wire_line()
+                out["guide_a"], out["guide_b"] = a.tolist(), b.tolist()
+        return out
     if tool.kind in (K.TaperedBallMill, K.Engraver):     # a round cone (lithocam.statue.cone_model)
         from ..statue import cone_model
         return cone_model(tool, length)
@@ -150,6 +167,9 @@ def cut_step(stock: SdfStock, model: Dict[str, object], P0: np.ndarray, P1: np.n
 
 def wire_ends(model, P: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Ends of the cutting wire (between the pulleys) for a tool0 pose P (mm)."""
+    if "guide_a" in model and "guide_b" in model:
+        ga, gb = np.asarray(model["guide_a"], dtype=float), np.asarray(model["guide_b"], dtype=float)
+        return P[:3, :3] @ ga + P[:3, 3], P[:3, :3] @ gb + P[:3, 3]
     h, d = model["half"], model["depth"]
     return P[:3, :3] @ np.array([-h, 0.0, d]) + P[:3, 3], P[:3, :3] @ np.array([h, 0.0, d]) + P[:3, 3]
 
@@ -280,7 +300,7 @@ def simulate_stock(station: program.Station, robot, expansion: program.Expansion
                 try:
                     if t is None:
                         raise ValueError("tool '{}' is not in the library".format(seg.tool))
-                    models[seg.tool] = tool_model(t, station.robot, robot)
+                    models[seg.tool] = tool_model(t, station.robot, robot, getattr(station, "end_effector", ""))
                     if models[seg.tool]["kind"] == WIRE:
                         msgs.append("wire bow: " + models[seg.tool]["bow_source"])
                 except ValueError as e:

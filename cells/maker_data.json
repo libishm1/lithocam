@@ -347,6 +347,167 @@
      "velocity": 3.665191
     }
    ]
+  },
+  "ur20": {
+   "status": "verified in part",
+   "variant": "UR20 (Universal Robots; data sheet: Generation 7 UR Series, PolyScope X; URSim check: e-Series 5.26)",
+   "documents": [
+    {
+     "title": "UR20-1750 Generation 7 UR Series Technical Data Sheet",
+     "number": "none printed",
+     "revision": "Updated November 2026",
+     "date": "2026-11 (read 2026-12-07)",
+     "page": "page 1, 'Robot Arm Specification' and 'Motion' (Axis movement: Working range, Maximum speed); page 2, 'Dimensions and reach'",
+     "url": "https://www.universal-robots.com/manuals/EN/DataSheets/UR20-1750_techsheet_pdf_online/UR20-1750_techsheet_en.pdf",
+     "host": "Universal Robots"
+    },
+    {
+     "title": "Universal_Robots_ROS2_Description config/ur20/joint_limits.yaml and default_kinematics.yaml",
+     "number": "none",
+     "revision": "commit 0eb1a861f7772fceb38510d90fa2f98ec668070c",
+     "date": "2026-11-03",
+     "page": "joint_limits.yaml lines 15-77 (positions, velocities); default_kinematics.yaml lines 2-43",
+     "url": "https://github.com/UniversalRobots/Universal_Robots_ROS2_Description",
+     "host": "Universal Robots"
+    },
+    {
+     "title": "Universal Robots e-Series, User Manual, UR20 (named by the upstream joint_limits.yaml lines 5-6; not read for lithocam)",
+     "number": "706-276-00",
+     "revision": "Version 5.14",
+     "date": "not recorded",
+     "page": "not read",
+     "url": "https://s3-eu-west-1.amazonaws.com/ur-support-site/203281/706-276-00_UR20_User_Manual_en_Global.pdf",
+     "host": "Universal Robots"
+    }
+   ],
+   "notes": [
+    "speeds 120, 120, 150, 210, 210, 210 deg/s: upstream config/ur20/joint_limits.yaml, equal to the data sheet's maximum speeds",
+    "ranges +-360 deg except the elbow +-180 deg: upstream's planning limit (half the joint's range); the data sheet gives +-360 deg for the elbow too. Verify the ranges and speeds on the controller",
+    "payload 20 kg (25 kg with the manual's boundary conditions), reach 1750 mm, weight 64 kg without cable: the data sheet page 1"
+   ],
+   "cable_options": [
+    "not stated in the data sheet: the arm is cabled inside; a tool cable outside the arm needs its own allowance"
+   ],
+   "date_checked": "2026-11-24",
+   "joint_limits": [
+    {
+     "name": "shoulder_pan_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 2.094395
+    },
+    {
+     "name": "shoulder_lift_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 2.094395
+    },
+    {
+     "name": "elbow_joint",
+     "lower": -3.141593,
+     "upper": 3.141593,
+     "velocity": 2.617994
+    },
+    {
+     "name": "wrist_1_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 3.665191
+    },
+    {
+     "name": "wrist_2_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 3.665191
+    },
+    {
+     "name": "wrist_3_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 3.665191
+    }
+   ]
+  },
+  "ur30": {
+   "status": "verified in part",
+   "variant": "UR30 (Universal Robots; data sheet: Generation 7 UR Series, PolyScope X; URSim check: e-Series 5.26)",
+   "documents": [
+    {
+     "title": "UR30-1300 Generation 7 UR Series Technical Data Sheet",
+     "number": "none printed",
+     "revision": "Updated November 2026",
+     "date": "2026-11 (read 2026-12-07)",
+     "page": "page 1, 'Robot Arm Specification' and 'Motion' (Axis movement: Working range, Maximum speed); page 2, 'Dimensions and reach'",
+     "url": "https://www.universal-robots.com/manuals/EN/DataSheets/UR30-1300_techsheet_pdf_online/UR30-1300_techsheet_en.pdf",
+     "host": "Universal Robots"
+    },
+    {
+     "title": "Universal_Robots_ROS2_Description config/ur30/joint_limits.yaml and default_kinematics.yaml",
+     "number": "none",
+     "revision": "commit 0eb1a861f7772fceb38510d90fa2f98ec668070c",
+     "date": "2026-11-03",
+     "page": "joint_limits.yaml lines 15-77 (positions, velocities); default_kinematics.yaml lines 2-43",
+     "url": "https://github.com/UniversalRobots/Universal_Robots_ROS2_Description",
+     "host": "Universal Robots"
+    },
+    {
+     "title": "Universal Robots e-Series, User Manual, UR20 (named by the upstream joint_limits.yaml lines 5-6; not read for lithocam)",
+     "number": "706-276-00",
+     "revision": "Version 5.14",
+     "date": "not recorded",
+     "page": "not read",
+     "url": "https://s3-eu-west-1.amazonaws.com/ur-support-site/203281/706-276-00_UR20_User_Manual_en_Global.pdf",
+     "host": "Universal Robots"
+    }
+   ],
+   "notes": [
+    "speeds 120, 120, 150, 210, 210, 210 deg/s: upstream config/ur30/joint_limits.yaml, equal to the data sheet's maximum speeds",
+    "ranges +-360 deg except the elbow +-180 deg: upstream's planning limit (half the joint's range); the data sheet gives +-360 deg for the elbow too. Verify the ranges and speeds on the controller",
+    "payload 30 kg (35 kg with the manual's boundary conditions), reach 1300 mm, weight 63.5 kg without cable: the data sheet page 1",
+    "the upstream UR30 joint_limits.yaml names the UR20 manual as its source"
+   ],
+   "cable_options": [
+    "not stated in the data sheet: the arm is cabled inside; a tool cable outside the arm needs its own allowance"
+   ],
+   "date_checked": "2026-11-24",
+   "joint_limits": [
+    {
+     "name": "shoulder_pan_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 2.094395
+    },
+    {
+     "name": "shoulder_lift_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 2.094395
+    },
+    {
+     "name": "elbow_joint",
+     "lower": -3.141593,
+     "upper": 3.141593,
+     "velocity": 2.617994
+    },
+    {
+     "name": "wrist_1_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 3.665191
+    },
+    {
+     "name": "wrist_2_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 3.665191
+    },
+    {
+     "name": "wrist_3_joint",
+     "lower": -6.283185,
+     "upper": 6.283185,
+     "velocity": 3.665191
+    }
+   ]
   }
  }
 }

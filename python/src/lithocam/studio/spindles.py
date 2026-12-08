@@ -355,13 +355,13 @@ PRESETS: Dict[str, Spindle] = {
                       nose_length=28, collet="ER20", max_collet_mm=13.0, max_rpm=12000, power_w=1250,
                       control="URCap program node (speed, start/stop); ISO 9409-1-50-4-M6 flange; 230 VAC drive",
                       source="UR marketplace listing CM-PDS (power, speed, ER20 2-13 mm, flange); body size "
-                             "estimated"),
+                             "estimated (EXAMPLE sizes: the sources give no dimensions)"),
     "hx3c": Spindle("hx3c", "Hiteco Robotech HX 3C, HSK63F (robot electrospindle)",
                     plate_thickness=30, plate_diameter=220, body_diameter=160, body_length=360, nose_diameter=63,
                     nose_length=60, collet="HSK63F", max_collet_mm=25.0, max_rpm=24000, power_w=20000, mass_kg=25.0,
                     control="VFD and EtherCAT; automatic pneumatic tool change; sensors S1/S2/S3",
                     source="EtherCAT product listing Hiteco HX 3C (20 kW S1, 24,000 rpm, HSK63F, 25 kg, liquid "
-                           "cooled); body size estimated"),
+                           "cooled); body size estimated (EXAMPLE sizes: the sources give no dimensions)"),
     "ur10e_example":Spindle("ur10e_example", "Light electrospindle, ER11 (example size, UR10e)",
                              plate_thickness=12, plate_diameter=80, body_diameter=62, body_length=170,
                              nose_diameter=22, nose_length=20, collet="ER11", max_collet_mm=7.0,
@@ -462,7 +462,9 @@ def from_dict(d: Dict) -> Spindle:
     d["axis_offset"] = tuple(d.get("axis_offset", (0.0, 0.0)))
     if d.get("tcp_flange") is not None:
         d["tcp_flange"] = tuple(d["tcp_flange"])
-    if d.get("cog_mm") is not None:
+    if isinstance(d.get("cog_mm"), (list, tuple)):
+        # anything else is kept as written (123 raised a raw TypeError at reload: wiresaw fixes 9, finding 4); the
+        # load data then refuse it with the reason (studio.cog.tool_payload: the payload is not known, ruling D10)
         d["cog_mm"] = tuple(d["cog_mm"])
     if d.get("body_cylinders") is not None:
         d["body_cylinders"] = [(str(n), float(dd), float(ln), tuple(f)) for n, dd, ln, f in d["body_cylinders"]]

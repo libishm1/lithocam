@@ -43,6 +43,7 @@ VERIFY_RAD = 1e-8        # and rotation (rad, Frobenius norm of the rotation dif
 STRUCT_TOL = 1e-9        # class test: parallel axes (|cross|) and intersecting axes (m)
 ACOS_TOL = 1e-9          # an acos argument up to 1 + this is taken as 1 (a pose at the edge of reach)
 SINGULAR = 1e-7          # projected length below which a subproblem has a free angle (a singularity)
+WRAP_TIE_RAD = 1e-3      # two winds of a joint this close to equally far from the reference: the one nearer zero
 
 
 def wrist_sum_bad(W, ws) -> np.ndarray:
@@ -362,6 +363,12 @@ class AnalyticIK:
         limits. Returns (Q, inside)."""
         lo, hi = self.lower - 1e-9, self.upper + 1e-9
         W = Q + 2 * math.pi * np.round((ref - Q) / (2 * math.pi))
+        # a joint half a turn from ref either way (within WRAP_TIE_RAD) takes the wind nearer zero, the neutral of
+        # the cable allowance (owner 2026-12-05, plan C.1: windup is spent slowly); before, the rounding of ref
+        # decided, e.g. HOME's axis 5 of -1.5708 rad sent a tool-down pose to -270 deg instead of +90
+        other = np.where(W > ref, W - 2 * math.pi, W + 2 * math.pi)
+        tie = np.abs(np.abs(W - ref) - np.abs(other - ref)) <= WRAP_TIE_RAD
+        W = np.where(tie & (np.abs(other) < np.abs(W)), other, W)
         for _ in range(2):
             W = np.where(W > hi, W - 2 * math.pi, W)
             W = np.where(W < lo, W + 2 * math.pi, W)
@@ -583,22 +590,50 @@ class PoseBank:
         self._load(k)
         return self.T[k - self._k0, c]
 
-    def solve(self, k, c, q) -> Tuple[np.ndarray, bool]:
+    def solve(self, k, c, q, code: Optional[int] = None) -> Tuple[np.ndarray, bool]:
+        """`code`: keep to that branch code (0..7, the arm and wrist configuration; round 7: the nearest branch of
+        another configuration hid a same-configuration solution the caller would have taken). None: any branch."""
         self._load(k)
         i = k - self._k0
         q = np.asarray(q, dtype=float)
         Qk, okk = self.Q[i, c], self.ok[i, c]
+        if code is not None and int(code) >= 0:
+            okk = okk & (np.arange(len(okk)) == int(code))
         lo, hi = self.ik.lower - 1e-9, self.ik.upper + 1e-9
         W = Qk + 2 * math.pi * np.round((q - Qk) / (2 * math.pi))
         W = np.where(W > hi, W - 2 * math.pi, W)
         W = np.where(W < lo, W + 2 * math.pi, W)
-        good = okk & np.all((W >= lo) & (W <= hi), axis=1)
+        ws = getattr(self.ik, "wrist_sum", None)
+        per = 1
+        if W.shape[1] == 6:
+            # every wind of axes 4 and 6 inside their limits (round 6: one turn each way; round 7: every whole turn
+            # the range holds, a multi-turn axis 6 included), so a branch whose nearest wind breaks the combined limit
+            # on axis 4 + axis 6 (wrist_sum) is taken on a wind that keeps it
+            def turns(j):
+                n_ = int(math.ceil(float(hi[j] - lo[j]) / (2 * math.pi))) + 1
+                return np.arange(-n_, n_ + 1, dtype=float) * 2 * math.pi
+            t4, t6 = turns(3), turns(5)
+            per = len(t4) * len(t6)
+            Wb = np.repeat(W, per, axis=0)
+            Wb[:, 3] += np.tile(np.repeat(t4, len(t6)), len(W))
+            Wb[:, 5] += np.tile(np.tile(t6, len(t4)), len(W))
+            okb = np.repeat(okk, per)
+            W = Wb
+        else:
+            okb = okk
+        good = okb & np.all((W >= lo) & (W <= hi), axis=1) & ~wrist_sum_bad(W, ws)
         if not good.any():
             return q, False                                 # no branch inside the limits: known at once
         j = int(np.argmin(np.where(good, np.sum((W - q) ** 2, axis=1), np.inf)))
-        if self.ik._singular_row(Qk[j]):                       # the free wrist angle from q, as solve_pose does
+        jb = j // per
+        if self.ik._singular_row(Qk[jb]):                      # the free wrist angle from q, as solve_pose does
             q1, f1 = self.ik.nearest((self.T[i, c] @ self.off_inv)[None], q[None])
-            if f1[0]:
+            same = True
+            if f1[0] and code is not None and int(code) >= 0:
+                # round 8: the free-angle solution only in the configuration asked for, else the branch's own
+                from .posture import classify_code
+                same = int(classify_code(self.robot, np.asarray(q1[0], float)[None])[0]) == int(code)
+            if f1[0] and same and not bool(wrist_sum_bad(q1[0][None], ws)[0]):
                 return q1[0], True
         return W[j], True
 

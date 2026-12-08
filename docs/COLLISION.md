@@ -156,8 +156,10 @@ pieces (reliefs, statues in `collision_part` mode `pieces`); a raw triangle-mesh
 ## 4. Fewer checks
 
 - Pose cache (one check per pose geometry). Revolute joints repeat every 2 pi; the ladder keeps up to two winds per
-  IK branch, and a lazy re-solve often lands on the other wind. Answers are cached per scene by the pose wrapped to
-  [-pi, pi) (rounded to 1e-12 rad). The tool stack does not depend on the IK branch, but the arm does, so a whole
+  IK branch, and a lazy re-solve often lands on the other wind. Answers are cached per scene by the pose with each
+  turning joint (revolute, continuous) wrapped to [-pi, pi) and every other joint (a slide, in metres) at its own value,
+  rounded to 1e-12 (collfield.pose_key; before 2026-12-05 a slide was wrapped too, so slide poses 2 pi m apart shared
+  one answer). The tool stack does not depend on the IK branch, but the arm does, so a whole
   pose answer can only be shared between winds; the tool stack's own field proof is a few microseconds and is not
   cached separately.
 - Batch (`Cell.in_collision_many`, `CellBackend.in_collision_many`): one C++ call proves the part pair for an array
@@ -171,7 +173,29 @@ pieces (reliefs, statues in `collision_part` mode `pieces`); a raw triangle-mesh
   point from joint j's axis in every configuration (sum of the joint-origin offsets down the chain plus the body
   cover's reach), so no point moved farther than that sum (the joint-space bound of Schwarzer, Saha and Latombe
   2005), no pair distance dropped below the contact margin, and the pose is free without a check (Zaragoza Chichell
-  et al. 2024, Proposition 1, applied to whole bodies and joint steps). External axes: no certificates.
+  et al. 2024, Proposition 1, applied to whole bodies and joint steps).
+- Certificates with body clearances and external axes (2026-12-05). Per-pair margins: the certificate manager
+  reports each pair with a gap up to its contact margin M (max(m, gap), `Cell.margin_data`) plus 20 mm, and the
+  pair slack is s = min over the reported pairs of d - M (20 mm - m for a pair not reported). A certificate needs
+  s > 1 mm and the part proof; the part's capsules carry each link's gap, so c_p - m keeps the part pairs' gaps.
+  External axes (a turntable driven as E1, each axis of a positioner, a slide): Rx_k bounds the move of any body
+  point that hangs on axis k per unit of the axis. A body joined to the axis's child frame by fixed joints only is
+  taken at its exact radius about the axis line (its points turn on circles); a body with another moving joint in
+  between (the turn axis of a tilt-turn positioner, seen from the tilt axis) by its reach from its own origin plus
+  the joint-origin offsets on the way up (plus a slide's larger end of travel); a slide moves every point by its own
+  move. With dq = sum_j |dq_j| R_j and de = sum_k |de_k| Rx_k, a later pose is covered when
+  dq + 2 de < c_p - m and dq + de < (s - 1 mm) / 2: every body moves at most dq + de, the part at most de, and a
+  pair closes by at most the sum of its bodies' moves. A sequence issues no certificate when an arm joint or an
+  external axis has no bound (arm_reach, ext_reach), a driven slide whose travel enters a bound is outside its limits
+  in a row (ext_reach: the bound holds only inside that travel), the part hangs on an arm joint
+  (part_moves_with_arm), or a link's contact margin with the part exceeds its capsule gap plus m (part_margin). The
+  terms are tested against values made apart from the prefilter (tests/test_certs_terms.py and the boundary set in
+  tests/test_certs.py: radii by hand, dense arm levers, distances from a separate wide query checked against
+  lithocam.verify.exactdist). The GPU swept clear
+  (`gpu/swept.py`) already carries both terms: its pair thresholds are the cell's margins and its link rates walk
+  every joint above a link, the table's included. Tests: `python/tests/test_certs.py` (equivalence with Tesseract
+  alone, dense displacement bounds on the E1 cell and a tilt-turn positioner, a boundary set at 0.999 and 1.001 of
+  each certificate edge, and a planted fault per term).
 - Coherence between neighbouring poses (warm start of the walk from the last failing point, or the last nearest
   witness): designed, not implemented (REPORT.txt).
 
@@ -214,7 +238,7 @@ value, from a paper or otherwise: a class without one keeps 0 mm, and every resu
 `WARNINGS["no_body_clearance"]`. The clearances are Tesseract pair margins (`robot.Cell.margin_data`; every contact
 manager of the cell, the prefilter and the link planner's cast is built with them), and the distance-field
 prefilter grows each link's capsules by the link's gap from the part, so a proof keeps it. Safe-ball certificates
-are off when any pair has a gap (they assume one margin for every pair).
+keep each pair's gap (section 4, 2026-12-05).
 
 **The stone present before a step** (`studio.stock_guard`). For a finishing-type statue step (statue_finish5,
 statue_rest, statue_trace) the stone present is the stock the station's earlier roughing leaves: the SdfStock of the
@@ -331,6 +355,13 @@ is written to the program header as a comment (`collision check: ...`), to `Expa
 file header (`collision`) and to `api.Result.collision`. `collfield.COUNTS`: discrete_proven, discrete_fallback, swept_proven, swept_fallback,
 pose_cache_hits, certificates, certified_skips, cert_near_pairs, field_builds, field_build_ms; the C++ counters
 (`field_counters`) give poses, proven, capsules and field lookups. python/tools/bench_speed.py prints them.
+`LITHOCAM_CERT=0` turns the safe-ball certificates off (every pose of a sequence checked), for equivalence runs.
+Certificate counters (bench.json `counters.collfield`): cert_poses (poses that entered a certified sequence),
+certified_skips (covered, no check), cert_checked (checked in a certified sequence), certificates (issued), and
+`cert_refused.<reason>`: per pose checked without a certificate issued (part_not_proven, near_pair,
+pair_no_distance, backoff) and per pose of a batch that could not use certificates (off, no_field, arm_reach,
+ext_reach, part_moves_with_arm, part_margin). `collfield.cert_share()` = certified_skips / (certified_skips +
+cert_checked + batch refusals).
 
 ## 8. Lean-ready statements
 

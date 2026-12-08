@@ -21,10 +21,20 @@ What is checked against it (StockGuard).
 - The rigid bodies of the tool: the shank above the flutes, the tool's holder, the extension holder, and the spindle
   stack (nose, body, plate), as coaxial cylinders along the tool axis, sampled at half a cell, each sample the ball
   of radius sqrt(r^2 + (h/2)^2) that covers its slice. Refused when the lower bound of the gap is under the body
-  class clearance against "stock" (cell_limits).
+  class clearance against "stock" (cell_limits). A ball at a body's end face reaches about r past the face (O72: the
+  spindle body read 17 to 19 mm in the stone where Bullet read +4 to +5 mm), so a body the balls call under its
+  clearance is read again as the exact finite cylinder against the voxel stone nodes' cubes (cylinder_gap: a lower
+  bound of the cylinder-to-cube distance, never under the node distance less h, less the motion pad); its gap is the
+  larger of the two bounds.
 - The robot's links: short capsules that follow each convex collision mesh's radius profile along its principal
   axis (profile_capsules: the upper concave envelope of the vertices' distance from the axis holds the body).
-  Sound; coarser than the mesh where the link is not round about that axis.
+  Sound; coarser than the mesh where the link is not round about that axis. Where a link's capsules are under the
+  arm clearance, its real collision mesh (the URDF convex mesh the cell checks, arm_meshes) decides: balls that
+  hold the mesh's triangles (MeshCover: a sub-triangle's ball about its centroid through its farthest corner, so
+  never smaller than the mesh), coarse ones first and the fine ones (ARM_MESH_FINE_MM) under a coarse ball that is
+  under the clearance. The link's gap is the larger of the two lower bounds. The mesh is the link's surface: the
+  stone is one connected body that sits on the table outside the link, so stone in the link would cross that
+  surface (O61, owner 2026-11-30).
 - The cutting part (ball, flutes) is not checked for clearance against the stock: it is meant to cut it. Its
   engagement is (O69, owner decision 2026-11-30): a cut sample is refused when stone that may lie more than the
   tool's engagement limit above the finished part meets the cutting part, counted along the full flute length from
@@ -43,6 +53,8 @@ posted sample under the clearance in use from the stone is an error.
 """
 from __future__ import annotations
 
+import collections
+import hashlib
 import json
 import math
 from typing import Dict, List, Optional, Tuple
@@ -68,13 +80,36 @@ ENGAGE_LEAF_MM = 1.0 / 32.0      # finest cube of the engagement check (software
 ENGAGE_EXIT_MM = 2.0             # cubes this small or smaller may refuse a pose at once (excess_meets)
 ENGAGE_MAX_OPEN = 200000         # a pose with more open cubes than this is refused (bounds the work; refuses only)
 ENGAGE_REACH_MM = 30.0           # the distance to excess stone is known up to this (software reach, not physical)
+BOUND_THREADS_FROM = 16384       # points from which the compiled grid bound runs on threads (speed only)
+
+
+def _core_grid_bound():
+    """The core's stone_grid_bound (partfield.cpp; the numpy _grid_bound's doubles bit for bit) or None: no core, an
+    older core, or LITHOCAM_STONE_BOUND_CORE=0 (the numpy code)."""
+    import os
+    if os.environ.get("LITHOCAM_STONE_BOUND_CORE", "1").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    try:
+        from .core import lc
+    except Exception:  # noqa: BLE001 - no core: the numpy code
+        return None
+    return getattr(lc, "stone_grid_bound", None)
+
+
+def _bound_threads(n: int) -> int:
+    """Threads of one compiled grid bound read (the answer does not depend on it): one under BOUND_THREADS_FROM
+    points, else the guard's share (statue_ops._guard_threads)."""
+    if n < BOUND_THREADS_FROM:
+        return 1
+    from .statue_ops import _guard_threads
+    return _guard_threads()
 
 
 # ------------------------------------------------------------------------------------------------ reference
-def step_ref(station, program, i: int, kind: str) -> Optional[dict]:
+def step_ref(station, program, i: int, kind: str, part=None) -> Optional[dict]:
     """The stock reference of step i of `program` (plain JSON data, carried in the step parameters to workers):
     {"rough": chain parameters, "setups": n, "steps": [labels]} or {"why": reason}; None for a step that is not a
-    finishing-type statue step."""
+    finishing-type statue step. part: the part the plan reads (its triangles must be the roughing record's)."""
     if kind not in FINISH_KINDS:
         return None
     from . import catalog
@@ -102,7 +137,8 @@ def step_ref(station, program, i: int, kind: str) -> Optional[dict]:
     if got != set(range(n)):
         return {"why": "the roughing setups {} are not all before it".format(sorted(set(range(n)) - got))}
     progs = sorted({pn for pn, _, _ in rough})
-    state = {pn: ROUGH_STATE.get(pn) for pn in progs if (ROUGH_STATE.get(pn) or {}).get("chain") == chain}
+    shas = _rough_shas(chain, station, part)
+    state = {pn: ROUGH_STATE.get(pn) for pn in progs if _rough_matches(ROUGH_STATE.get(pn), chain, shas)}
     return {"rough": chain, "setups": n, "steps": ["{} step {}".format(pn, j + 1) for pn, j, _ in rough],
             "programs": progs, "rough_state": state,
             "rough_tol": _credit_tol([st.params for _, _, st in rough], station)}
@@ -170,12 +206,63 @@ def _path_tol(ps, station_mm=None) -> Optional[float]:
 ROUGH_STATE: Dict[str, dict] = {}
 
 
+def _station_part_sha(station) -> str:
+    """SHA-256 of what the station names as its part: the part file's bytes; for a model stack (part_model, no file),
+    the stack's text and the bytes of every file its source names; "" when it names none (an in-memory part)."""
+    from .statue_ops import file_sha256
+    path = getattr(station, "part_path", "") or ""
+    if path:
+        return file_sha256(path)
+    pm = getattr(station, "part_model", None)
+    if not pm:
+        return ""
+    h = hashlib.sha256(b"model:" + json.dumps(pm, sort_keys=True, default=str).encode("utf-8"))
+    from pathlib import Path
+    for k, v in sorted(((pm.get("source") or {}).get("params") or {}).items()):
+        if isinstance(v, str) and v.strip() and Path(v).is_file():
+            h.update(k.encode() + b"=" + file_sha256(v).encode())
+    return h.hexdigest()
+
+
+def _part_tris_sha(part) -> str:
+    """SHA-256 of the part triangles a plan reads (the in-memory part); "" without one."""
+    if part is None:
+        return ""
+    tris = part[0] if isinstance(part, (tuple, list)) else part
+    return hashlib.sha256(np.ascontiguousarray(np.asarray(tris, float)).tobytes()).hexdigest()
+
+
+def _rough_shas(chain: dict, station, part=None) -> dict:
+    """The bytes a roughing record stands for besides its chain text (SHA-256): the chain's blank STL, the part the
+    station names (_station_part_sha) and, when the plan has it, the part's triangles. A file rewritten under its
+    name, or another part in memory, gives another value, so a record of the old one no longer matches
+    (rough_refusal: not checked)."""
+    from .statue_ops import blank_sha256
+    out = {"blank_sha": blank_sha256((chain or {}).get("blank")), "part_sha": _station_part_sha(station)}
+    if part is not None:
+        out["part_tris"] = _part_tris_sha(part)
+    return out
+
+
+def _rough_matches(rec: Optional[dict], chain: dict, shas: dict) -> bool:
+    """A record stands for the chain when its chain text is the chain's and its blank and part bytes are today's. A
+    record without a blank or part hash (written before 2026-12-06, or by hand) stands only for a chain without a
+    blank and a station without a part file or stack (fails closed). The part triangles are compared when both the
+    record and the asking plan have them (program._expand passes the part to both)."""
+    if not rec or rec.get("chain") != chain:
+        return False
+    if rec.get("blank_sha", "") != shas["blank_sha"] or rec.get("part_sha", "") != shas["part_sha"]:
+        return False
+    return "part_tris" not in rec or "part_tris" not in shas or rec["part_tris"] == shas["part_tris"]
+
+
 def record_rough(program, station, unreachable: int, errors: int, left_out: int = 0,
                  left_out_unknown: bool = False, cuts: Optional[dict] = None,
-                 trimmed: Optional[list] = None) -> Optional[dict]:
+                 trimmed: Optional[list] = None, part=None) -> Optional[dict]:
     """Record the roughing of `program` as planned (studio.program._expand): its samples not ok, its errors and its
     left-out cuts and moves (reach-dropped points, trimmed moves, steps that post no cut). Returns the record (it is
-    saved with the result file, studio.result, and registered again when that file is loaded).
+    saved with the result file, studio.result, and registered again when that file is loaded). The record holds the
+    blank's and the part's bytes (_rough_shas; `part`: the part the plan read, its triangles too).
 
     `cuts` {setup index as text: statue_ops.rough_cut_report}: per roughing setup the cuts the plan posts, by
     position ("posted"), its left-out cut samples with their causes ("left") and the posted runs that hang on a
@@ -196,6 +283,7 @@ def record_rough(program, station, unreachable: int, errors: int, left_out: int 
     p = dict(catalog.default_params(spec), **rs[0].params)
     rec = {"program": program.name, "chain": {k: p.get(k) for k in CHAIN_KEYS}, "unreachable": int(unreachable),
            "errors": int(errors), "left_out": int(left_out), "left_out_unknown": bool(left_out_unknown)}
+    rec.update(_rough_shas(rec["chain"], station, part))
     if trimmed is not None:
         n_trim = int(sum(int(t.get("samples") or 0) for t in trimmed))
         rec["trimmed_moves"] = {"samples": n_trim, "counted_in_left_out": True, "rows": [dict(t) for t in trimmed]}
@@ -209,7 +297,13 @@ def record_rough(program, station, unreachable: int, errors: int, left_out: int 
 
 
 def register_rough(rec: Optional[dict]) -> None:
-    """A roughing record read back from a result file (studio.result.load): another session's roughing as planned."""
+    """A roughing record read back from a result file (studio.result.load): another session's roughing as planned.
+    The record of an INSPECT plan goes to studio.inspect_mode.INSPECT_ROUGH_STATE: it never feeds a PROVE plan."""
+    if rec and rec.get("mode") == "inspect":
+        if rec.get("program"):
+            from .inspect_mode import INSPECT_ROUGH_STATE
+            INSPECT_ROUGH_STATE[str(rec["program"])] = dict(rec)
+        return
     if rec and rec.get("program") and rec.get("chain") is not None:
         rec = dict(rec)
         if rec.get("cuts") is not None and not rec.get("cuts_sha"):
@@ -238,11 +332,95 @@ def rough_refusal(ref: Optional[dict], allow_unchecked: bool = False) -> Optiona
     return None
 
 
+def _frozen(a) -> np.ndarray:
+    """A read-only copy of `a` on an immutable bytes buffer: no other array shares its memory, and numpy refuses to
+    set its write flag again (setflags(write=True) raises)."""
+    a = np.asarray(a)
+    return np.frombuffer(np.ascontiguousarray(a).tobytes(), dtype=a.dtype).reshape(a.shape)
+
+
+def _frozen_grid(t: tuple) -> tuple:
+    """A bound grid tuple (values, hot cells, outside bound, ...) with its arrays frozen."""
+    return tuple(_frozen(a) if isinstance(a, np.ndarray) else a for a in t)
+
+
 class StockModelError(ValueError):
     """A stock model that cannot stand for the stone (a value that is not a number)."""
 
 
 # ------------------------------------------------------------------------------------------------ the model
+# per-process LRU of the bound grids (EDT + hot cells), keyed by the padded mark bytes, cell, h, pad and the code stamp
+# of the EDT: the same stock is built once (profile 2026-12-03: 13 builds, 140 s of 298 s in the EDT)
+_BOUND_CACHE: "collections.OrderedDict" = collections.OrderedDict()
+_BOUND_CACHE_MAX = 6
+_BOUND_CODE_STAMP = "edt-fh-exact-v1"
+
+
+# What the stone models were read at (studio.reuse, whole-setup reuse): None when nothing records, else a dict that
+# StockModel queries fill per model (id) while a step is planned. "g": the blocks (READ_BLOCK nodes a side) of the
+# bound grid whose node values or hot flags a query read (both corners of every read cell); "s": a block difference
+# array of the stone nodes cylinder_gaps reads (its boxes, inclusion-exclusion, summed when the record is closed);
+# "border": the outside bounds read; "other": a read the record cannot place (the part grid, the excess grid, the
+# joined credit, the blank clip, the swept boxes): such a model is compared whole. Reads only: no answer changes.
+READS: Optional[dict] = None
+READ_BLOCK = 4
+
+
+def _read_entry(model):
+    e = READS.get(id(model))
+    if e is None:
+        b = READ_BLOCK
+        e = READS[id(model)] = {"model": model, "other": False, "border": set(),
+                                "g": np.zeros(tuple(-(-int(v) // b) for v in model.shape_g), bool),
+                                "s": np.zeros(tuple(-(-int(v) // b) + 1 for v in model.shape), np.int32)}
+    return e
+
+
+def _read_cells(model, ii) -> None:
+    """Note the bound grid cells ii (k, 3) read: the block of the cell's low corner. Its other corners lie in that
+    block or the next one along each axis; read_blocks() adds those (one block more towards +x, +y, +z)."""
+    lo = ii // READ_BLOCK
+    _read_entry(model)["g"][lo[:, 0], lo[:, 1], lo[:, 2]] = True
+
+
+def read_blocks(gb) -> np.ndarray:
+    """The blocks a record's cells reach: each marked block and its neighbours towards +x, +y and +z."""
+    out = np.array(gb, bool, copy=True)
+    for ax in range(3):
+        sl_to = [slice(None)] * 3
+        sl_from = [slice(None)] * 3
+        sl_to[ax], sl_from[ax] = slice(1, None), slice(None, -1)
+        out[tuple(sl_to)] |= out[tuple(sl_from)]
+    return out
+
+
+def _read_boxes(model, i0, i1) -> None:
+    """Note the stone node boxes [i0, i1) (k, 3) read (cylinder_gaps), as block boxes in the difference array."""
+    if not len(i0):
+        return
+    e = _read_entry(model)
+    b = READ_BLOCK
+    lo = np.asarray(i0) // b
+    hi = (np.asarray(i1) - 1) // b + 1
+    s = e["s"]
+    for cx, sx in ((lo[:, 0], 1), (hi[:, 0], -1)):
+        for cy, sy in ((lo[:, 1], 1), (hi[:, 1], -1)):
+            for cz, sz in ((lo[:, 2], 1), (hi[:, 2], -1)):
+                np.add.at(s, (cx, cy, cz), sx * sy * sz)
+
+
+def _read_other(model) -> None:
+    _read_entry(model)["other"] = True
+
+
+def _bound_key(mark, cell, h, pad):
+    import hashlib
+    m = np.ascontiguousarray(mark, dtype=bool)
+    hh = hashlib.sha256(m.tobytes())
+    hh.update(repr((m.shape, float(cell), float(h), int(pad), float(EDT_REACH_MM), _BOUND_CODE_STAMP)).encode())
+    return hh.hexdigest()
+
+
 class StockModel:
     """The stone present as the roughing simulation's voxel stock (mm, part frame), and a lower bound of the signed
     distance to it (negative in the stone).
@@ -304,13 +482,96 @@ class StockModel:
         self.origin_g = self.origin - self.pad * self.cell
         self.shape_g = self.shape + 2 * self.pad
         self.hi_g = self.origin_g + (self.shape_g - 1) * self.cell
-        self.g, self.hot, self.border_lb = self._bound_grid(self.stone)
-        if self.part is not None:
-            self.part_g, self.part_hot, self.part_border_lb = self._bound_grid(self._part_mark)
+        # the bound grids (g, hot, border_lb; part_g, part_hot, part_border_lb) are built on their first read
+        # (properties below): a model only compared by its digest (studio.reuse, a re-plan that reuses its setups)
+        # never builds them
+
+    # What the model reads is frozen (_frozen: a private copy on immutable bytes, so no caller holds a view of it and
+    # its write flag cannot be set again): the node sets, the bound grids (own, part, excess) and the swept boxes'
+    # list and frames. studio.reuse digests a model once (_reuse_digest); the bound grids (_bound, _part_bound), the
+    # node blocks (_cyl_blocks) and the excess grids (_excess) are built from them once. A new value is set whole:
+    # setting one drops everything built from the old ones.
+    _NODE_SETS = ("stone", "stone_all", "part_inside", "_part_mark")
+    _BUILT_FROM = ("_reuse_digest", "_bound", "_part_bound", "_cyl_blocks", "_excess")
+
+    def __setattr__(self, name, value):
+        if name in StockModel._NODE_SETS or name in ("swept", "cuts", "blank", "part"):
+            if name in StockModel._NODE_SETS and value is not None:
+                value = _frozen(value)
+            elif name == "swept":
+                value = tuple((_frozen(np.asarray(R, float)), boxes) for R, boxes in (value or ()))
+            for k in StockModel._BUILT_FROM:
+                self.__dict__.pop(k, None)
+        object.__setattr__(self, name, value)
+
+    def __setstate__(self, d):
+        # a model sent to a worker (pickle) comes back with writeable arrays: frozen again
+        self.__dict__.update(d)
+        for k in StockModel._NODE_SETS:
+            if isinstance(self.__dict__.get(k), np.ndarray):
+                self.__dict__[k] = _frozen(self.__dict__[k])
+        if "swept" in self.__dict__:
+            self.__dict__["swept"] = tuple((_frozen(np.asarray(R, float)), b) for R, b in (self.__dict__["swept"] or ()))
+        for k in ("_bound", "_part_bound"):
+            if self.__dict__.get(k) is not None:
+                self.__dict__[k] = _frozen_grid(self.__dict__[k])
+        for k in ("part_g", "part_hot", "part_border_lb"):        # a model pickled before the grids were lazy
+            self.__dict__.pop(k, None)
+        if isinstance(self.__dict__.get("_excess"), dict):
+            self.__dict__["_excess"] = {key: _frozen_grid(v) for key, v in self.__dict__["_excess"].items()}
+
+    def _bg(self):
+        bg = self.__dict__.get("_bound")
+        if bg is None:
+            bg = self.__dict__["_bound"] = self._bound_grid(self.stone)
+        return bg
+
+    @property
+    def g(self):
+        return self._bg()[0]
+
+    @property
+    def hot(self):
+        return self._bg()[1]
+
+    @property
+    def border_lb(self):
+        return self._bg()[2]
+
+    def _pbg(self):
+        bg = self.__dict__.get("_part_bound")
+        if bg is None:
+            bg = self.__dict__["_part_bound"] = self._bound_grid(self._part_mark)
+        return bg
+
+    @property
+    def part_g(self):
+        return self._pbg()[0]
+
+    @property
+    def part_hot(self):
+        return self._pbg()[1]
+
+    @property
+    def part_border_lb(self):
+        return self._pbg()[2]
 
     def _bound_grid(self, mark):
-        """Node values (distance to the marked nodes' balls), the cells with a marked corner, the outside bound."""
+        """Node values (distance to the marked nodes' balls), the cells with a marked corner, the outside bound. The
+        arrays are frozen, so the cache and every model built from the same mark share them."""
         mark = np.pad(mark, self.pad)
+        key = _bound_key(mark, self.cell, self.h, self.pad)
+        hit = _BOUND_CACHE.get(key)
+        if hit is not None:
+            _BOUND_CACHE.move_to_end(key)
+            return hit
+        res = _frozen_grid(self._bound_grid_build(mark))
+        _BOUND_CACHE[key] = res
+        while len(_BOUND_CACHE) > _BOUND_CACHE_MAX:
+            _BOUND_CACHE.popitem(last=False)
+        return res
+
+    def _bound_grid_build(self, mark):
         g = self._edt_g(mark)
         border = np.concatenate([g[0].ravel(), g[-1].ravel(), g[:, 0].ravel(), g[:, -1].ravel(), g[:, :, 0].ravel(),
                                  g[:, :, -1].ravel()])
@@ -347,11 +608,10 @@ class StockModel:
         self.near_mm = self.allowance + self.h
 
     def _edt_g(self, mark, reach: Optional[float] = None) -> np.ndarray:
-        from ..statue import _edt_pass
+        from ..statue import _edt_sq
         K = int(math.ceil((EDT_REACH_MM if reach is None else reach) / self.cell))
         D = np.where(mark, np.float32(0), np.float32((K + 1) ** 2)).astype(np.float32)
-        for axis in range(3):
-            D = _edt_pass(D, K, axis)
+        D = _edt_sq(D)
         g = (np.minimum(np.sqrt(D), np.float32(K)) * np.float32(self.cell) - np.float32(self.h)).astype(np.float32)
         g[mark] = -np.float32(self.h)
         return g
@@ -362,6 +622,9 @@ class StockModel:
         (the part distance from its coarse grid, or exact where the coarse one is under `need` (..., mm): the
         exact query runs only where it can decide)."""
         P = np.asarray(P, float)
+        if READS is not None and (self.part is not None or self.swept or self.cuts is not None or
+                                  self.blank is not None):
+            _read_other(self)
         out = self._lower_bound(P, need)
         if self.cuts is not None and need is not None:
             # the joined free cubes (FreeCubes): a lower bound of the distance to ALL stone, the part included, so
@@ -440,6 +703,8 @@ class StockModel:
         signed distance at most d + h (the signed distance is at most the unsigned one), so the node may hold excess
         stone when d + h exceeds lim. The inside flag of the node (ray parity votes) is not used: on a part mesh that
         is not closed it can be wrong, and d + h is sound without it (review of 2026-11-30, item 3)."""
+        if READS is not None:
+            _read_other(self)
         key = round(float(lim), 9)
         got = self._excess.get(key) if hasattr(self, "_excess") else None
         if got is not None:
@@ -463,7 +728,8 @@ class StockModel:
                      float(g[:, :, 0].min()), float(g[:, :, -1].min()))
         og = self.origin - pad * self.cell
         shape_g = np.array(mk.shape)
-        got = (g, hot, max(border - self.h, 0.0), (og, shape_g, og + (shape_g - 1) * self.cell), int(ex.sum()))
+        got = (_frozen(g), _frozen(hot), max(border - self.h, 0.0),
+               (og, shape_g, og + (shape_g - 1) * self.cell), int(ex.sum()))
         if not hasattr(self, "_excess"):
             self._excess = {}
         self._excess[key] = got
@@ -561,12 +827,47 @@ class StockModel:
                 lc = (lc[:, None, :] + off[None] * (s / 2.0)).reshape(-1, 3)
         return flag
 
+    def _note_grid_read(self, P, og, shape_g, g, frame, border_lb) -> None:
+        """Record (READS) what a _grid_bound read of the points P (n, 3) reads: the cells of the model's own bound
+        grid (the numpy path's cell index, which the compiled twin reads too) and the outside bound; any other grid
+        (the part grid, the excess grid) is a read the record cannot place."""
+        own = self.__dict__.get("_bound")                  # not built: g is another grid (no build here)
+        pb = self.__dict__.get("_part_bound")              # grids are shared by mark: the part's may be the same object
+        if frame is None and own is not None and g is own[0] and not (pb is not None and g is pb[0]):
+            with np.errstate(invalid="ignore"):
+                u = (P - og) / self.cell
+                i0 = np.floor(np.where(np.isfinite(u), u, -1.0)).astype(np.int64)
+            inside = np.all((i0 >= 0) & (i0 < shape_g - 1), axis=1)
+            _read_cells(self, i0[inside])
+            if (~inside).any():
+                _read_entry(self)["border"].add(float(border_lb))
+        else:
+            _read_other(self)
+
     def _grid_bound(self, P, g, hot, border_lb, frame=None) -> np.ndarray:
         # frame: (origin, shape, far corner) of a grid padded otherwise than by self.pad (the excess grid)
         og, shape_g, hi_g = frame if frame is not None else (self.origin_g, self.shape_g, self.hi_g)
         P = np.asarray(P, float)
         sh = P.shape[:-1]
         P = P.reshape(-1, 3)
+        if READS is not None:
+            # recorded before either path runs (the compiled one below returns early): every read is in the record
+            self._note_grid_read(P, og, shape_g, g, frame, border_lb)
+        fn = _core_grid_bound()
+        if fn is not None and len(P) and g.dtype == np.float32 and g.ndim == 3 and hot.dtype == np.bool_ and \
+                tuple(g.shape) == tuple(int(s) for s in shape_g) and \
+                tuple(hot.shape) == tuple(int(s) - 1 for s in shape_g):
+            # the compiled twin of the numpy code below (partfield.cpp stone_grid_bound): the same operations in the
+            # same order, so the same doubles; the points outside the grid's cells are read here as below
+            og_ = np.asarray(og, float)
+            out, inside = fn(np.ascontiguousarray(P), np.ascontiguousarray(g), np.ascontiguousarray(hot),
+                             float(og_[0]), float(og_[1]), float(og_[2]), self.cell, self.h,
+                             _bound_threads(len(P)))
+            if not inside.all():
+                q = P[~inside]
+                d = np.linalg.norm(np.maximum(np.maximum(og - q, q - hi_g), 0.0), axis=1)
+                out[~inside] = d + border_lb
+            return out.reshape(sh)
         out = np.empty(len(P))
         f = g
         with np.errstate(invalid="ignore"):
@@ -578,17 +879,29 @@ class StockModel:
             d = np.linalg.norm(np.maximum(np.maximum(og - q, q - hi_g), 0.0), axis=1)
             out[~inside] = d + border_lb
         if inside.any():
-            ii = i0[inside]
-            t = u[inside] - ii
+            every = bool(inside.all())
+            ii = i0 if every else i0[inside]
+            t = (u if every else u[inside]) - ii
             x, y, z = ii[:, 0], ii[:, 1], ii[:, 2]
             tx, ty, tz = t[:, 0], t[:, 1], t[:, 2]
-            c00 = f[x, y, z] * (1 - tx) + f[x + 1, y, z] * tx
-            c01 = f[x, y, z + 1] * (1 - tx) + f[x + 1, y, z + 1] * tx
-            c10 = f[x, y + 1, z] * (1 - tx) + f[x + 1, y + 1, z] * tx
-            c11 = f[x, y + 1, z + 1] * (1 - tx) + f[x + 1, y + 1, z + 1] * tx
-            v = (c00 * (1 - ty) + c10 * ty) * (1 - tz) + (c01 * (1 - ty) + c11 * ty) * tz
+            # the 8 corners read from the flat grid (one index, 8 offsets): the same float32 values as f[x, y, z]
+            # and its neighbours, so every product and sum below is the one the 3-index read gave (2026-12-05)
+            ff = f.reshape(-1)
+            sy_, sz_ = f.shape[1] * f.shape[2], f.shape[2]
+            b = (x * f.shape[1] + y) * sz_ + z
+            mx, my, mz = 1 - tx, 1 - ty, 1 - tz
+            c00 = ff.take(b) * mx + ff.take(b + sy_) * tx
+            c01 = ff.take(b + 1) * mx + ff.take(b + sy_ + 1) * tx
+            c10 = ff.take(b + sz_) * mx + ff.take(b + sy_ + sz_) * tx
+            c11 = ff.take(b + sz_ + 1) * mx + ff.take(b + sy_ + sz_ + 1) * tx
+            v = (c00 * my + c10 * ty) * mz + (c01 * my + c11 * ty) * tz
             err = self.cell * np.sqrt((t * (1 - t)).sum(axis=1))
-            out[inside] = np.where(hot[x, y, z], -self.h, v - err)
+            hb = hot.reshape(-1).take((x * hot.shape[1] + y) * hot.shape[2] + z)
+            val = np.where(hb, -self.h, v - err)
+            if every:
+                out = val
+            else:
+                out[inside] = val
         return out.reshape(sh)
 
 
@@ -1198,11 +1511,13 @@ def model_of(ref: Optional[dict], station, part) -> Optional[StockModel]:
     # the posted roughing cuts the model credits (swept_of): a hash of each record's list
     posted = sorted((str(pn), str((s or {}).get("cuts_sha") or "")) for pn, s in
                     (ref.get("rough_state") or {}).items())
-    key = json.dumps([ref["rough"], station.stock, len(tris), float(tris.sum()), posted, ref.get("rough_tol")],
+    from . import statue_ops as SO
+    # the part and the blank by their bytes (a part or blank file rewritten under its name is another model)
+    key = json.dumps([ref["rough"], station.stock, hashlib.sha256(np.ascontiguousarray(tris).tobytes()).hexdigest(),
+                      SO.blank_sha256(ref["rough"].get("blank")), posted, ref.get("rough_tol")],
                      sort_keys=True, default=str)
     if key in _MODELS:
         return _MODELS[key]
-    from . import statue_ops as SO
     c = ref["rough"]
     tool = _tools_of(station)[str(c["tool"])]
     ch = SO._rough_chain(tris, tool, station.stock, SO.parse_setups(c["setups"]), c["stepdown"], c["stepover"],
@@ -1274,6 +1589,9 @@ class ArmFK:
         self.caps = caps
         # a bound of how far any capsule point lies from each joint axis (any pose): the chain lengths after it
         ext = max([max(np.linalg.norm(a), np.linalg.norm(b)) + r for _, a, b, r in caps] or [0.0])
+        ext_ln: Dict[str, float] = {}
+        for ln, a, b, r in caps:
+            ext_ln[ln] = max(ext_ln.get(ln, 0.0), float(max(np.linalg.norm(a), np.linalg.norm(b)) + r))
         self.reach = np.zeros(len(act))
         for ln in self.links:
             ch = self.chains[ln]
@@ -1281,6 +1599,9 @@ class ArmFK:
                 if qi >= 0:
                     tail = sum(np.linalg.norm(o[:3, 3]) * 1000.0 for o, _, _ in ch[k + 1:])
                     self.reach[qi] = max(self.reach[qi], tail + ext)
+        chain_reach = max((sum(np.linalg.norm(o[:3, 3]) * 1000.0 for o, _, _ in self.chains[ln]) + ext_ln.get(ln, 0.0)
+                           for ln in self.links), default=0.0)
+        self.base_reach = max(float(self.reach.max(initial=0.0)), float(chain_reach))
 
     def frames(self, Q) -> Dict[str, np.ndarray]:
         """Link frames (n, 4, 4), mm, base frame; a joint shared by several chains is turned once."""
@@ -1338,6 +1659,148 @@ def arm_capsules(cell, robot) -> Optional[List[tuple]]:
     return out
 
 
+ARM_MESH_COARSE_MM = 40.0  # side of the cubes that group the fine balls into coarse ones (speed only)
+ARM_MESH_FINE_MM = 3.0     # largest radius of a fine ball: the mesh cover reads at most this much under the mesh
+
+
+def _ball_of(T) -> Tuple[np.ndarray, np.ndarray]:
+    """Centroid and radius (farthest corner) per triangle: the ball holds the triangle (a convex set holding its
+    corners holds their hull)."""
+    c = T.mean(axis=1)
+    return c, np.sqrt(((T - c[:, None, :]) ** 2).sum(-1)).max(axis=1) * (1 + 1e-9) + 1e-9
+
+
+def subdivide(T, rho: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Split triangles T (m, 3, 3) at the midpoint of their longest edge until each ball (_ball_of) has a radius of
+    at most rho (a long thin triangle splits across its length, so it ends in about length / rho pieces). Returns
+    the pieces (k, 3, 3) and the index of the triangle each comes from; the pieces cover T exactly."""
+    T = np.asarray(T, float).reshape(-1, 3, 3)
+    src = np.arange(len(T))
+    done_T, done_s = [], []
+    while len(T):
+        _, r = _ball_of(T)
+        ok = r <= rho
+        done_T.append(T[ok])
+        done_s.append(src[ok])
+        T, src = T[~ok], src[~ok]
+        if not len(T):
+            break
+        L = np.stack([np.linalg.norm(T[:, 1] - T[:, 2], axis=1), np.linalg.norm(T[:, 2] - T[:, 0], axis=1),
+                      np.linalg.norm(T[:, 0] - T[:, 1], axis=1)], 1)
+        k = np.argmax(L, axis=1)                       # the corner opposite the longest edge
+        i = np.arange(len(T))
+        a, b, c = T[i, k], T[i, (k + 1) % 3], T[i, (k + 2) % 3]
+        m = (b + c) / 2
+        T = np.concatenate([np.stack([a, b, m], 1), np.stack([a, m, c], 1)])
+        src = np.tile(src, 2)
+    return np.concatenate(done_T), np.concatenate(done_s)
+
+
+class MeshCover:
+    """Balls that hold a link's collision mesh (triangles, link frame, mm): fine balls (radius at most
+    ARM_MESH_FINE_MM) that hold the pieces of the triangles (subdivide), grouped by the cube of side
+    ARM_MESH_COARSE_MM their centre lies in; each group's coarse ball (about the mean of its centres) holds its fine
+    balls. Every point of every triangle lies in a fine ball and in that ball's coarse ball. Fine balls of coarse
+    ball j: fc[start[j]:start[j + 1]]."""
+
+    def __init__(self, tris, coarse: float = ARM_MESH_COARSE_MM, fine: float = ARM_MESH_FINE_MM):
+        Tf, _ = subdivide(tris, fine)
+        fc, fr = _ball_of(Tf)
+        key = np.floor(fc / coarse).astype(np.int64)
+        _, grp = np.unique(key, axis=0, return_inverse=True)
+        grp = grp.ravel()
+        order = np.argsort(grp, kind="stable")
+        self.fc, self.fr, grp = fc[order], fr[order], grp[order]
+        ng = int(grp.max()) + 1 if len(grp) else 0
+        self.start = np.searchsorted(grp, np.arange(ng + 1))
+        cnt = np.diff(self.start)
+        self.c = np.add.reduceat(self.fc, self.start[:-1], axis=0) / cnt[:, None] if ng else np.zeros((0, 3))
+        reach = np.linalg.norm(self.fc - np.repeat(self.c, cnt, axis=0), axis=1) + self.fr
+        self.r = np.maximum.reduceat(reach, self.start[:-1]) * (1 + 1e-9) + 1e-9 if ng else np.zeros(0)
+
+
+_COVERS: Dict[str, MeshCover] = {}
+
+
+def mesh_cover(tris) -> MeshCover:
+    """MeshCover of a triangle array, kept per content (the cell's meshes are the same on every step)."""
+    import hashlib
+    T = np.ascontiguousarray(np.asarray(tris, float))
+    key = hashlib.sha1(T.tobytes()).hexdigest()
+    if key not in _COVERS:
+        from . import reuse as _reuse      # a pure function of the triangles: kept in the reuse store when it is on
+        _COVERS[key] = _reuse.stage("mesh_cover", lambda: _reuse.stage_key(
+            "mesh_cover", None, [], [T, float(ARM_MESH_COARSE_MM), float(ARM_MESH_FINE_MM)]), lambda: MeshCover(T))
+    return _COVERS[key]
+
+
+def read_stl(path) -> np.ndarray:
+    """(m, 3, 3) triangles of an STL file (binary or ASCII), mm (a file in metres, every coordinate under 20, is
+    scaled by 1000)."""
+    import struct
+    with open(path, "rb") as fh:
+        b = fh.read()
+    if b[:5].lower() == b"solid" and b"facet" in b[:400]:
+        V = [list(map(float, ln.split()[1:4])) for ln in b.decode().splitlines() if ln.strip().startswith("vertex")]
+        T = np.asarray(V, float).reshape(-1, 3, 3)
+    else:
+        n = struct.unpack("<I", b[80:84])[0]
+        a = np.frombuffer(b[84:84 + 50 * n], dtype=np.dtype([("n", "<3f4"), ("v", "<9f4"), ("x", "<u2")]))
+        T = a["v"].reshape(-1, 3, 3).astype(float)
+    return T * (1000.0 if len(T) and np.abs(T).max() < 20 else 1.0)
+
+
+def holds_points(T, P, tol: float = 0.01) -> bool:
+    """Whether the closed triangle mesh T (convex, outward or inward faces) holds every point P (mm, within tol):
+    every point on the inner side of every face plane."""
+    nrm = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+    a = np.linalg.norm(nrm, axis=1)
+    keep = a > 1e-9
+    nrm, T = nrm[keep] / a[keep, None], T[keep]
+    c = T.reshape(-1, 3).mean(0)
+    s = np.sign(np.einsum("fd,fd->f", nrm, T[:, 0] - c))              # outward: positive
+    nrm = nrm * s[:, None]
+    for i in range(0, len(P), 2000):
+        if (np.einsum("fd,fvd->fv", nrm, np.asarray(P[i:i + 2000])[None] - T[:, None, 0]) > tol).any():
+            return False
+    return True
+
+
+def arm_meshes(cell, robot) -> Dict[str, np.ndarray]:
+    """{link: (m, 3, 3) triangles, link frame, mm} of the robot's own links (body class "arm", on the studio
+    kinematics' chain): the URDF collision mesh files of the link's elements (the cell checks their convex hulls).
+    A link is left out (its capsules alone decide) when an element is not a mesh file, or when a vertex of the
+    cell's convex element lies outside the file's mesh (the file is then not the body the cell checks)."""
+    names = {j.child for j in robot.joints}
+    out = {}
+    env = cell.env
+    from .. import collfield
+    for n in [str(x) for x in env.getActiveLinkNames()]:
+        if cell_limits.body_class(n) != "arm" or n not in names or not bool(env.getLinkCollisionEnabled(n)):
+            continue
+        lk = env.getLink(n)
+        parts = []
+        for k in range(len(lk.collision)):
+            c = lk.collision[k]
+            g = c.geometry
+            try:
+                path = g.getResource().getFilePath()
+                T = read_stl(path) * np.asarray(g.getScale(), float).ravel()[None, None, :3]
+            except Exception:  # noqa: BLE001 - no mesh file: the link keeps its capsules alone
+                parts = None
+                break
+            O = collfield._mat(c.origin)
+            T = T @ O[:3, :3].T + O[:3, 3] * 1000.0
+            V = (collfield._vertices(g) @ O[:3, :3].T + O[:3, 3]) * 1000.0
+            if not len(T) or not holds_points(T, V, 0.05):
+                parts = None
+                break
+            parts.append(T)
+        if parts:
+            out[n] = np.concatenate(parts)
+    return out
+
+
 PROFILE_STEP_MM = 30.0     # length of the short capsules that follow a link's radius profile
 
 
@@ -1378,6 +1841,417 @@ def profile_capsules(V, step: float = PROFILE_STEP_MM) -> List[tuple]:
     return out
 
 
+def cylinder_distance(P, tip, axis, r: float, t0: float, t1: float) -> np.ndarray:
+    """Exact signed distance (mm) from points P (n, 3) to the solid finite cylinder of radius r about the segment
+    tip + axis t, t in [t0, t1] (axis a unit vector): outside, the Euclidean combination of the radial excess and the
+    axial excess (the rim region); inside, minus the distance to the nearest face."""
+    P = np.asarray(P, float).reshape(-1, 3)
+    a = np.asarray(axis, float)
+    v = P - np.asarray(tip, float)
+    t = v @ a
+    rho = np.linalg.norm(v - t[:, None] * a[None, :], axis=1)
+    dr = rho - r
+    dt = np.maximum(t0 - t, t - t1)
+    out = np.hypot(np.maximum(dr, 0.0), np.maximum(dt, 0.0))
+    ins = (dr <= 0) & (dt <= 0)
+    out[ins] = np.maximum(dr[ins], dt[ins])
+    return out
+
+
+CUBE_STEPS = 6            # alternating projections in cylinder_cube_distance (each step a valid bound; more: tighter)
+CUBE_SCREEN = True        # cylinder_gaps reads on only the rows that can be the least (same values; speed only)
+
+
+def _cyl_value_grad(X, tip, a, r: float, t0: float, t1: float):
+    """A convex minorant phi of the signed distance to the cylinder, exact at X, and a subgradient g of phi at X
+    (|g| = 1, or 0 on the axis). Outside: phi is the distance itself (C1 outside a convex set), g = (X - p) / |X - p|,
+    p the nearest cylinder point. On or inside: phi = max(rho - r, t0 - t, t - t1) (equal to the signed distance there
+    and never above it anywhere), g the gradient of the active term (0 on the axis, where rho - r is least)."""
+    v = X - tip
+    t = v @ a
+    w = v - t[:, None] * a[None, :]
+    rho = np.linalg.norm(w, axis=1)
+    u = np.where(rho[:, None] > 1e-12, w / np.maximum(rho, 1e-12)[:, None], 0.0)
+    p = tip + np.clip(t, t0, t1)[:, None] * a[None, :] + np.minimum(rho, r)[:, None] * u
+    e = X - p
+    f = np.linalg.norm(e, axis=1)
+    out = f > 1e-9
+    g = np.where(out[:, None], e / np.maximum(f, 1e-12)[:, None], 0.0)
+    ins = ~out
+    if ins.any():
+        terms = np.stack([rho[ins] - r, t0 - t[ins], t[ins] - t1], axis=1)
+        k = np.argmax(terms, axis=1)
+        f[ins] = terms[np.arange(len(k)), k]
+        gi = np.where((k == 0)[:, None], u[ins], np.where((k == 1)[:, None], -a[None, :], a[None, :]))
+        g[ins] = gi
+    return f, g, p
+
+
+def cylinder_cube_distance(C, half: float, tip, axis, r: float, t0: float, t1: float,
+                           steps: int = CUBE_STEPS) -> np.ndarray:
+    """Lower bound (mm) of the signed distance from the solid finite cylinder (cylinder_distance) to each axis-aligned
+    cube of centre C (n, 3) and half side `half`: the least over the cube of the cylinder's signed distance.
+
+    The signed distance f to a convex set is convex, so at any point x with a subgradient g (of a convex minorant
+    exact at x, _cyl_value_grad) f(q) >= f(x) + g.(q - x) for every q, and over the cube the linear term is least at a
+    corner: f(x) + g.(C - x) - half |g|_1. Each such value is a bound. The first is taken at x = C: f(C) - half |g|_1
+    >= f(C) - half sqrt(3) |g| >= f(C) - h, so never under the ball bound of the node (StockModel's h). Then x steps
+    by alternating projections (nearest cylinder point, clipped to the cube), which approach the nearest pair, where
+    the bound is exact (the directional derivative of a C1 convex f at its minimiser over the cube is >= 0 into the
+    cube). The result is the largest of the bounds."""
+    C = np.asarray(C, float).reshape(-1, 3)
+    tip = np.asarray(tip, float)
+    a = np.asarray(axis, float)
+    a = a / np.linalg.norm(a)
+    f, g, p = _cyl_value_grad(C, tip, a, r, t0, t1)
+    lb = f - half * np.abs(g).sum(axis=1)
+    x = C
+    for _ in range(int(steps)):
+        x = np.clip(p, C - half, C + half)
+        f, g, p = _cyl_value_grad(x, tip, a, r, t0, t1)
+        lb = np.maximum(lb, f + np.einsum("ij,ij->i", g, C - x) - half * np.abs(g).sum(axis=1))
+    return lb
+
+
+def cylinder_gap(model: "StockModel", tip, axis, r: float, t0: float, t1: float, reach: float) -> float:
+    """Lower bound (mm) of the distance from the finite cylinder (cylinder_distance) to the voxel stone of the model
+    read as the union of the stone nodes' cubes (side one cell about each node, the cells the simulation counts as
+    stone; each inside the node's ball of h, so this is the tighter read): the least over the stone nodes of
+    cylinder_cube_distance. Only the nodes whose ball bound (distance to the cylinder less h) is under the least node
+    distance are read on their cube; any other cube's bound cannot be the least. The node set is the model's whole
+    voxel stone (stone_all with the part split off: the voxel model before the part refinement, itself a cover of the
+    stone). Nodes farther than reach from the cylinder's box are not read: the result is at most reach - h (a bound,
+    not the gap, when no node is that near)."""
+    stone = getattr(model, "stone_all", model.stone)
+    tip, a = np.asarray(tip, float), np.asarray(axis, float)
+    a = a / np.linalg.norm(a)
+    A, B = tip + a * t0, tip + a * t1
+    lo = np.minimum(A, B) - r - reach
+    hi = np.maximum(A, B) + r + reach
+    i0 = np.maximum(np.floor((lo - model.origin) / model.cell).astype(int), 0)
+    i1 = np.minimum(np.ceil((hi - model.origin) / model.cell).astype(int) + 1, model.shape)
+    best = reach - model.h
+    if np.any(i1 <= i0):
+        return float(best)
+    if READS is not None:
+        _read_boxes(model, i0[None], i1[None])
+    sub = stone[i0[0]:i1[0], i0[1]:i1[1], i0[2]:i1[2]]
+    idx = np.argwhere(sub)
+    if not len(idx):
+        return float(best)
+    N = model.origin + (idx + i0) * model.cell
+    d = cylinder_distance(N, tip, a, r, t0, t1)
+    ask = d - model.h < d.min()          # the others' cube bounds are >= d - h >= min d >= the least cube distance
+    c = cylinder_cube_distance(N[ask], model.cell / 2.0, tip, a, r, t0, t1)
+    return float(min(best, float(c.min())))
+
+
+CYL_LEVELS = (4, 2)       # cells per side of the node blocks cylinder_gaps leaves out whole, coarse to fine (halving)
+CYL_CULL_EPS = 1e-6       # mm: far above the rounding of the distances (1e-12 mm), so a block left out is surely out
+CYL_PAIRS = 256           # cylinders per pass of cylinder_gaps (memory only)
+CYL_FLUSH_ROWS = 262144   # candidate nodes per exact read pass of the compiled path (memory only)
+
+
+def _core_cyl_candidates():
+    """The core's cylinder_candidates (partfield.cpp) or None: no core, an older core, or LITHOCAM_CYL_CORE=0 (the
+    numpy block culling; the values read are the same either way)."""
+    import os
+    if os.environ.get("LITHOCAM_CYL_CORE", "1").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    try:
+        from .core import lc
+    except Exception:  # noqa: BLE001 - no core: the numpy culling
+        return None
+    return getattr(lc, "cylinder_candidates", None)
+
+
+def _cyl_threads(n: int) -> int:
+    """Threads of the compiled culling (the answer does not depend on it): one under CYL_PAIRS cylinders."""
+    if n < CYL_PAIRS:
+        return 1
+    from .statue_ops import _guard_threads
+    return _guard_threads()
+
+
+def _stone_blocks(model, stone):
+    """The stone nodes by blocks (cached on the model per stone array): ([per level of CYL_LEVELS: the blocks holding
+    a stone node], the nodes (int32 grid index) ordered by finest block, the start of each finest block's nodes)."""
+    c = model.__dict__.get("_cyl_blocks")
+    if c is not None and c[0] is stone:
+        return c[1]
+    b0 = CYL_LEVELS[0]
+    nb = [-(-int(s) // b0) * b0 for s in stone.shape]
+    pad = np.zeros(nb, bool)
+    pad[:stone.shape[0], :stone.shape[1], :stone.shape[2]] = stone
+    has = []
+    for b in CYL_LEVELS:
+        m = [k // b for k in nb]
+        has.append(pad.reshape(m[0], b, m[1], b, m[2], b).any(axis=(1, 3, 5)))
+    b = CYL_LEVELS[-1]
+    m = has[-1].shape
+    nodes = np.argwhere(stone).astype(np.int32)
+    bl = nodes // b
+    lin = (bl[:, 0].astype(np.int64) * m[1] + bl[:, 1]) * m[2] + bl[:, 2]
+    order = np.argsort(lin, kind="stable")
+    start = np.concatenate([[0], np.cumsum(np.bincount(lin, minlength=m[0] * m[1] * m[2]))])
+    res = (has, nodes[order], start)
+    model.__dict__["_cyl_blocks"] = (stone, res)
+    return res
+
+
+def _unique_rows(X):
+    """(the rows of X that differ bit for bit, the index of each row of X among them)."""
+    X = np.ascontiguousarray(X, float)
+    v = X.view(np.dtype((np.void, X.dtype.itemsize * X.shape[1]))).ravel()
+    _, first, inv = np.unique(v, return_index=True, return_inverse=True)
+    return X[first], np.asarray(inv).reshape(-1)
+
+
+def _cyl_dist_rows(P, tip, a, r, t0, t1) -> np.ndarray:
+    """cylinder_distance with a cylinder per row (a bound for culling only: its rounding differs by ~1e-13 mm)."""
+    v = P - tip
+    t = np.einsum("ij,ij->i", v, a)
+    rho = np.linalg.norm(v - t[:, None] * a, axis=1)
+    dr = rho - r
+    dt = np.maximum(t0 - t, t - t1)
+    out = np.hypot(np.maximum(dr, 0.0), np.maximum(dt, 0.0))
+    ins = (dr <= 0) & (dt <= 0)
+    out[ins] = np.maximum(dr[ins], dt[ins])
+    return out
+
+
+def _seg_dot(v, A, st, multi=None):
+    """Per segment s (rows st[s]:st[s+1]): v[rows] @ A[s], the same call as the one-cylinder code (the matrix-vector
+    product rounds otherwise than an elementwise sum, so it is kept). numpy takes a one-row product on another path
+    (a dot product) that rounds otherwise than the matrix-vector one (measured 2026-12-05); multi[s] True: the
+    segment's rows are read as part of a longer matrix (cylinder_gaps' screen reads a subset of a segment), so a lone
+    row is read as a two-row product (the matrix-vector path, whose rows do not depend on their neighbours)."""
+    t = np.empty(len(v))
+    for s in range(len(st) - 1):
+        a_, b_ = st[s], st[s + 1]
+        if b_ - a_ == 1 and multi is not None and multi[s]:
+            t[a_] = (v[[a_, a_]] @ A[s])[0]
+        elif b_ > a_:
+            t[a_:b_] = v[a_:b_] @ A[s]
+    return t
+
+
+def _cyl_value_grad_rows(X, tip, a, r, t0, t1, st, A, multi=None):
+    """_cyl_value_grad with a cylinder per row (tip, a (n, 3); r, t0, t1 (n,)): the same operations row by row."""
+    v = X - tip
+    t = _seg_dot(v, A, st, multi)
+    w = v - t[:, None] * a
+    rho = np.linalg.norm(w, axis=1)
+    u = np.where(rho[:, None] > 1e-12, w / np.maximum(rho, 1e-12)[:, None], 0.0)
+    p = tip + np.clip(t, t0, t1)[:, None] * a + np.minimum(rho, r)[:, None] * u
+    e = X - p
+    f = np.linalg.norm(e, axis=1)
+    out = f > 1e-9
+    g = np.where(out[:, None], e / np.maximum(f, 1e-12)[:, None], 0.0)
+    ins = ~out
+    if ins.any():
+        terms = np.stack([rho[ins] - r[ins], t0[ins] - t[ins], t[ins] - t1[ins]], axis=1)
+        k = np.argmax(terms, axis=1)
+        f[ins] = terms[np.arange(len(k)), k]
+        gi = np.where((k == 0)[:, None], u[ins], np.where((k == 1)[:, None], -a[ins], a[ins]))
+        g[ins] = gi
+    return f, g, p
+
+
+def cylinder_gaps(model: "StockModel", tips, axes, r, t0, t1, reach) -> np.ndarray:
+    """cylinder_gap of many cylinders at once (tips, axes (n, 3); r, t0, t1, reach (n,)): the same values, bit for bit
+    (the same operations per node row; only the Python loop around them is gone). A cylinder whose rows hold no
+    number to compare (NaN) is read by cylinder_gap itself.
+
+    Nodes left out, and why the value stays: cylinder_gap reads the least cube bound over the asked nodes, those
+    with d - h < dmin (d: a node's distance to the cylinder, dmin the least d in the box). The distance to a convex
+    set is 1-Lipschitz, so every node of a block of nodes (CYL_LEVELS: coarse blocks, then the halves of those kept)
+    has d >= d(centre) - hd (hd: half the block's diagonal), and a block that lies wholly in the box and holds a stone
+    node gives dmin <= d(centre) + hd = U. A block with d(centre) - hd > min U + h + CYL_CULL_EPS holds only nodes
+    with d - h > dmin: none is asked and none is the least, so leaving it out changes neither dmin, nor the asked
+    set, nor any value read (the order of the nodes does not matter either: a least is exact)."""
+    tips = np.asarray(tips, float).reshape(-1, 3)
+    axes = np.asarray(axes, float).reshape(-1, 3)
+    n = len(tips)
+    r, t0, t1, reach = (np.asarray(x, float).reshape(n) for x in (r, t0, t1, reach))
+    out = np.empty(n)
+    if not n:
+        return out
+    stone = getattr(model, "stone_all", model.stone)
+    # the axis as cylinder_gap takes it (a / |a|) and as cylinder_cube_distance takes it again (a / |a| once more)
+    ua, inv = _unique_rows(axes)
+    A1u, A2u = np.empty_like(ua), np.empty_like(ua)
+    for j, a in enumerate(ua):
+        a = a / np.linalg.norm(a)
+        A1u[j] = a
+        A2u[j] = a / np.linalg.norm(a)
+    A1, A2 = A1u[inv], A2u[inv]
+    A = tips + A1 * t0[:, None]
+    B = tips + A1 * t1[:, None]
+    lo = np.minimum(A, B) - r[:, None] - reach[:, None]
+    hi = np.maximum(A, B) + r[:, None] + reach[:, None]
+    i0 = np.maximum(np.floor((lo - model.origin) / model.cell).astype(int), 0)
+    i1 = np.minimum(np.ceil((hi - model.origin) / model.cell).astype(int) + 1, model.shape)
+    best = reach - model.h
+    out[:] = best
+    h, half = model.h, model.cell / 2.0
+
+    def flush(js, cnt, N):
+        if not len(js):
+            return
+        st = np.concatenate([[0], np.cumsum(cnt)])
+        seg = np.repeat(np.arange(len(js)), cnt)
+        jr = js[seg]
+        tip, a, rr, a0, a1 = tips[jr], A1[jr], r[jr], t0[jr], t1[jr]
+        # cylinder_distance, row by row
+        v = N - tip
+        t = _seg_dot(v, A1[js], st)
+        rho = np.linalg.norm(v - t[:, None] * a, axis=1)
+        dr = rho - rr
+        dt = np.maximum(a0 - t, t - a1)
+        d = np.hypot(np.maximum(dr, 0.0), np.maximum(dt, 0.0))
+        ins = (dr <= 0) & (dt <= 0)
+        d[ins] = np.maximum(dr[ins], dt[ins])
+        dmin = np.minimum.reduceat(d, st[:-1])
+        ask = d - h < dmin[seg]
+        cnt2 = np.bincount(seg[ask], minlength=len(js))
+        ok = cnt2 > 0
+        for j in js[~ok]:                       # nothing comparable (NaN): the one-cylinder code decides
+            out[j] = cylinder_gap(model, tips[j], axes[j], r[j], t0[j], t1[j], reach[j])
+        st2 = np.concatenate([[0], np.cumsum(cnt2)])
+        C = N[ask]
+        seg2 = seg[ask]
+        j2 = js[seg2]
+        tip2, a2, r2, b0, b1 = tips[j2], A2[j2], r[j2], t0[j2], t1[j2]
+        A2s = A2[js]
+
+        multi = cnt2 >= 2         # a segment read whole is a matrix-vector product unless it holds one row
+
+        def cube_bounds(rows):
+            # cylinder_cube_distance, row by row, on the rows `rows` (ascending) of C
+            s_ = seg2[rows]
+            stx = np.concatenate([[0], np.cumsum(np.bincount(s_, minlength=len(js)))])
+            Cx, tx_, ax_, rx_, ux_, vx_ = C[rows], tip2[rows], a2[rows], r2[rows], b0[rows], b1[rows]
+            f, g, p = _cyl_value_grad_rows(Cx, tx_, ax_, rx_, ux_, vx_, stx, A2s, multi)
+            lb_ = f - half * np.abs(g).sum(axis=1)
+            x = Cx
+            for _ in range(int(CUBE_STEPS)):
+                x = np.clip(p, Cx - half, Cx + half)
+                f, g, p = _cyl_value_grad_rows(x, tx_, ax_, rx_, ux_, vx_, stx, A2s, multi)
+                lb_ = np.maximum(lb_, f + np.einsum("ij,ij->i", g, Cx - x) - half * np.abs(g).sum(axis=1))
+            return lb_
+
+        if not CUBE_SCREEN:
+            lb = cube_bounds(np.arange(len(C)))
+        else:
+            # Screen (2026-12-05): a row's bound only rises over the steps (np.maximum), so its first bound lb0 is
+            # never above its final one. Per cylinder the row with the least lb0 is read in full first (M); a row
+            # with lb0 > M then has its final bound > M >= the least final bound, so it is not the least and is not
+            # read on (its lb0 stays in place: still > M, so the least is the same value). With finite inputs every
+            # value is a number; a cylinder with any input that is not keeps all its rows.
+            f, g, _ = _cyl_value_grad_rows(C, tip2, a2, r2, b0, b1, st2, A2s)
+            lb = f - half * np.abs(g).sum(axis=1)
+            fin = (np.isfinite(tips[js]).all(axis=1) & np.isfinite(A2s).all(axis=1) & np.isfinite(r[js]) &
+                   np.isfinite(t0[js]) & np.isfinite(t1[js]))[seg2] & np.isfinite(lb)
+            nz = np.nonzero(cnt2)[0]
+            mm = np.full(len(js), np.nan)
+            mm[nz] = np.minimum.reduceat(lb, st2[:-1][nz])
+            cand = np.nonzero(fin & (lb == mm[seg2]))[0]
+            _, first = np.unique(seg2[cand], return_index=True)
+            K = cand[first]                                    # per cylinder with finite rows: its least lb0 row
+            M = np.full(len(js), np.inf)
+            lbK = cube_bounds(K) if len(K) else np.empty(0)
+            M[seg2[K]] = lbK
+            keep = ~(fin & (lb > M[seg2]))
+            keep[K] = False
+            rest = np.nonzero(keep)[0]
+            lb[K] = lbK
+            if len(rest):
+                lb[rest] = cube_bounds(rest)
+        if ok.any():
+            cmin = np.minimum.reduceat(lb, st2[:-1][ok])
+            jo = js[ok]
+            out[jo] = np.where(cmin < best[jo], cmin, best[jo])      # min(best, c.min()) as Python's min
+
+    live = np.nonzero(np.all(i1 > i0, axis=1))[0]
+    if READS is not None:
+        # recorded before either path runs (the compiled culling below returns early): the stone node box of every
+        # cylinder that reads any, the boxes both paths read within
+        _read_boxes(model, i0[live], i1[live])
+    has, nodes, start = _stone_blocks(model, stone)
+    fn = _core_cyl_candidates()
+    if fn is not None and len(CYL_LEVELS) == 2:
+        # the block culling compiled (partfield.cpp cylinder_candidates: the culling above, and the nodes with
+        # d - h > dmin + CYL_CULL_EPS left out, which are neither asked nor the least): every node the read below
+        # asks, and its least one, is among the candidates, so dmin, the asked set and every value read are the same
+        o = np.asarray(model.origin, float)
+        box = np.ascontiguousarray(np.hstack([i0, i1]), dtype=np.int64)
+        cnt, G = fn(np.ascontiguousarray(has[0]), np.ascontiguousarray(has[-1]), np.ascontiguousarray(nodes),
+                    np.ascontiguousarray(start, dtype=np.int64), int(CYL_LEVELS[0]), int(CYL_LEVELS[-1]),
+                    float(o[0]), float(o[1]), float(o[2]), float(model.cell), int(stone.shape[0]),
+                    int(stone.shape[1]), int(stone.shape[2]), np.ascontiguousarray(tips), np.ascontiguousarray(A1),
+                    np.ascontiguousarray(r), np.ascontiguousarray(t0), np.ascontiguousarray(t1), box, float(h),
+                    float(CYL_CULL_EPS), _cyl_threads(n))
+        cnt = np.asarray(cnt, np.int64)
+        js_all = np.nonzero(cnt)[0]
+        ends = np.cumsum(cnt[js_all])
+        a = 0
+        while a < len(js_all):
+            b = max(int(np.searchsorted(ends, (ends[a - 1] if a else 0) + CYL_FLUSH_ROWS, side="right")), a + 1)
+            js = js_all[a:b]
+            r0, r1 = (int(ends[a - 1]) if a else 0), int(ends[b - 1])
+            flush(js, cnt[js], model.origin + np.asarray(G[r0:r1], np.int64) * model.cell)
+            a = b
+        return out
+    shp = np.asarray(stone.shape)
+    kids = np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)])
+    for c0 in range(0, len(live), CYL_PAIRS):
+        jl = live[c0:c0 + CYL_PAIRS]
+        # the coarsest blocks with stone in each cylinder's box
+        b = CYL_LEVELS[0]
+        bj0, bj1 = i0[jl] // b, (i1[jl] - 1) // b + 1
+        Bs = [np.argwhere(has[0][p[0]:q[0], p[1]:q[1], p[2]:q[2]]) + p for p, q in zip(bj0, bj1)]
+        cb = np.array([len(x) for x in Bs])
+        if not cb.sum():
+            continue
+        Bc = np.concatenate(Bs)
+        pj = np.repeat(jl, cb)
+        Uj = np.full(n, np.inf)
+        for lv, b in enumerate(CYL_LEVELS):
+            if lv:
+                # the children (half the side) of the blocks kept, those holding stone
+                Bc = (Bc[:, None, :] * 2 + kids[None]).reshape(-1, 3)
+                pj = np.repeat(pj, 8)
+                s_ = has[lv][Bc[:, 0], Bc[:, 1], Bc[:, 2]]
+                Bc, pj = Bc[s_], pj[s_]
+            # the blocks that can hold neither the nearest node nor an asked one are left out (docstring)
+            hd = (b - 1) / 2.0 * model.cell * math.sqrt(3.0)          # a block's nodes lie within hd of its centre
+            db = _cyl_dist_rows(model.origin + (Bc * b + (b - 1) / 2.0) * model.cell, tips[pj], A1[pj], r[pj],
+                                t0[pj], t1[pj])
+            lo_n = Bc * b
+            full = np.all(lo_n >= i0[pj], axis=1) & np.all(np.minimum(lo_n + b, shp) <= i1[pj], axis=1)
+            np.minimum.at(Uj, pj[full], db[full] + hd)
+            Uj[pj[~np.isfinite(db)]] = -np.inf                    # a NaN distance: every block of it stays
+            keep = ~(db - hd > np.where(Uj[pj] == -np.inf, np.inf, Uj[pj]) + h + CYL_CULL_EPS)
+            Bc, pj = Bc[keep], pj[keep]
+        # the stone nodes of the finest blocks kept, those in the cylinder's box
+        m = has[-1].shape
+        lin = (Bc[:, 0] * m[1] + Bc[:, 1]) * m[2] + Bc[:, 2]
+        kc = start[lin + 1] - start[lin]
+        pos = np.repeat(start[lin] - np.concatenate([[0], np.cumsum(kc)[:-1]]), kc) + np.arange(int(kc.sum()))
+        G = nodes[pos]
+        pn = np.repeat(pj, kc)
+        inb = np.all(G >= i0[pn], axis=1) & np.all(G < i1[pn], axis=1)
+        G, pn = G[inb], pn[inb]
+        if not len(pn):
+            continue
+        o = np.argsort(pn, kind="stable")                  # children reorder the blocks: one run per cylinder
+        G, pn = G[o], pn[o]
+        js, cnt = np.unique(pn, return_counts=True)
+        flush(js, cnt, model.origin + G.astype(np.int64) * model.cell)
+    return out
+
+
 class StockGuard:
     """A planner backend around another: its checks plus the rigid tool bodies against the stone present before the
     step (module text). Everything else is the inner backend's (ik, cell, table, the cutter state)."""
@@ -1390,7 +2264,7 @@ class StockGuard:
     ARM_MOVE_MM = 4.0         # motion checks: largest arm point motion between two checked joint samples
 
     def __init__(self, inner, robot, work, F, yaw0: float, model: StockModel, stack: List[tuple],
-                 clearance: Dict[str, float], arm_caps=None):
+                 clearance: Dict[str, float], arm_caps=None, arm_mesh=None):
         from .statue_ops import CutterGuard
         self._cg = CutterGuard
         self.inner, self.robot = inner, robot
@@ -1439,23 +2313,61 @@ class StockGuard:
             self._arm_r_cat = self._arm_r[order]
             self._arm_link_idx = np.concatenate([np.full(len(self._arm_sel[ln]), i)
                                                  for i, ln in enumerate(self.arm.links)])
+            self._arm_off = np.concatenate([[0], np.cumsum([len(self._arm_sel[ln]) for ln in self.arm.links])[:-1]])
+        # the links' real collision meshes (arm_meshes): they decide where the capsules are under the clearance
+        self._mesh = {ln: mesh_cover(T) for ln, T in (arm_mesh or {}).items()
+                      if self.arm is not None and ln in self.arm.links and len(T)}
 
     def __getattr__(self, name):
+        if name.startswith("in_collision"):       # a batch check the guard lacks would skip its own checks (O96)
+            raise AttributeError(name)
         return getattr(self.inner, name)
-
     @property
     def checks_collision(self):
         return True
 
     # the pose maths of the cutter guard (part frame, table angle undone)
     def place_part(self, work, yaw: float):
-        self._placed_yaw = float(yaw)
         f = getattr(self.inner, "place_part", None)
         if f is not None:
-            f(work, yaw)
+            f(work, yaw)                     # positioner fix 12: remembered only once the inner backend placed it
+        self._placed_yaw = float(yaw)
 
     def _angle_now(self) -> float:
-        return self._cg._angle_now(self)
+        return self._CG()._angle_now(self)  # positioner fix 12: not self._cg (a guard made without __init__ has none)
+
+    def _held_angle(self):
+        return self._CG()._held_angle(self)
+
+    def _held_pair(self):
+        return self._CG()._held_pair(self)
+
+    # positioner fix 11: axis values as the cutter guard reads them (statue_ops.CutterGuard._axis_rows: one angle, or an
+    # (E1, E2) pair on a two-axis positioner whose E2 is the guard's angle at the tilt its frames hold)
+    tilt = None
+
+    @staticmethod
+    def _CG():
+        from .statue_ops import CutterGuard         # not self._cg: a guard made without __init__ has none
+        return CutterGuard
+
+    def _tilt_ref(self):
+        return self._CG()._tilt_ref(self)
+
+    def _axis_rows(self, E, n: int):
+        return self._CG()._axis_rows(self, E, n)
+
+    def _guard_angle(self, e):
+        return self._CG()._guard_angle(self, e)
+
+    def _swept_angles(self, ea, eb):
+        return self._CG()._swept_angles(self, ea, eb)
+
+    def _swept_rows(self, EA, EB, n):
+        return self._CG()._swept_rows(self, EA, EB, n)
+
+    def _refuse(self, why: str, n: Optional[int] = None):
+        return self._CG()._refuse(self, why, n)
 
     def _base(self):
         return self._cg._base(self)
@@ -1469,8 +2381,8 @@ class StockGuard:
     def _part_poses_many(self, T, E):
         return self._cg._part_poses_many(self, T, E)
 
-    def _moves_hit(self, poses_at, m):
-        return self._cg._moves_hit(self, poses_at, m)
+    def _moves_hit(self, poses_at, m, hits_fn=None):
+        return self._cg._moves_hit(self, poses_at, m, hits_fn=hits_fn)
 
     # the check
     def gaps_at(self, tips, axes) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1480,18 +2392,10 @@ class StockGuard:
         n = len(tips)
         if not len(self._t) or not n:
             return np.full(n, np.inf), np.full(n, np.inf), np.full(n, -1)
-        out_m, out_g, out_b = np.empty(n), np.empty(n), np.empty(n, int)
-        for a in range(0, n, 20000):
-            P = tips[a:a + 20000, None, :] + axes[a:a + 20000, None, :] * self._t[None, :, None]
-            nd = (self._r + self._pad_of() + self._need)[None, :]
-            g = self.model.lower_bound(P, np.broadcast_to(nd, P.shape[:2])) - self._r[None, :] - \
-                self._pad_of()[None, :]
-            m = g - self._need[None, :]
-            out_m[a:a + 20000] = m.min(axis=1)
-            k = np.argmin(g, axis=1)
-            out_g[a:a + 20000] = g[np.arange(len(k)), k]
-            out_b[a:a + 20000] = self._body[k]
-        return out_m, out_g, out_b
+        G = self.body_gaps(tips, axes)
+        need = self._body_need()[None, :]
+        k = np.argmin(G, axis=1)
+        return (G - need).min(axis=1), G[np.arange(n), k], k
 
     def body_margins(self, tips, axes) -> Tuple[np.ndarray, np.ndarray]:
         """Per pose: the least (gap - clearance) over the bodies and the index (into the stack) of the body it is
@@ -1500,16 +2404,49 @@ class StockGuard:
         n = len(tips)
         if not len(self._t) or not n:
             return np.full(n, np.inf), np.full(n, -1)
-        out_m, out_b = np.empty(n), np.empty(n, int)
+        m = self.body_gaps(tips, axes) - self._body_need()[None, :]
+        k = np.argmin(np.where(np.isnan(m), -np.inf, m), axis=1)        # a NaN margin is the least
+        return m[np.arange(n), k], k
+
+    def _body_need(self) -> np.ndarray:
+        return np.array([self.clearance.get(cls, 0.0) for _, cls, _, _, _ in self.stack])
+
+    def body_gaps(self, tips, axes, refine: bool = True) -> np.ndarray:
+        """(n, bodies) lower bounds (mm) of the gap of each tool body (stack order) to the stone, pad included: the
+        least over the body's balls; where that is under the body's clearance (refine), the larger of it and the
+        exact finite cylinder against the stone nodes' cubes (cylinder_gap, less the body's largest motion pad)."""
+        tips, axes = np.atleast_2d(tips), np.atleast_2d(axes)
+        n, K = len(tips), len(self.stack)
+        G = np.empty((n, K))
+        pad = self._pad_of()
         for a in range(0, n, 20000):
             P = tips[a:a + 20000, None, :] + axes[a:a + 20000, None, :] * self._t[None, :, None]
-            nd = (self._r + self._pad_of() + self._need)[None, :]
-            m = self.model.lower_bound(P, np.broadcast_to(nd, P.shape[:2])) - self._r[None, :] - \
-                self._pad_of()[None, :] - self._need[None, :]
-            k = np.argmin(np.where(np.isnan(m), -np.inf, m), axis=1)        # a NaN margin is the least
-            out_m[a:a + 20000] = m[np.arange(len(k)), k]
-            out_b[a:a + 20000] = self._body[k]
-        return out_m, out_b
+            nd = (self._r + pad + self._need)[None, :]
+            g = self.model.lower_bound(P, np.broadcast_to(nd, P.shape[:2])) - self._r[None, :] - pad[None, :]
+            for k in range(K):
+                G[a:a + 20000, k] = g[:, self._body == k].min(axis=1)
+        if not refine:
+            return G
+        need = self._body_need()
+        rows, ks, rr, tt0, tt1, rch, pks = [], [], [], [], [], [], []
+        for k, (nm, cls, r, t0, t1) in enumerate(self.stack):
+            pk = float(pad[self._body == k].max())
+            ask = np.nonzero(G[:, k] - need[k] < 0)[0]                 # NaN stays (not known to be clear)
+            if not len(ask):
+                continue
+            reach = need[k] + pk + self.model.h + 1.0
+            rows.append(ask)
+            ks.append(np.full(len(ask), k))
+            for lst, v in ((rr, r), (tt0, t0), (tt1, t1), (rch, reach), (pks, pk)):
+                lst.append(np.full(len(ask), float(v)))
+        if rows:
+            # every (pose, body) pair at once (cylinder_gaps: the values of cylinder_gap, bit for bit)
+            i_, k_ = np.concatenate(rows), np.concatenate(ks)
+            c = cylinder_gaps(self.model, tips[i_], axes[i_], np.concatenate(rr), np.concatenate(tt0),
+                              np.concatenate(tt1), np.concatenate(rch)) - np.concatenate(pks)
+            g0 = G[i_, k_]
+            G[i_, k_] = np.where(c > g0, c, g0)                          # max(G, c) as Python's max: NaN G stays
+        return G
 
     def set_engagement(self, r: float, L: float, ball: bool, lim: float, tool: str = "") -> None:
         self.engage = {"r": float(r), "L": float(L), "ball": bool(ball), "lim": float(lim), "tool": str(tool)}
@@ -1530,7 +2467,7 @@ class StockGuard:
 
     def _hits_at(self, tips, axes) -> np.ndarray:
         m, _, _ = self.gaps_at(tips, axes)
-        bad = ~(m >= 0)                      # a NaN margin is a hit (not known to be clear)
+        bad = ~(m > 0)                       # at the clearance is a hit (touch is a hit); NaN is a hit
         self.checks += len(bad)
         self.hit_count += int(bad.sum())
         return bad
@@ -1547,7 +2484,7 @@ class StockGuard:
         for c0 in range(0, len(rest), 4096):          # in chunks: the arm's sample arrays are large
             r_ = rest[c0:c0 + 4096]
             if self.arm is not None:
-                out[r_] = ~(self.arm_gaps(Q[r_], E[r_])[0] >= 0)
+                out[r_] = ~(self.arm_gaps(Q[r_], E[r_])[0] > 0)
         return out
 
     def _to_part(self, E):
@@ -1564,9 +2501,10 @@ class StockGuard:
         X[:, 3, 3] = 1.0
         return X
 
-    def arm_gaps(self, Q, E):
+    def arm_gaps(self, Q, E, refine_below=None):
         """Per joint row: the least (gap - clearance) of the robot's links to the stone, the least gap (a lower
-        bound, mm) and the link of that gap."""
+        bound, mm) and the link of that gap. A link whose capsules read under refine_below (default: the arm
+        clearance; one value, or one per row) is read on its mesh cover where it has one (module text)."""
         Q = np.asarray(Q, float).reshape(-1, self.robot.dof)
         n = len(Q)
         if self.arm is None or not n:
@@ -1585,10 +2523,60 @@ class StockGuard:
         P = np.concatenate(Ps, axis=1)                      # (n, all arm samples, 3): one lookup
         # the capsules on the coarse bounds only (no exact part query: their radii reach hundreds of mm)
         d = self.model.lower_bound(P) - self._arm_r_cat[None, :] - self.arm_pad
-        k = np.argmin(d, axis=1)
-        g = d[np.arange(n), k]
-        which = self._arm_link_idx[k]
-        return g - need, g, [lks[k] if k >= 0 else "" for k in which]
+        d = np.where(np.isnan(d), -np.inf, d)
+        G = np.minimum.reduceat(d, self._arm_off, axis=1)    # (n, links): the least capsule gap per link
+        thr = np.broadcast_to(np.asarray(need if refine_below is None else refine_below, float), (n,))   # per row
+        for i, ln in enumerate(lks):
+            cov = self._mesh.get(ln)
+            if cov is None:
+                continue
+            rows = np.nonzero(~(G[:, i] >= thr))[0]
+            if len(rows):
+                T = np.einsum("nij,njk->nik", X[rows], fr[ln][rows])
+                G[rows, i] = np.maximum(G[rows, i], self._mesh_gaps(cov, T, thr[rows]))
+        k = np.argmin(G, axis=1)
+        g = G[np.arange(n), k]
+        return g - need, g, [lks[j] for j in k]
+
+    FINE_CHUNK = 2_000_000    # points per lower-bound lookup (memory only)
+
+    def _mesh_gaps(self, cov: "MeshCover", T, thr: float) -> np.ndarray:
+        """Per link pose T (r, 4, 4, link -> part frame, mm): a lower bound of the gap of the link's mesh to the
+        stone, less arm_pad: the least over the coarse balls, a coarse ball under thr read by its fine balls (the
+        larger of the two bounds; a NaN reads as in the stone)."""
+        R, t = T[:, :3, :3], T[:, :3, 3]
+        out = np.empty(len(T))
+        thr = np.broadcast_to(np.asarray(thr, float), (len(T),))       # one threshold per pose, or one for all
+        step = max(1, self.FINE_CHUNK // max(len(cov.c), 1))
+        for s in range(0, len(T), step):
+            Rs, ts = R[s:s + step], t[s:s + step]
+            P = np.einsum("nij,mj->nmi", Rs, cov.c) + ts[:, None, :]
+            dc = self.model.lower_bound(P) - cov.r[None, :] - self.arm_pad
+            dc = np.where(np.isnan(dc), -np.inf, dc)
+            rr, jj = np.nonzero(dc < thr[s:s + step, None])
+            cnt = cov.start[jj + 1] - cov.start[jj]
+            a = 0
+            while a < len(rr):                               # the fine balls of the coarse balls under thr
+                b = a + max(int(np.searchsorted(np.cumsum(cnt[a:]), self.FINE_CHUNK, side="right")), 1)
+                r_, j_, c_ = rr[a:b], jj[a:b], cnt[a:b]
+                own = np.repeat(np.arange(len(r_)), c_)
+                fi = np.repeat(cov.start[j_] - np.concatenate([[0], np.cumsum(c_)[:-1]]), c_) + np.arange(c_.sum())
+                Pf = np.einsum("kij,kj->ki", Rs[r_[own]], cov.fc[fi]) + ts[r_[own]]
+                df = self.model.lower_bound(Pf) - cov.fr[fi] - self.arm_pad
+                best = np.full(len(r_), np.inf)
+                np.minimum.at(best, own, np.where(np.isnan(df), -np.inf, df))
+                dc[r_, j_] = np.maximum(dc[r_, j_], best)
+                a = b
+            out[s:s + step] = dc.min(axis=1)
+        return out
+
+    def _table_reach(self) -> float:
+        """Upper bound (mm) of how far any arm capsule or mesh-cover point can sit from the turntable rotation axis,
+        including the root-to-joint-1 chain offsets (O98) and any setup frame translation in _base()."""
+        if self.arm is None:
+            return 0.0
+        b_mm = max(float(np.linalg.norm(self.work[:3, 3])), float(np.linalg.norm(self._base()[:3, 3]))) * 1000.0
+        return b_mm + float(getattr(self.arm, "base_reach", self.arm.reach.max(initial=0.0)))
 
     def _arm_swept(self, qa, qb, ea, eb) -> bool:
         """The robot's links on the joint motion qa -> qb (table ea -> eb), sampled so that no link point moves more
@@ -1596,7 +2584,7 @@ class StockGuard:
         if self.arm is None:
             return False
         dq = np.abs(np.asarray(qb, float) - np.asarray(qa, float))
-        rt = float(np.linalg.norm(self.work[:3, 3]) * 1000.0 + self.arm.reach.max(initial=0.0))
+        rt = self._table_reach()
         move = float(dq @ self.arm.reach) + abs(float(eb) - float(ea)) * rt
         n = max(int(math.ceil(move / self.ARM_MOVE_MM)), 1)
         if n > self.SWEPT_MAX:
@@ -1606,12 +2594,152 @@ class StockGuard:
         E = float(ea) + (float(eb) - float(ea)) * t
         keep, self.arm_pad = self.arm_pad, min(0.5 * move / n, 0.5 * self.ARM_MOVE_MM)
         try:
-            return bool((~(self.arm_gaps(Q, E)[0] >= 0)).any())
+            return bool((~(self.arm_gaps(Q, E)[0] > 0)).any())
         finally:
             self.arm_pad = keep
 
+    def arm_moves_hit(self, QA, QB, EA, EB, endpoints_checked: bool = False) -> np.ndarray:
+        """Batched swept check of the robot's links on QA[j] -> QB[j] (table EA[j] -> EB[j] rad). Uses an upper bound
+        on each link's arc length (chord bound plus curvature bound, capped by the joint-reach bound) to size the
+        samples at <= ARM_MOVE_MM, screens in chunks with arm_pad = 0.5 * ARM_MOVE_MM, and refines any hit with
+        _arm_swept."""
+        QA = np.asarray(QA, float).reshape(-1, self.robot.dof)
+        QB = np.asarray(QB, float).reshape(-1, self.robot.dof)
+        m = len(QA)
+        out = np.zeros(m, bool)
+        if self.arm is None or not m:
+            return out
+        EA = np.asarray(EA, float).reshape(m)
+        EB = np.asarray(EB, float).reshape(m)
+        dq = np.abs(QB - QA)
+        de = np.abs(EB - EA)
+        rt = self._table_reach()
+        mv = dq @ self.arm.reach + de * rt
+        omega = dq.sum(axis=1) + de
+        if not hasattr(self, "_arm_local_max"):
+            self._arm_local_max = np.array([
+                max(float(np.linalg.norm(self._arm_p[self._arm_sel[ln]], axis=1).max()),
+                    float(np.linalg.norm(self._mesh[ln].fc, axis=1).max()) if ln in self._mesh else 0.0)
+                for ln in self.arm.links
+            ])
+        fa, fb = self.arm.frames(QA), self.arm.frames(QB)
+        Xa, Xb = self._to_part(EA), self._to_part(EB)
+        chord = np.zeros(m)
+        for li, ln in enumerate(self.arm.links):
+            Ta = np.einsum("nij,njk->nik", Xa, fa[ln])
+            Tb = np.einsum("nij,njk->nik", Xb, fb[ln])
+            dt = np.linalg.norm(Tb[:, :3, 3] - Ta[:, :3, 3], axis=1)
+            dR = np.linalg.norm((Tb[:, :3, :3] - Ta[:, :3, :3]).reshape(m, 9), axis=1)
+            chord = np.maximum(chord, dt + self._arm_local_max[li] * dR)
+        arc = np.minimum(mv, chord + (2.0 / 3.0) * omega * mv)
+        n = np.maximum(1, np.ceil(arc / self.ARM_MOVE_MM)).astype(np.int64)
+        too = n > self.SWEPT_MAX
+        out[too] = True
+        need_sample = (~too) & (n > 1 if endpoints_checked else np.ones(m, bool))
+        cand0 = np.nonzero(need_sample)[0]
+        if not len(cand0):
+            return out
+        keep, self.arm_pad = self.arm_pad, 0.5 * self.ARM_MOVE_MM
+        try:
+            need = self.clearance.get("arm", 0.0)
+            req = 0.5 * arc[cand0] + 2.0 * self.model.cell
+            ma = np.empty(len(cand0))
+            mb = np.empty(len(cand0))
+            for c0 in range(0, len(cand0), 4096):
+                sl = cand0[c0:c0 + 4096]
+                # the links read on their meshes under need + req of the row's own move (b4add89: the largest req
+                # of the chunk). The screen asks only ma, mb >= 0 and > req: a link or coarse ball at or above
+                # need + req + 1e-6 passes both with and without its finer read, every other one is read alike, so
+                # safe and end_bad are the same (the cap at 80 mm is the same value either way)
+                rbj = need + np.minimum(req[c0:c0 + 4096] + 1e-6, 80.0)
+                # a joint row read once (the end of one move is the start of the next) under the larger of its
+                # thresholds; its value depends on that row and threshold only
+                QE = np.vstack([np.column_stack([QA[sl], EA[sl]]), np.column_stack([QB[sl], EB[sl]])])
+                u_, inv_ = _unique_rows(QE)
+                rb = None
+                if self._mesh:
+                    rb = np.full(len(u_), -np.inf)
+                    np.maximum.at(rb, inv_, np.concatenate([rbj, rbj]))
+                gu = self.arm_gaps(u_[:, :-1], u_[:, -1], refine_below=rb)[0][inv_]
+                ma[c0:c0 + 4096] = gu[:len(sl)]
+                mb[c0:c0 + 4096] = gu[len(sl):]
+            end_bad = (~(ma > 0)) | (~(mb > 0))
+            safe = (~end_bad) & (np.minimum(ma, mb) > req)
+            idx = cand0[~safe]
+            if len(idx):
+                cnt = (n[idx] - 1) if endpoints_checked else (n[idx] + 1)
+                pos = np.repeat(np.arange(len(idx)), cnt)
+                jj = idx[pos]
+                off = np.repeat(np.cumsum(cnt) - cnt, cnt)
+                num = (np.arange(int(cnt.sum())) - off) + (1 if endpoints_checked else 0)
+                ts = num / np.repeat(n[idx], cnt)
+                Qs = QA[jj] + (QB[jj] - QA[jj]) * ts[:, None]
+                Es = EA[jj] + (EB[jj] - EA[jj]) * ts
+                bad = np.zeros(len(jj), bool)
+                for c0 in range(0, len(jj), 4096):
+                    bad[c0:c0 + 4096] = ~(self.arm_gaps(Qs[c0:c0 + 4096], Es[c0:c0 + 4096])[0] > 0)
+                cand = np.zeros(m, bool)
+                np.logical_or.at(cand, jj, bad)
+            else:
+                cand = np.zeros(m, bool)
+            cand[cand0[end_bad]] = True
+        finally:
+            self.arm_pad = keep
+        for r in np.nonzero(cand)[0]:
+            out[r] = self._arm_swept(QA[r], QB[r], float(EA[r]), float(EB[r]))
+        return out
+
+    def cut_moves_hit(self, QA, QB, EA, EB, TA=None, TB=None, endpoints_checked: bool = False) -> np.ndarray:
+        """True per cutting move j where a rigid tool body (shank, holder, spindle; never the cutting flutes) or a
+        robot link meets the stone present on the posted straight TCP motion or on the joint motion (O99)."""
+        QA = np.asarray(QA, float).reshape(-1, self.robot.dof)
+        QB = np.asarray(QB, float).reshape(-1, self.robot.dof)
+        m = len(QA)
+        if not m:
+            return np.zeros(0, bool)
+        EA = np.asarray(EA, float).reshape(m)
+        EB = np.asarray(EB, float).reshape(m)
+        TA_ = self.robot.tcp_many(QA) if TA is None else np.asarray(TA, float).reshape(m, 4, 4)
+        TB_ = self.robot.tcp_many(QB) if TB is None else np.asarray(TB, float).reshape(m, 4, 4)
+
+        def body_hits(tips, axes):
+            return StockGuard._hits_at(self, tips, axes)
+
+        out = np.zeros(m, bool)
+        if len(self._t):
+            from .statue_ops import _rotmat, _rotvec
+            rel = np.einsum("nji,njk->nik", TA_[:, :3, :3], TB_[:, :3, :3])
+            rv = _rotvec(rel)
+
+            def pose_at(j, t):
+                R = np.einsum("nij,njk->nik", TA_[j, :3, :3], _rotmat(rv[j] * t[:, None]))
+                T = np.zeros((len(j), 4, 4))
+                T[:, :3, :3] = R
+                T[:, :3, 3] = TA_[j, :3, 3] + (TB_[j, :3, 3] - TA_[j, :3, 3]) * t[:, None]
+                T[:, 3, 3] = 1.0
+                return self._part_poses_many(T, EA[j] + (EB[j] - EA[j]) * t)
+
+            out |= np.asarray(self._moves_hit(pose_at, m, hits_fn=body_hits), bool)
+            rest_j = np.nonzero(~out)[0]
+            if len(rest_j):
+                QAr, QBr, EAr, EBr = QA[rest_j], QB[rest_j], EA[rest_j], EB[rest_j]
+
+                def joint_at(j, t):
+                    Q = QAr[j] + (QBr[j] - QAr[j]) * t[:, None]
+                    return self._part_poses_many(self.robot.tcp_many(Q), EAr[j] + (EBr[j] - EAr[j]) * t)
+
+                out[rest_j] |= np.asarray(self._moves_hit(joint_at, len(rest_j), hits_fn=body_hits), bool)
+        rest_a = np.nonzero(~out)[0]
+        if len(rest_a) and self.arm is not None:
+            out[rest_a] |= self.arm_moves_hit(QA[rest_a], QB[rest_a], EA[rest_a], EB[rest_a],
+                                              endpoints_checked=endpoints_checked)
+        return out
+
     def in_collision(self, q, e1=None) -> bool:
-        if self.hits([q], [self._angle_now() if e1 is None else e1])[0]:
+        ang, why = self._held_angle() if e1 is None else self._guard_angle(e1)
+        if why:
+            return self._refuse(why)
+        if self.hits([q], [ang])[0]:
             return True
         from .planner import collides
         return collides(self.inner, q, e1)
@@ -1619,11 +2747,19 @@ class StockGuard:
     def in_collision_many(self, Q, e1=None, certify: bool = True) -> np.ndarray:
         from .planner import collides_many
         Q = np.asarray(Q, float).reshape(-1, self.robot.dof)
-        E = np.broadcast_to(np.asarray(self._angle_now() if e1 is None else e1, float), (len(Q),))
+        if e1 is None:
+            a0, why = self._held_angle()
+            if why:
+                return self._refuse(why, len(Q))
+            rows, E = None, np.full(len(Q), a0)
+        else:
+            rows, E, why = self._axis_rows(e1, len(Q))
+            if why:
+                return self._refuse(why, len(Q))
         out = self.hits(Q, E)
         rest = np.nonzero(~out)[0]
         if len(rest):
-            out[rest] = collides_many(self.inner, Q[rest], None if e1 is None else np.asarray(E)[rest])
+            out[rest] = collides_many(self.inner, Q[rest], None if rows is None else np.asarray(rows)[rest])
         return out
 
     def joint_moves_hit(self, QA, QB, EA, EB) -> np.ndarray:
@@ -1633,20 +2769,51 @@ class StockGuard:
         return self._cg.pose_moves_hit(self, TA, TB, EA, EB)
 
     def extra_swept(self, qa, qb, ea=None, eb=None) -> bool:
-        ea = self._angle_now() if ea is None else float(ea)
-        eb = ea if eb is None else float(eb)
-        if bool(self.joint_moves_hit([qa], [qb], [ea], [eb])[0]) or self._arm_swept(qa, qb, ea, eb):
+        ab, why = self._swept_angles(ea, eb)
+        if why:
+            return self._refuse(why)
+        a, b = ab
+        if bool(self.joint_moves_hit([qa], [qb], [a], [b])[0]) or self._arm_swept(qa, qb, a, b):
             return True
-        f = getattr(self.inner, "extra_swept", None)
+        f = getattr(self.inner, "extra_swept", None)       # positioner fix 12: the axis values as given (pairs stay pairs)
         return bool(f(qa, qb, ea, eb)) if f is not None else False
 
     def in_collision_swept(self, qa, qb, ea=None, eb=None) -> bool:
-        ea_ = self._angle_now() if ea is None else float(ea)
-        eb_ = ea_ if eb is None else float(eb)
+        ab, why = self._swept_angles(ea, eb)
+        if why:
+            return self._refuse(why)
+        ea_, eb_ = ab
         if bool(self.joint_moves_hit([qa], [qb], [ea_], [eb_])[0]) or self._arm_swept(qa, qb, ea_, eb_):
             return True
-        return bool(self.inner.in_collision_swept(qa, qb, ea, eb))
+        from .planner import collides_swept
+        return collides_swept(self.inner, qa, qb, ea, eb)
 
+    def in_collision_swept_many(self, A, B, EA=None, EB=None) -> np.ndarray:
+        """in_collision_swept of every segment A[k] -> B[k]: the guard's own checks on all, the inner batch check
+        only on the segments the guard passed (same verdicts as row by row). EA / EB: angles, or (E1, E2) pairs on a
+        two-axis positioner (CutterGuard._axis_rows); the inner backend gets them as given."""
+        A = np.asarray(A, float).reshape(-1, self.robot.dof)
+        B = np.asarray(B, float).reshape(-1, self.robot.dof)
+        n = len(A)
+        out = np.zeros(n, bool)
+        if not n:
+            return out
+        ra, rb, ea, eb, why = self._swept_rows(EA, EB, n)
+        if why:
+            return self._refuse(why, n)
+        out[:] = np.asarray(self.joint_moves_hit(A, B, ea, eb), bool)
+        for k in np.nonzero(~out)[0]:
+            out[k] = self._arm_swept(A[k], B[k], ea[k], eb[k])
+        rest = np.nonzero(~out)[0]
+        if len(rest):
+            many = getattr(self.inner, "in_collision_swept_many", None)
+            if many is not None and EA is None and EB is None:
+                out[rest] = np.asarray(many(A[rest], B[rest]), bool)
+            else:
+                from .planner import collides_swept
+                out[rest] = [collides_swept(
+                    self.inner, A[k], B[k], None if ra is None else ra[k], None if rb is None else rb[k]) for k in rest]
+        return out
 
 # ------------------------------------------------------------------------------------------------ the step
 def _cell_of(backend):
@@ -1711,7 +2878,8 @@ def wrap(backend, robot, work, F, yaw0: float, p: dict, station, part, tool=None
     caps = arm_capsules(cell, robot) if cell is not None else None
     if not caps:
         notes.append(("arm_not_covered", {}))
-    sg = StockGuard(backend, robot, work, F, yaw0, model, stack, need, caps or None)
+    mesh = arm_meshes(cell, robot) if caps else None
+    sg = StockGuard(backend, robot, work, F, yaw0, model, stack, need, caps or None, mesh)
     if got is not None:
         sg.set_engagement(*got)
     else:
@@ -1778,30 +2946,55 @@ def stock_text(model: StockModel, stack) -> str:
 def cell_gaps(cell, Q, E=None, band_mm: float = GAP_BAND_MM) -> Tuple[np.ndarray, List[str], List[str]]:
     """Per joint row: the least distance (mm) of a rigid link (a body class, cell_limits.body_class) to a fixed
     obstacle (the part, the table, the other obstacles) within band_mm (inf beyond), the link and the obstacle.
-    Tesseract distance query (contact distance band_mm) on its own discrete manager."""
+    Tesseract distance query (contact distance band_mm) on its own discrete manager; each distance is Bullet's less
+    robot.TOUCH_TOL_MM (a lower bound, the cell's touch rule)."""
     from tesseract_robotics.tesseract_collision import (ContactRequest, ContactResultMap, ContactResultVector,
                                                         ContactTestType_ALL)
     from tesseract_robotics.tesseract_common import CollisionMarginData
     Q = np.asarray(Q, float).reshape(-1, len(cell.joint_names))
+    if hasattr(cell, "_refuse_bad_scene"):
+        cell._refuse_bad_scene()        # its own manager: no gap (inf reads as clear) on a cell with set-up errors
     n = len(Q)
     d = np.full(n, np.inf)
     bl, ob = [""] * n, [""] * n
     if not n:
         return d, bl, ob
-    if cell._mgr is None:
-        cell.in_collision(Q[0], 0.0, None if E is None else [float(E[0])])
+    # positioner fix 10: E is one row of external-axis values per joint row, (n, ne), or (n,) with one external joint
+    # (robot._ext_rows, never reshaped or copied to every axis); E None = the values the cell holds. On a cell with no
+    # external joint E is not used (no axis in the scene). Anything else raises ValueError with the reason.
+    ne = len(cell.ext_joints)
+    Er = None
+    if ne:
+        from ..positioner import real_check
+        from ..robot import _ext_rows
+        if E is None:
+            why = cell._stored_ext_problem()
+        else:
+            Ea, why = real_check(E, "E (the external-axis rows)")
+            if why is None:
+                Er, why = _ext_rows(Ea, n, ne, "E (the external-axis rows)")
+        if why:
+            raise ValueError("cell_gaps refused: " + why)
+    if cell._mgr is None:                       # the first check makes the state solver and the contact managers
+        cell.in_collision(Q[0], 0.0, None if Er is None else Er[0])
+        if cell._mgr is None:
+            raise ValueError("cell_gaps refused: the first check of the cell was refused ({})".format(cell.last_refusal))
     env = cell.env
     active = [str(x) for x in env.getActiveLinkNames()]
     mov = [a for a in active if cell_limits.body_class(a) is not None and not a.startswith("turntable")
-           and a != "part"]
+           and a != "part" and a not in cell.obstacles]           # a fixture an E1 table carries is an obstacle
     m = env.getDiscreteContactManager()
     m.setActiveCollisionObjects(mov)
-    m.setCollisionMarginData(CollisionMarginData(band_mm / 1000.0))
+    # Bullet's distance overestimates by up to the touch tolerance (robot.TOUCH_TOL_MM): the band is widened by it and
+    # every distance read less it (a lower bound), as the cell's contact margins (Cell.margin_data); a touch at the
+    # clearance never reads as a gap over it (touch-is-hit audit, S2: +0.0123 mm read on a touching relief)
+    from ..robot import TOUCH_TOL_MM
+    m.setCollisionMarginData(CollisionMarginData((band_mm + TOUCH_TOL_MM) / 1000.0))
     names = cell.joint_names + list(cell.ext_joints)
     acm = env.getAllowedCollisionMatrix()
     for i in range(n):
-        if cell.ext_joints:
-            e = [float(E[i])] * len(cell.ext_joints) if E is not None else list(cell.ext_values)
+        if ne:
+            e = np.asarray(cell.ext_values if Er is None else Er[i], np.float64).reshape(ne)
             cell._solver.setState(names, np.concatenate([Q[i], e]))
         else:
             cell._solver.setState(cell.joint_names, Q[i])
@@ -1817,7 +3010,7 @@ def cell_gaps(cell, Q, E=None, band_mm: float = GAP_BAND_MM) -> Tuple[np.ndarray
                 a, b = b, a
             if a not in mov or b in mov or acm.isCollisionAllowed(a, b):
                 continue
-            dist = float(vec[k].distance) * 1000.0
+            dist = float(vec[k].distance) * 1000.0 - TOUCH_TOL_MM
             if dist < d[i]:
                 d[i], bl[i], ob[i] = dist, a, b
     return d, bl, ob
@@ -1865,8 +3058,10 @@ def measure(station, robot, program, tools, part, backend, segs) -> Optional[dic
     tt = getattr(station, "turntable", None) or {}
     R_tab = float(tt.get("diameter", 0.0) or 0.0) * 500.0
     refs, caps = {}, None
+    mesh = None
     if cell is not None:
         caps = arm_capsules(cell, robot) or None
+        mesh = arm_meshes(cell, robot) if caps else None
     from . import catalog, spindles
     from .. import statue as S
     from . import statue_ops as SO
@@ -1882,7 +3077,7 @@ def measure(station, robot, program, tools, part, backend, segs) -> Optional[dic
                 continue
             st = program.steps[k]
             if k not in refs:
-                refs[k] = step_ref(station, program, k, st.kind)
+                refs[k] = step_ref(station, program, k, st.kind, part)
             ref = refs[k]
             model = model_of(ref, station, part) if ref and "rough" in ref else None
             if model is None:
@@ -1900,7 +3095,7 @@ def measure(station, robot, program, tools, part, backend, segs) -> Optional[dic
                 continue
             robot.tcp_offset = np.asarray(sg.tcp_offset, float)
             g = StockGuard(None, robot, work, np.eye(4), 0.0, model, stack,
-                           {c: table[(c, "stock")] for c in cell_limits.BODY_CLASSES}, caps)
+                           {c: table[(c, "stock")] for c in cell_limits.BODY_CLASSES}, caps, mesh)
             g._pad, g.arm_pad = 0.0, 0.0              # the gaps as they are (the planner kept the growth on top)
             Q = np.asarray(sg.q, float)
             E = np.asarray(sg.e1, float) if sg.e1 is not None else np.full(len(Q), float(sg.yaw))
@@ -1952,7 +3147,7 @@ def measure(station, robot, program, tools, part, backend, segs) -> Optional[dic
         robot.tcp_offset = tcp0
     ok_all = np.concatenate([np.asarray(sg.ok, bool) for sg in segs]) if segs else np.zeros(0, bool)
     # a measured sample whose gap is not a number is under its clearance (not known to be clear)
-    under = ok_all & measured_m & ~(out["stock"] >= need)
+    under = ok_all & measured_m & ~(out["stock"] > need)     # at the clearance is under it (touch is a hit)
     errors = []
     if under.any():
         i0 = int(np.nonzero(under)[0][np.argmin(np.nan_to_num(out["stock"][under], nan=-np.inf))])

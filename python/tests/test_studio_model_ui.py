@@ -71,7 +71,7 @@ def test_model_tab_builds_a_stack_and_evaluates_it_in_a_worker(qapp, studio):
     # studio.panels adds the tool cards as a tab of their own after these (the Tools list stays)
     from lithocam.studio import tool_grid_ui
     extra = [tool_grid_ui.TAB_TITLE] if "tool_grid_ui" in w.attached_panels else []
-    assert tabs == ["Operations", "Tools", "Model", "Select"] + extra
+    assert tabs == ["Operations", "Tools", "Model", "Select", "Cell setup"] + extra   # the Cell setup page (2026-12-06)
     w.objects_tabs.setCurrentWidget(m.panel)
     m.panel.new_stack("box")
     assert w.station.part_model["source"]["kind"] == "box" and m._timer.isActive()

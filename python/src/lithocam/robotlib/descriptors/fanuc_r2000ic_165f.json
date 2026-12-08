@@ -188,7 +188,7 @@
    "fanuc_r30ia",
    "fanuc_rj3"
   ],
-  "native": null,
+  "native": "fanuc",
   "default_post": "fanuc_r30ia"
  },
  "base_frame": {

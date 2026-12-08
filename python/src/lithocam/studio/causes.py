@@ -30,6 +30,14 @@ from a fixed list. The causes are asked in a fixed order, and the first that hol
                       part, a fixture, the robot itself).
   link                a node with no contact exists at the sample; the cut was not reached along the path (a joint
                       step over the limit from the cut before, no entry solved, the ladder's path).
+  trimmed_near_miss   not asked in the order above: set by studio.program where a roughing step's end posture keeps
+                      under the link clearance at every spin, posture and tilt (statue_ops.trim_step_ends, owner
+                      2026-12-02): the fewest end samples are dropped so the new end clears; the cut samples
+                      dropped carry this cause, for stage 2 and the rest machining.
+  beyond_tool_reach, joint_jump, rest_descent_in_stone   not asked in the order either: written as "left" rows of the
+                      roughing record by studio.statue_ops (rough_cut_report; the rest generator for the last: a
+                      statue_rest_rough run whose rapid from the safe plane down the tool axis to its first sample
+                      meets the stone before the setup with the cutting part, at every height under the plane).
 
 The ledger sums to the step's left-out cut samples. It reads the same backends the planner used (the stone guard,
 the wrist-limited view, the cell); it adds no check and changes no plan."""
@@ -42,14 +50,19 @@ import numpy as np
 
 CAUSES = ("rough_record", "table_allowance", "tool_body_stone_shank", "tool_body_stone_holder",
           "tool_body_stone_spindle", "joint_limit", "axis5_cap", "wrist_twist", "arm_stone", "cell_contact", "link",
-          "stone_engagement")
+          "stone_engagement", "trimmed_near_miss", "beyond_tool_reach", "joint_jump",
+          "rest_descent_in_stone")
 TEXT = {"rough_record": "roughing record", "table_allowance": "table allowance",
         "tool_body_stone_shank": "tool body against stone (shank)",
         "tool_body_stone_holder": "tool body against stone (holder)",
         "tool_body_stone_spindle": "tool body against stone (spindle)", "joint_limit": "joint limit",
         "axis5_cap": "axis 5 cap", "wrist_twist": "wrist twist allowance", "arm_stone": "arm against stone",
         "cell_contact": "cell or table contact", "link": "link refused or not followed",
-        "stone_engagement": "cutter meets stone over the engagement limit"}
+        "stone_engagement": "cutter meets stone over the engagement limit",
+        "trimmed_near_miss": "trimmed at a step end (near miss)",
+        "beyond_tool_reach": "beyond the tool's reach (not planned, stone kept)",
+        "joint_jump": "joint step over the cut limit from the sample before (not posted)",
+        "rest_descent_in_stone": "rest run: the rapid down the tool axis meets stone (run dropped)"}
 CABLE = ("axis5_cap", "wrist_twist", "table_allowance")       # the causes that are the cable allowance's
 
 
@@ -218,6 +231,44 @@ def add(total: Optional[dict], one: Optional[dict]) -> Optional[dict]:
         out["not_classified"] = int(out.get("not_classified", 0)) + int(one["not_classified"])
     elif total is not None and total.get("not_classified"):
         out["not_classified"] = int(total["not_classified"])
+    return out
+
+
+def unreachable_ledger(rows_by_setup: Dict[str, list], unreachable: int) -> Dict[str, object]:
+    """The cause ledger of a roughing program's unreachable samples (2026-12-02): the cut samples the O71 check
+    (statue_ops.rough_end_check) marks not reached, per setup, with one cause each (tool_body_stone_<class> or
+    arm_stone). `rows_by_setup` {setup index as text: [[x, y, z, cause, body, gap mm, clearance mm], ...]}
+    (ClPlan.unreachable_at). Samples not ok for any other reason (IK, the cell, a joint step) carry no cause here and
+    are counted as "not_classified" (unreachable less the rows). Returns {"total", "causes", "not_classified",
+    "setups": {setup: {"causes", "gap_mm": {cause: [min, median, max]}, "clearance_mm": {cause: value},
+    "bodies": {cause: {body: n}}, "rows"}}}."""
+    out: Dict[str, object] = {"total": 0, "causes": {}, "not_classified": 0, "setups": {}}
+    for su, rows in sorted(rows_by_setup.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0):
+        if not rows:
+            continue
+        cs: Dict[str, int] = {}
+        gaps: Dict[str, list] = {}
+        need: Dict[str, float] = {}
+        bodies: Dict[str, Dict[str, int]] = {}
+        for r in rows:
+            c = str(r[3])
+            cs[c] = cs.get(c, 0) + 1
+            if len(r) > 5 and r[5] is not None:
+                gaps.setdefault(c, []).append(float(r[5]))
+            if len(r) > 6 and r[6] is not None:
+                need[c] = float(r[6])
+            if len(r) > 4:
+                b = bodies.setdefault(c, {})
+                b[str(r[4])] = b.get(str(r[4]), 0) + 1
+        out["setups"][str(su)] = {
+            "causes": cs, "clearance_mm": need, "bodies": bodies,
+            "gap_mm": {c: [round(float(np.min(g)), 3), round(float(np.median(g)), 3), round(float(np.max(g)), 3)]
+                       for c, g in gaps.items() if g},
+            "rows": [list(r) for r in rows]}
+        out["total"] += len(rows)
+        for c, v in cs.items():
+            out["causes"][c] = out["causes"].get(c, 0) + v
+    out["not_classified"] = max(int(unreachable) - int(out["total"]), 0)
     return out
 
 

@@ -112,9 +112,9 @@ def main():
         widest = max(closed, key=lambda c: c["length_mm"])
         # the widest closed level section as a named selection; it fills the outline of a saw cut
         s.select("widest_level", ids=[widest["id"]], kind="closed_loop", op="disc_cut", method="contours", **kw)
-        p = s.program("Main")
+        p = s.program("Program1")
         p.add("disc_cut", selection="widest_level")
-        filled = s.apply_selections("Main")
+        filled = s.apply_selections("Program1")
         npts = filled[0]["filled"]["outline"].count(";") + 1
         station = s.save(str(out / "scan_contours.lcs.json"))
     except api.ApiError as e:

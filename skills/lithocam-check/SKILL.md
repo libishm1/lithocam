@@ -31,7 +31,7 @@ FIX.
 | station and program | `python skills/lithocam-check/scripts/lc_check.py station STATION.lcs.json [PROGRAM]` |
 | another dialect | add `--dialect cl` (or a plug-in post name) |
 | end-effector file | `python skills/lithocam-check/scripts/lc_check.py ee TOOL.json --robot ur10e` |
-| posted program | `python skills/lithocam-check/scripts/lc_check.py posted STATION.lcs.json Main.src` |
+| posted program | `python skills/lithocam-check/scripts/lc_check.py posted STATION.lcs.json Program1.src` |
 | a message you got | `python skills/lithocam-check/scripts/lc_check.py fix "MESSAGE"` |
 
 ## What `station` does

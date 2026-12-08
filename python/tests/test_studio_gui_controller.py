@@ -113,8 +113,12 @@ def test_dry_run_button_builds_saves_and_a_recorded_pass_sets_the_badge(qapp, mo
         w._controller_apply("max_lines", 200)
         monkeypatch.setattr(A.QFileDialog, "getExistingDirectory", lambda *a, **k: str(tmp_path))
         _g(w, QPushButton, "ctl_btn_dry").click()
-        names = sorted(f.name for f in tmp_path.iterdir())
+        # one program folder <chosen>/<package name>/ (owner decision 2026-12-06), nothing loose beside it
+        top = sorted(f.name for f in tmp_path.iterdir())
+        assert len(top) == 1 and top[0].startswith("DRY_RUN")
+        names = sorted(f.name for f in (tmp_path / top[0]).iterdir())
         assert len(names) >= 4 and all("DRY_RUN" in n for n in names)
+        assert "Posted: {} pages + wrapper".format(len(names) - 1) in w.log.toPlainText()
         assert _g(w, QPushButton, "ctl_btn_record").isEnabled()
         assert "Cartesian targets: PASS" in w.log.toPlainText()
         assert w._controller_record("refused", "OfficeLite", 2)               # a refusal is recorded, not a pass

@@ -136,7 +136,21 @@ def _params(tol: float, floor: float, radius: float):
     return p
 
 
+def _need_step(name: str, v, zero_ok: bool = False) -> float:
+    """A step (the distance between passes or levels) finite and over 0, or 0 where `zero_ok` (the generator's
+    automatic value); anything else never ends the passes (catalog.STEP_PARAMS). Raises ValueError naming it."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        f = float("nan")
+    if isinstance(v, bool) or not math.isfinite(f) or f < 0 or (f == 0 and not zero_ok):
+        raise ValueError("{} must be finite and greater than 0{} (got {!r}): a step of {} never ends the passes".format(
+            name, " (or 0, automatic)" if zero_ok else "", v, v))
+    return f
+
+
 def _zigzag(tool, mesh, rect, stepover, tol, floor) -> List[np.ndarray]:
+    _need_step("stepover", stepover)
     cutter = lc.cutter_of(tool)
     passes = zigzag_arrays(cutter, mesh, rect[0], rect[1], rect[2], rect[3], stepover, _params(tol, floor, cutter.radius))
     # a point without contact already carries the floor (PathParams.floor) as its z
@@ -557,6 +571,7 @@ def raster(tris, mesh, tool, stock, stepover=2.0, scallop=0.0, allowance=0.0, to
     """Zigzag finishing. boundary (see parse_boundary): the tool tip stays inside this xy rectangle or polygon, so the
     passes stop at a panel's border instead of running down the stock sides."""
     R = tool.diameter / 2
+    stepover = _need_step("stepover", stepover, zero_ok=scallop > 0 and tool.kind == lc.ToolKind.BallEndMill)
     if scallop > 0 and tool.kind == lc.ToolKind.BallEndMill:
         stepover = min(stepover, lc.max_stepover(R, scallop)) if stepover > 0 else lc.max_stepover(R, scallop)
     lo, hi = tris.reshape(-1, 3).min(0), tris.reshape(-1, 3).max(0)
@@ -588,6 +603,7 @@ def rough_plane(tris, mesh, tool, stock, stepdown=5.0, stepover=4.0, allowance=0
                 entry="plunge", ramp_angle=3.0, helix_radius=0.0, helix_pitch=1.0, **_) -> List[Move]:
     """Z-level roughing. entry: "plunge" (default), "ramp" (ramp_angle deg) or "helix" (helix_radius mm, 0 = the
     tool radius; helix_pitch mm per turn at most); see Entry."""
+    stepdown, stepover = _need_step("stepdown", stepdown), _need_step("stepover", stepover)
     lo = tris.reshape(-1, 3).min(0)
     rect = (stock["xmin"], stock["xmax"], stock["ymin"], stock["ymax"])
     base = _zigzag(tool, mesh, rect, max(stepover, 0.05), tolerance, lo[2])
@@ -621,7 +637,7 @@ def face(tris, mesh, tool, stock, depth=1.0, stepover=0.0, allowance=0.0, tolera
          entry="plunge", ramp_angle=3.0, helix_radius=0.0, helix_pitch=1.0, **_) -> List[Move]:
     """Face milling at stock top - depth. entry: see rough_plane."""
     R = tool.diameter / 2
-    so = stepover if stepover > 0 else 0.7 * tool.diameter
+    so = _need_step("stepover", stepover, zero_ok=True) or 0.7 * tool.diameter
     rect = (stock["xmin"] - R, stock["xmax"] + R, stock["ymin"] - R, stock["ymax"] + R)
     level = stock["zmax"] - depth
     base = _zigzag(tool, mesh, rect, so, tolerance, level)
@@ -668,6 +684,7 @@ def surfacing5(tris, mesh, tool, stock, stepover=2.0, lead=15.0, max_tilt=45.0, 
     with the axis: the robot planner checks them for collision."""
     if tool.kind != lc.ToolKind.BallEndMill:
         raise ValueError("5-axis surfacing needs a ball-end mill (got {})".format(lc.tool_kind_name(tool.kind)))
+    stepover = _need_step("stepover", stepover)
     R = tool.diameter / 2
     cutter = lc.cutter_of(tool)
     lo, hi = tris.reshape(-1, 3).min(0), tris.reshape(-1, 3).max(0)
@@ -943,6 +960,7 @@ def _orient(loop: np.ndarray, climb: bool) -> np.ndarray:
 
 
 def _levels(top: float, bottom: float, stepdown: float) -> List[float]:
+    stepdown = _need_step("stepdown", stepdown)
     out, z = [], top - stepdown
     while z > bottom + _EPS:
         out.append(z)
@@ -1029,6 +1047,7 @@ def waterline(tris, mesh, tool, stock, stepdown=1.0, allowance=0.0, tolerance=0.
     """Constant-Z finishing loops on the drop-cutter contour of every level from the part's top down to its floor,
     `stepdown` apart. min_slope_deg > 0 keeps only the parts of the loops on ground at least that steep (the steep
     region grown by `overlap` mm). direction: "climb" or "conventional" for a clockwise (M3) spindle."""
+    stepdown = _need_step("stepdown", stepdown)
     fld = _Field(tris, mesh, tool, allowance, cell)
     mask = None
     if min_slope_deg > 0:
@@ -1055,6 +1074,8 @@ def steep_shallow_paths(tris, mesh, tool, stock, threshold_deg=40.0, overlap=1.0
     Each family covers its region grown by `overlap` mm, so the two overlap in a band 2 * overlap wide.
     stepdown <= 0 picks stepover * tan(threshold): on the shallowest steep ground the waterline levels are then
     `stepover` apart horizontally, like the raster passes."""
+    stepover = _need_step("stepover", stepover)
+    stepdown = _need_step("stepdown", stepdown, zero_ok=True)
     th = min(max(float(threshold_deg), 1.0), 89.0)
     if stepdown <= 0:
         stepdown = stepover * math.tan(math.radians(th))

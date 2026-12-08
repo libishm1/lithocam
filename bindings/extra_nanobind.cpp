@@ -194,6 +194,113 @@ static void lithocam_bind_extra(nb::module_& m) {
             nb::arg("points"), "Lower bounds of the distance from each point (n, 3) to the solid.");
 
     m.def(
+        "edt_sq_3d",
+        [](nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu> D, int threads) {
+            const std::size_t n0 = D.shape(0), n1 = D.shape(1), n2 = D.shape(2), n = n0 * n1 * n2;
+            float* buf = new float[n ? n : 1];
+            nb::capsule owner(buf, [](void* p) noexcept { delete[] static_cast<float*>(p); });
+            {
+                nb::gil_scoped_release unlocked;
+                std::copy(D.data(), D.data() + n, buf);
+                edt_sq_3d(buf, n2, n1, n0, threads);   // numpy C order: the last axis is the fastest
+            }
+            return nb::ndarray<nb::numpy, float, nb::ndim<3>>(buf, {n0, n1, n2}, owner);
+        },
+        nb::arg("grid"), nb::arg("threads") = 0,
+        "Exact squared Euclidean distance transform of a C-contiguous float32 (nx, ny, nz) grid of squared source costs "
+        "over all three axes (partfield.cpp edt_line; values >= 5e29 count as infinite). Returns a new array.");
+    m.def(
+        "stone_grid_bound",
+        [](nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> P,
+           nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu> g,
+           nb::ndarray<const bool, nb::ndim<3>, nb::c_contig, nb::device::cpu> hot, double ox, double oy, double oz,
+           double cell, double h, int threads) {
+            if (P.shape(1) != 3) throw std::invalid_argument("stone_grid_bound: points (n, 3)");
+            for (int d = 0; d < 3; ++d)
+                if (g.shape(d) < 2 || hot.shape(d) + 1 != g.shape(d))
+                    throw std::invalid_argument("stone_grid_bound: hot must be the grid less one per axis");
+            const std::size_t n = P.shape(0);
+            std::unique_ptr<double[]> out(new double[n > 0 ? n : 1]);
+            std::uint8_t* ins = new std::uint8_t[n > 0 ? n : 1];
+            nb::capsule owner(ins, [](void* p) noexcept { delete[] static_cast<std::uint8_t*>(p); });
+            {
+                nb::gil_scoped_release unlocked;
+                const std::int64_t shape[3] = {std::int64_t(g.shape(0)), std::int64_t(g.shape(1)),
+                                               std::int64_t(g.shape(2))};
+                const double og[3] = {ox, oy, oz};
+                stone_grid_bound(P.data(), n, g.data(), reinterpret_cast<const std::uint8_t*>(hot.data()), shape, og,
+                                 cell, h, out.get(), ins, threads);
+            }
+            const std::size_t shape1[1] = {n};
+            return nb::make_tuple(owned<1>(std::move(out), shape1),
+                                  nb::ndarray<nb::numpy, bool, nb::ndim<1>>(reinterpret_cast<bool*>(ins), 1, shape1,
+                                                                             owner));
+        },
+        nb::arg("points"), nb::arg("grid"), nb::arg("hot"), nb::arg("ox"), nb::arg("oy"), nb::arg("oz"),
+        nb::arg("cell"), nb::arg("h"), nb::arg("threads") = 0,
+        "The stone guard's trilinear lower bound (stock_guard.StockModel._grid_bound) at points (n, 3) float64 on a "
+        "C-contiguous float32 node grid with its bool hot cells (grid less one per axis): (values, inside). A point "
+        "outside the grid's cells has inside False and value 0 (the caller reads it). The same doubles as the numpy "
+        "code. The GIL is released while it runs.");
+    m.def(
+        "cylinder_candidates",
+        [](nb::ndarray<const bool, nb::ndim<3>, nb::c_contig, nb::device::cpu> has0,
+           nb::ndarray<const bool, nb::ndim<3>, nb::c_contig, nb::device::cpu> has1,
+           nb::ndarray<const std::int32_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> nodes, InI64 start,
+           std::int64_t b0, std::int64_t b1, double ox, double oy, double oz, double cell, std::int64_t s0,
+           std::int64_t s1, std::int64_t s2, nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> tips,
+           nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> axes, In1 r, In1 t0, In1 t1,
+           nb::ndarray<const std::int64_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> box, double h, double eps,
+           int threads) {
+            const std::size_t n = tips.shape(0);
+            if (tips.shape(1) != 3 || axes.shape(0) != n || axes.shape(1) != 3 || r.shape(0) != n ||
+                t0.shape(0) != n || t1.shape(0) != n || box.shape(0) != n || box.shape(1) != 6)
+                throw std::invalid_argument("cylinder_candidates: tips, axes (n, 3), r, t0, t1 (n,), box (n, 6)");
+            if (nodes.shape(1) != 3 || b0 <= 0 || b1 <= 0 || b0 % b1 != 0 ||
+                start.shape(0) != has1.shape(0) * has1.shape(1) * has1.shape(2) + 1)
+                throw std::invalid_argument("cylinder_candidates: block arrays do not match");
+            CylinderGrid G;
+            G.origin[0] = ox;
+            G.origin[1] = oy;
+            G.origin[2] = oz;
+            G.cell = cell;
+            G.shape[0] = s0;
+            G.shape[1] = s1;
+            G.shape[2] = s2;
+            G.b0 = b0;
+            G.b1 = b1;
+            for (int d = 0; d < 3; ++d) {
+                G.m0[d] = std::int64_t(has0.shape(d));
+                G.m1[d] = std::int64_t(has1.shape(d));
+            }
+            G.has0 = reinterpret_cast<const std::uint8_t*>(has0.data());
+            G.has1 = reinterpret_cast<const std::uint8_t*>(has1.data());
+            G.nodes = nodes.data();
+            G.start = start.data();
+            auto* cnt = new std::vector<std::int64_t>();
+            auto* nd = new std::vector<std::int32_t>();
+            {
+                nb::gil_scoped_release unlocked;
+                cylinder_candidates(G, n, tips.data(), axes.data(), r.data(), t0.data(), t1.data(), box.data(), h,
+                                    eps, *cnt, *nd, threads);
+            }
+            if (cnt->capacity() == 0) cnt->reserve(1);      // a valid pointer for an empty result
+            if (nd->capacity() == 0) nd->reserve(3);
+            nb::capsule oc(cnt, [](void* p) noexcept { delete static_cast<std::vector<std::int64_t>*>(p); });
+            nb::capsule on(nd, [](void* p) noexcept { delete static_cast<std::vector<std::int32_t>*>(p); });
+            const std::size_t sc[1] = {n};
+            const std::size_t sn[2] = {nd->size() / 3, 3};
+            return nb::make_tuple(nb::ndarray<nb::numpy, std::int64_t, nb::ndim<1>>(cnt->data(), 1, sc, oc),
+                                  nb::ndarray<nb::numpy, std::int32_t, nb::ndim<2>>(nd->data(), 2, sn, on));
+        },
+        nb::arg("has0"), nb::arg("has1"), nb::arg("nodes"), nb::arg("start"), nb::arg("b0"), nb::arg("b1"),
+        nb::arg("ox"), nb::arg("oy"), nb::arg("oz"), nb::arg("cell"), nb::arg("s0"), nb::arg("s1"), nb::arg("s2"),
+        nb::arg("tips"), nb::arg("axes"), nb::arg("r"), nb::arg("t0"), nb::arg("t1"), nb::arg("box"), nb::arg("h"),
+        nb::arg("eps"), nb::arg("threads") = 0,
+        "Candidate stone nodes of the stone guard's exact cylinder read (stock_guard.cylinder_gaps): (count per "
+        "cylinder int64, nodes (N, 3) int32 grid indices in cylinder order). Every node that read may ask, and its "
+        "least one, is among them. The GIL is released while it runs.");
+    m.def(
         "build_part_field",
         [](InD verts, InI64 vert_off, InI32 faces, InI64 face_off, double cell, double pad, double eps,
            std::size_t max_nodes, int threads) {

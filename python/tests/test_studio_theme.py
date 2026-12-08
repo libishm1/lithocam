@@ -203,6 +203,20 @@ def test_the_two_ruled_badges_carry_their_white_letter_and_stay_distinct(look):
     assert _delta_e(theme.c("badge_planned", look), theme.c("cat_setup", look)) >= 10
 
 
+@pytest.mark.parametrize("look", ["light", "dark"])
+def test_every_category_badge_carries_its_white_letter_and_is_in_the_contrast_table(look):
+    """The white letters of the category badges (toolbar, Operations chips, card accents) are text: 4.5 to 1 on
+    every category colour, and every category pair is in theme.CONTRAST_PAIRS so the table keeps checking them
+    (UI skills test F6, 2026-12-05: 2.5-axis was 3.45 to 1, Holes 3.58, Robot 4.17, 3-axis 4.20, Stone 4.34)."""
+    white = theme.c("badge_letter", look)
+    low = {tok: round(theme.contrast(white, theme.c(tok, look)), 2) for tok in theme.CATEGORY_TOKEN.values()
+           if theme.contrast(white, theme.c(tok, look)) < 4.5}
+    assert not low, low
+    pairs = {(f, g) for f, g, need in theme.CONTRAST_PAIRS if need >= 4.5}
+    missing = [tok for tok in theme.CATEGORY_TOKEN.values() if ("badge_letter", tok) not in pairs]
+    assert not missing, missing
+
+
 # ---------------------------------------------------------------- every widget in both looks
 def _walk(w, look):
     """The colours the window shows, against the table of `look`. Returns the faults."""

@@ -27,6 +27,10 @@ PARAMS = {
 # five dressing measurements (docs/STATUE_MILLING.md, studio.cell_limits).
 EXAMPLE_CABLE = {"wrist": {"measured_deg": 270.0, "date": "EXAMPLE, not a measurement"},
                  "table": {"measured_deg": 360.0, "date": "EXAMPLE, not a measurement"}}
+# The body clearance per rigid body class (owner's ruling of 2026-12-05: without it nothing is posted for the
+# machine). EXAMPLE values: 0 mm = contact only, the gap the planner keeps when none is entered; enter the
+# least gaps of your cell (mm per class: shank, holder, spindle, arm).
+EXAMPLE_BODY_CLEARANCE = {"shank": 0.0, "holder": 0.0, "spindle": 0.0, "arm": 0.0}
 
 
 def _bootstrap():
@@ -78,6 +82,7 @@ def main():
     try:
         s = api.Session.open(str(repo / "examples" / "studio" / "wire_turntable_{}.lcs.json".format(P["ROBOT"])))
         s.set_cable_allowance(EXAMPLE_CABLE)            # EXAMPLE values, see EXAMPLE_CABLE
+        s.set_body_clearance(EXAMPLE_BODY_CLEARANCE)     # EXAMPLE values, see EXAMPLE_BODY_CLEARANCE
         if P["ROBOT"].startswith("kr"):
             s.set_generation(P["KUKA_GENERATION"], note="ops_wire PARAMS")
         name = s.programs()[0]
@@ -86,6 +91,9 @@ def main():
             if st["kind"] == "wire_ruled":
                 prog.set(i, faces=str(P["FACES"]), max_step_deg=P["MAX_STEP_DEG"],
                          piece_mass_limit_kg=P["PIECE_MASS_LIMIT_KG"])
+        # EXAMPLE link limits, unwind data, safe height and approach (studio.link_limits; no default)
+        from lithocam.studio.link_limits import set_example_link_data
+        set_example_link_data(s.station)
         r = s.simulate(name, collisions=True)
         print(r.summary())
         for pc in r.pieces[:6]:
@@ -96,10 +104,15 @@ def main():
         if not r.ok:
             raise SystemExit("FIX: wire plan not OK ({} errors); run lc_check.py station on the station".format(
                 len(r.errors)))
-        text = s.post(name)
+        text = s.post(name, sim_only=True)
     except api.ApiError as e:
         raise SystemExit("FIX: " + str(e).splitlines()[0])
-    (out / (name + ".txt")).write_text(text, encoding="utf-8")
+    # the one program writer: read back from disk before it is moved into place (round 7, decision 3)
+    from lithocam.studio import program as _program, progwrite
+    try:
+        progwrite.write_files([(out / (name + ".txt"), text)], (out / (name + ".txt")).stem)
+    except _program.PostRefused as e:
+        raise SystemExit("FIX: " + str(e).splitlines()[0])
     print("PASS ops_wire: wire_ruled on {}, {} samples, {} freed piece(s), {} posted lines, {:.1f} s".format(
         P["ROBOT"], r.samples, len(r.pieces), len(text.splitlines()), time.perf_counter() - t0))
 

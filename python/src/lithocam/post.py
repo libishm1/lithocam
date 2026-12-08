@@ -7,6 +7,11 @@ the controller runs the configuration lithocam checked. Design notes: docs/POSTP
 
 Record kinds (`Rec.kind`, data keys):
   start(name) end() comment(text) tool(id, tcp: 4x4 in metres, mass kg) speed(linear mm/s, joint 0..1)
+  tool_length(id, nominal_mm, tol_mm, axis: unit vector in the flange frame, tcp: the nominal 4x4 in metres): a
+  manual length entry after a tool change (studio.toolchange): the program asks for the measured stickout (URScript
+  request_float_from_operator, KRL HALT with LC_LEN set in the variable display, RAPID TPReadNum), stops while it
+  is outside nominal +/- tol (TOOLCHANGE_LENGTH_OUT_OF_TOLERANCE) and moves the TCP by (measured - nominal) along
+  the axis. Joint targets are not changed by it; Cartesian targets (movep, LIN, MoveL) use the measured TCP
   movej(q rad) movel(q rad, pose 4x4 m in the robot base frame) pause(seconds; -1 = wait for the operator;
   text: the operator's instruction, posted as a popup, a comment and HALT, TPWrite and Stop, or a comment and M0)
   io_set(port, value) io_wait(port, value) gripper(width mm, force N) call(name)
@@ -22,7 +27,8 @@ motion; no stop. URScript has no external axis and refuses such records. The con
 $EX_AX_NUM and $ETx machine data, ABB mechanical unit and its activation) is cell configuration that lithocam does not
 write: the programs say so in a PLACEHOLDER comment. `external_axes` reads E1 back.
 
-Dialects: "urscript" (Universal Robots), "krl" (KUKA KRC), "rapid" (ABB IRC5), "cl" (neutral text, one record per
+Dialects: "urscript" (Universal Robots), "krl" (KUKA KRC), "rapid" (ABB IRC5), "fanuc" (FANUC TP .LS, joint
+positions only: lithocam.post_fanuc), "cl" (neutral text, one record per
 line; also the round-trip format for tests), "gcode" (ISO milling G-code for a 3-axis or 5-axis machine described
 by a MillMachine JSON; see `write_gcode`).
 
@@ -36,6 +42,7 @@ from __future__ import annotations
 import json
 import bisect
 import math
+import re
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -43,6 +50,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from . import cell_io
+from .realnum import real_array, real_scalar
 
 PROCESS_KINDS = ("spindle", "water", "air", "wire", "tool_change", "extruder")   # extruder: lithocam.printing
 
@@ -54,16 +62,130 @@ class Rec:
 
 
 def rotvec(R: np.ndarray) -> np.ndarray:
-    c = max(-1.0, min(1.0, (np.trace(R) - 1) / 2))
-    a = math.acos(c)
-    if a < 1e-12:
-        return np.zeros(3)
-    if math.pi - a < 1e-6:
-        B = (R + np.eye(3)) / 2
-        k = int(np.argmax(np.diag(B)))
-        v = B[:, k] / math.sqrt(max(B[k, k], 1e-300))
-        return v / np.linalg.norm(v) * a
-    return np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]]) / (2 * math.sin(a)) * a
+    """Rotation vector (axis x angle, angle in [0, pi]) of a rotation matrix, accurate to rounding level at every
+    angle (audit round 3: acos of the trace loses half the digits near pi). Angle: atan2(|skew part| / 2,
+    (trace - 1) / 2). Axis: below 90 deg the skew part; from 90 deg the column of the symmetric part
+    (R + R^T) / 2 - cos(a) I = (1 - cos(a)) k k^T with the largest diagonal, its sign from the skew part."""
+    R = np.asarray(R, dtype=float)[:3, :3]
+    w = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])      # 2 sin(a) k
+    s, c = float(np.linalg.norm(w)) / 2.0, (float(np.trace(R)) - 1.0) / 2.0
+    a = math.atan2(s, c)
+    if c > 0.0:
+        return np.zeros(3) if s == 0.0 else w * (a / (2.0 * s))
+    S = (R + R.T) / 2.0 - c * np.eye(3)
+    i = int(np.argmax(np.diag(S)))
+    k = S[:, i] / math.sqrt(max(float(S[i, i]), 1e-300))
+    k = k / np.linalg.norm(k)
+    if float(k @ w) < 0.0:
+        k = -k
+    return k * a
+
+
+# URScript rotation vectors, finding F3 (lithocam_office record URSIM_UR10E_2026-12-06.md, audit round 2): URSim 5.26.3
+# ends a pose whose posted rotation vector is longer than pi (the tool-down 3.141593) at the rotation of angle
+# 2 pi - |v| about the same axis, 2 (|v| - pi) off the posted rotation. The writer therefore posts every rotation
+# vector with length <= pi after the 6-decimal rounding (ur_rotvec6); the read-back refuses a longer one
+# (ur_long_rotvecs).
+UR_ROTVEC_DIGIT = 1e-6                 # the last posted digit
+
+
+def ur_rotvec6(R: np.ndarray) -> List[float]:
+    """The rotation vector of R as URScript posts it, length <= pi after rounding. Rule: v = rotvec(R); if |v| > pi,
+    v = -(2 pi - |v|) v / |v| (the same rotation); round each component to 6 decimals; while |v| > pi, step the
+    largest component's last digit toward zero. Error of the posted rotation against R: rounding <= sqrt(3) x 0.5e-6
+    rad, each step 1e-6 rad, at most 2 steps (the rounding excess <= 0.87e-6 shrinks by >= 1e-6 / sqrt(3) per step),
+    so <= 2.9e-6 rad (the exp map's differential has singular values <= 1); tool down (angle pi, posted 3.141592):
+    6.5e-7 rad."""
+    return ur_canonical_rotvec(rotvec(np.asarray(R, dtype=float)[:3, :3]))
+
+
+def ur_canonical_rotvec(v) -> List[float]:
+    """The rule of ur_rotvec6 on a rotation vector v (any length)."""
+    v = np.asarray(v, dtype=float)
+    a = float(np.linalg.norm(v))
+    if a > math.pi:
+        v = -(2.0 * math.pi - a) * v / a
+    r = [_r6(x) for x in v]
+    for _ in range(3):
+        if math.sqrt(sum(x * x for x in r)) <= math.pi:
+            break
+        i = max(range(3), key=lambda j: abs(r[j]))
+        r[i] = _r6(r[i] - math.copysign(UR_ROTVEC_DIGIT, r[i]))
+    return r
+
+
+def _r6(x) -> float:
+    """x rounded to the 6 posted decimals, -0.0 as 0.0 (a posted number never reads -0.000000)."""
+    return float("{:.6f}".format(float(x))) + 0.0
+
+
+def ur_num6(x) -> str:
+    """One posted URScript number: 6 decimals, never -0.000000."""
+    return "{:.6f}".format(_r6(x))
+
+
+def ur_p(T: np.ndarray) -> str:
+    """A URScript pose literal p[x, y, z, rx, ry, rz] (metres, 6 decimals, rotation vector by ur_rotvec6)."""
+    T = np.asarray(T, dtype=float)
+    return "p[{}]".format(", ".join(ur_num6(x) for x in list(T[:3, 3]) + ur_rotvec6(T[:3, :3])))
+
+
+_UR_STRING = r'"(?:[^"\\]|\\.)*"'
+
+
+def _ur_code(line: str) -> Optional[str]:
+    """The code of one URScript line: string literals emptied (escaped quotes inside them understood), the comment
+    removed. None when a quote is left unmatched (the line cannot be read; the read-backs refuse it)."""
+    import re
+    code = re.sub(_UR_STRING, '""', line)
+    code = code.split("#", 1)[0]
+    return None if code.replace('""', "").count('"') else code
+
+
+def _ur_split(line: str) -> Tuple[str, str]:
+    """(code, comment) of one URScript line: the comment starts at the first '#' outside a string literal (escaped
+    quotes understood). An unmatched quote leaves the rest of the line code. Audit round 4 (ursim_round4_audit.md):
+    the read-backs read motions and set_tcp in the code only (a commented-out movep or a `# set_tcp(...)` comment was
+    read as a statement); the `# q [...]` joint note of a pose move is read from the comment of its own line."""
+    q, esc = False, False
+    for i, ch in enumerate(line):
+        if q:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                q = False
+        elif ch == '"':
+            q = True
+        elif ch == "#":
+            return line[:i], line[i + 1:]
+    return line, ""
+
+
+def ur_long_rotvecs(text: str) -> List[str]:
+    """Read-back of F3: one line per pose literal p[...] of a URScript text whose rotation vector (its last three
+    numeric components) is longer than pi, and per line it cannot read. Comments and strings are ignored."""
+    import re
+    out = []
+    for ln, line in enumerate(text.splitlines(), 1):
+        code = _ur_code(line)
+        if code is None:
+            out.append("line {}: unmatched quote: the line cannot be read".format(ln))
+            continue
+        for m in re.finditer(r"\bp\s*\[([^\]]*)\]", code):
+            parts = m.group(1).split(",")
+            try:
+                v = [float(x) for x in parts[-3:]]
+            except ValueError:
+                continue
+            if not all(math.isfinite(x) for x in v):
+                out.append("line {}: a pose literal with a number that is not finite".format(ln))
+                continue
+            if len(parts) == 6 and math.sqrt(sum(x * x for x in v)) > math.pi:
+                out.append("line {}: rotation vector length {:.7f} > pi (URSim ends such a pose 2(|v| - pi) off)"
+                           .format(ln, math.sqrt(sum(x * x for x in v))))
+    return out
 
 
 def zyx_deg(R: np.ndarray):
@@ -270,9 +392,9 @@ KRL_C2_ANOUT = 1.0     # |$ANOUT| at most 1.0 (= 10 V): KSS 5.5 System Integrato
 def krl_check_name(name: str, what: str, gen: Optional[str]) -> None:
     """A KRL name of a generation with a sourced rule (KR C2, KR C4) is at most KRL_NAME_MAX characters, letters,
     digits, _ and $, not starting with a digit. Raises ValueError with the source."""
-    if gen not in KRL_GENERATIONS:
+    if gen is None:              # no generation stated: as before (owner rule, test_krl_generation)
         return
-    import re as _re
+    import re as _re             # KR C5 and any other generation without a sourced rule: the KR C2/C4 rule (round 9)
     n = str(name)
     if len(n) > KRL_NAME_MAX or not _re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", n):
         raise ValueError("the {} name '{}' is not a valid KRL name for {}: at most {} characters (it has {}), letters, "
@@ -319,14 +441,27 @@ def _krl_generation_lines(gen: Optional[str]) -> List[str]:
 def payload(d: Dict) -> Tuple[Optional[float], Optional[List[float]], Optional[List[float]]]:
     """(mass kg, centre of gravity mm in the flange frame, inertia [Ix, Iy, Iz] kg m2 about the centre of gravity)
     of a tool record; None where not known. A mass of None or <= 0 is unknown (no tool weighs nothing): ruling
-    D10, 2026-11-15. Record keys: mass, cog (mm), inertia (kg m2)."""
-    m = d.get("mass")
-    m = float(m) if m is not None and float(m) > 0 else None
-    cog = d.get("cog")
-    cog = [float(v) for v in cog] if cog is not None and len(cog) == 3 else None
-    J = d.get("inertia")
-    J = [float(v) for v in J] if J is not None and len(J) == 3 else None
+    D10, 2026-11-15. Record keys: mass, cog (mm), inertia (kg m2). A bool, a non-finite number or anything not a
+    number is not filled either (wiresaw fixes 4: an infinite mass was posted as a value). A number is a real number
+    only: an int, a float or a numpy real scalar (a bytearray, a 0-d array, a 1-element list or a complex is not one:
+    wiresaw fixes 6, finding 3), and one too large for a float (10**400) is not known either, never a raw
+    OverflowError (wiresaw fixes 7, finding 5). One check for every load number: realnum."""
+    m, _ = real_scalar(d.get("mass"))
+    m = m if m is not None and m > 0 else None
+    # the centre of gravity and the inertia: three finite numbers each (no bool, no text), the inertia's principal
+    # moments not below 0; else not known (a NaN centre of gravity and an infinite inertia were posted as values:
+    # wiresaw fixes 5, finding 2)
+    cog = _three_numbers(d.get("cog"))
+    J = _three_numbers(d.get("inertia"))
+    J = J if J is not None and min(J) >= 0.0 else None
     return m, cog, J
+
+
+def _three_numbers(v) -> Optional[List[float]]:
+    """[x, y, z] floats when `v` is a flat list or tuple, or a 1-d real array, of exactly three finite real numbers
+    (realnum.real_array), else None."""
+    a, _ = real_array(v, (3,))
+    return None if a is None else [float(x) for x in a]
 
 
 def _payload_gate(d: Dict, opt: Dict, dialect: str) -> Tuple[Optional[float], List[str]]:
@@ -338,13 +473,15 @@ def _payload_gate(d: Dict, opt: Dict, dialect: str) -> Tuple[Optional[float], Li
     tid = str(d.get("id", ""))
     notes = []
     if m is None:
+        # why it is not known, when the load data said (studio.cog: a stated value that is not a value)
+        why = " ({})".format(d["mass_text"]) if d.get("mass_text") else ""
         if not opt.get("allow_unknown_payload"):
-            raise ValueError("tool {}: the payload (spindle, holder and cutter mass) is not known, and the {} program "
+            raise ValueError("tool {}: the payload (spindle, holder and cutter mass) is not known{}, and the {} program "
                              "would carry it as load data. Enter the mass (the spindle preset or Station.spindle "
                              "mass_kg), or pass allow_unknown_payload=True to post a PLACEHOLDER to set on the "
-                             "controller".format(tid or "(unnamed)", dialect.upper()))
-        notes.append("PLACEHOLDER: payload of tool {} unknown: set the load data on the controller before "
-                     "running".format(tid))
+                             "controller".format(tid or "(unnamed)", why, dialect.upper()))
+        notes.append("PLACEHOLDER: payload of tool {} unknown{}: set the load data on the controller before "
+                     "running".format(tid, why))
     else:
         case = d.get("cog_case")
         if case == "placeholder":
@@ -422,9 +559,119 @@ def _text(s) -> str:
     return str(s).replace("\n", " ").replace('"', "'")
 
 
+# ---------------------------------------------------------------- encoding (round 7, decision 1)
+# Program names and identifiers are ASCII in every dialect, else the post is refused. Comment and message text is
+# written in ASCII: these letters by name, accented letters as their base letter (NFKD), anything else as "?". This
+# changes no motion; the read-back compares motion, and each changed comment is logged in the warnings.
+_TRANSLIT = {"°": "deg", "º": "deg", "µ": "u", "μ": "u", "×": "x", "÷": "/",
+             "±": "+/-", "–": "-", "—": "-", "−": "-", "‘": "'", "’": "'",
+             "“": "'", "”": "'", "…": "...", " ": " ", "ß": "ss", "æ": "ae",
+             "Æ": "AE", "œ": "oe", "Œ": "OE", "ø": "o", "Ø": "O", "ł": "l",
+             "Ł": "L", "đ": "d", "Đ": "D", "þ": "th", "Þ": "TH", "ð": "d", "Ð": "D"}
+DIALECT_NAMES = {"urscript": "URScript", "krl": "KRL", "rapid": "RAPID", "gcode": "G-code", "fanuc": "FANUC TP"}
+# where a comment starts (outside a string) in each dialect; G-code "(" comments end at ")"
+_COMMENT_START = {"urscript": "#", "krl": ";", "rapid": "!", "gcode": "(;", "fanuc": "!"}
+
+
+def ascii_text(s) -> str:
+    """Comment or message text in ASCII (see _TRANSLIT): '90° café' -> '90deg cafe'."""
+    import unicodedata
+    out = []
+    for ch in str(s):
+        if ch.isascii():
+            out.append(ch)
+        elif ch in _TRANSLIT:
+            out.append(_TRANSLIT[ch])
+        else:
+            base = unicodedata.normalize("NFKD", ch).encode("ascii", "ignore").decode("ascii")
+            out.append(base or "?")
+    return "".join(out)
+
+
+def check_text_bytes(name: str, data: bytes, dialect: str, eols, xml_bom: bool = False) -> str:
+    """"" when the bytes of a program file suit a controller that needs ASCII and one of the line ends `eols`
+    (studio.progwrite.BYTE_RULES; plug-in posts' files, posts_compat.adapter), else the reason naming the file.
+    xml_bom (plug-in posts): an XML file may start with the UTF-8 byte order mark before its declaration (the
+    Staubli SRS files of staubli_s6 do); every other byte must still be ASCII."""
+    name = Path(str(name)).name
+    if xml_bom and data.startswith(b"\xef\xbb\xbf<?xml"):
+        data = data[3:]
+    if not data.isascii():
+        k = next(i for i, b in enumerate(data) if b > 127)
+        line = data.count(b"\n", 0, k) + 1
+        return "{}: byte {} (line {}) is not ASCII; {} needs ASCII".format(name, k, line, dialect)
+    bad = next((i for i, b in enumerate(data) if (b < 32 and b not in (9, 10, 13)) or b == 127), None)
+    if bad is not None:      # round 8 (paged posts): VT, FF and other control bytes split lines for some readers
+        return "{}: byte {} (line {}) is the control character 0x{:02x}; {} needs printable text, tabs and line " \
+               "ends".format(name, bad, data.count(b"\n", 0, bad) + 1, data[bad], dialect)
+    crlf = data.count(b"\r\n")
+    lf, cr = data.count(b"\n") - crlf, data.count(b"\r") - crlf
+    if cr:
+        return "{}: a carriage return that does not end a line (CR alone or CR CR LF); {} needs {}".format(
+            name, dialect, " or ".join(repr(e) for e in eols))
+    if crlf and lf:
+        return "{}: mixed line ends ({} LF, {} CR LF); {} needs one kind".format(name, lf, crlf, dialect)
+    if crlf and "\r\n" not in eols:
+        return "{}: CR LF line ends; {} needs LF".format(name, dialect)
+    return ""
+
+
+def check_program_name(name, dialect: str) -> None:
+    """A program or module name must be ASCII (KRL DEF, RAPID MODULE, URScript def, the G-code program comment)."""
+    if dialect in DIALECT_NAMES and not str(name).isascii():
+        raise (GcodeError if dialect == "gcode" else ValueError)("not posted: program name '{}' must be ASCII for {}".format(name, DIALECT_NAMES[dialect]))
+
+
+def ascii_program(text: str, dialect: str, warnings: Optional[List[str]] = None) -> str:
+    """The posted text with comment and string text in ASCII (ascii_text). Non-ASCII outside a comment or a string is
+    an identifier: ValueError naming it and its line. Each changed comment or string goes to `warnings`."""
+    if dialect not in DIALECT_NAMES or text.isascii():
+        return text
+    starts, out, changed = _COMMENT_START[dialect], [], []
+    for n, line in enumerate(text.split("\n"), start=1):
+        if line.isascii():
+            out.append(line)
+            continue
+        buf, state, seg = [], "code", []        # state: code, string, comment, paren (G-code "( ... )")
+
+        def flush():
+            if seg:
+                s = "".join(seg)
+                t = ascii_text(s)
+                if t != s:
+                    changed.append("'{}' as '{}'".format(s.strip(), t.strip()))
+                buf.append(t)
+                seg.clear()
+        for ch in line:
+            if state == "code":
+                if ch in starts:
+                    state = "paren" if ch == "(" else "comment"
+                    buf.append(ch)
+                elif ch == '"' and dialect != "gcode":
+                    state = "string"
+                    buf.append(ch)
+                elif not ch.isascii():
+                    raise ValueError("not posted: line {} of the {} program '{}' has '{}' outside a comment or a "
+                                     "string; identifiers (names, tools, ports) must be ASCII".format(
+                                         n, DIALECT_NAMES[dialect], line.strip()[:60], ch))
+                else:
+                    buf.append(ch)
+            elif (state == "string" and ch == '"') or (state == "paren" and ch == ")"):
+                flush()
+                buf.append(ch)
+                state = "code"
+            else:
+                seg.append(ch)
+        flush()
+        out.append("".join(buf))
+    if warnings is not None:
+        for c in dict.fromkeys(changed):
+            warnings.append("comment written in ASCII for {}: {}".format(DIALECT_NAMES[dialect], c))
+    return "\n".join(out)
+
+
 def _uses_e1(recs: List[Rec]) -> bool:
-    return any((r.kind in ("movej", "movel") and r.data.get("e1") is not None) or
-               (r.kind == "table" and r.data.get("driven") == "e1") for r in recs)
+    return "e1" in axes_used(recs)
 
 
 def _e1(d) -> Optional[float]:
@@ -432,7 +679,103 @@ def _e1(d) -> Optional[float]:
     return None if v is None else float(v)
 
 
-def _ur_ops(ops) -> List[str]:
+MOTION_KINDS = ("movej", "movel", "movec")
+
+# The role of each external axis is declared, never inferred from the values (orchestrator ruling, positioner fix 5):
+# the station (studio.program.station_axes: Station.axes, the positioner model, a turntable driven "e1") writes it on
+# the start record as "axes": {"e1": role, "e2": role}; a caller posting records directly may pass the post option
+# axes={...} (it must agree with the start record). E1: "turntable" or "positioner_tilt"; E2: "positioner_turn" or
+# "extruder" (the printing extruder as a coordinated axis). A planned role (all but "extruder") is carried by every motion
+# once the records use it; the extruder's E2 is written where the print moves carry it.
+AXIS_ROLES = {"e1": ("turntable", "positioner_tilt"), "e2": ("positioner_turn", "extruder")}
+PLANNED_ROLES = ("turntable", "positioner_tilt", "positioner_turn")
+
+
+def axis_role_problems(axes, where: str = "axes") -> List[str]:
+    """Reasons a declaration of external axis roles is not valid ([] = valid). `where` names the field in the reasons."""
+    if axes is None:
+        return []
+    if not isinstance(axes, dict):
+        return ["{} must be a mapping {{\"e1\": role, \"e2\": role}}, not {!r}".format(where, axes)]
+    out = []
+    for k, v in axes.items():
+        if k not in AXIS_ROLES:
+            out.append("{}.{}: unknown external axis (known: e1, e2)".format(where, k))
+        elif v not in AXIS_ROLES[k]:
+            out.append("{}.{} = {!r}: the role is one of {}".format(where, k, v, ", ".join(AXIS_ROLES[k])))
+    if not out and (axes.get("e1") == "positioner_tilt") != (axes.get("e2") == "positioner_turn"):
+        out.append("{}: a positioner declares both e1 \"positioner_tilt\" and e2 \"positioner_turn\" (got {})".format(
+            where, axes))
+    return out
+
+
+def declared_axes(recs: List[Rec], options: Optional[Dict] = None) -> Dict[str, str]:
+    """The external axis roles the records declare (their start record's "axes") and the post option axes={...}; {}
+    when nothing is declared. Two declarations that differ, or an invalid one, raise ValueError naming the field."""
+    decl = [("the start record's axes", r.data["axes"]) for r in recs
+            if r.kind == "start" and r.data.get("axes") is not None]
+    if options and options.get("axes") is not None:
+        decl.append(("the post option axes", options["axes"]))
+    for where, d in decl:
+        bad = axis_role_problems(d, where)
+        if bad:
+            raise ValueError("not posted: " + "; ".join(bad))
+    found = [dict(d) for _, d in decl]
+    if any(d != found[0] for d in found[1:]):
+        raise ValueError("not posted: the external axis roles differ: " + "; ".join(
+            "{} {}".format(w, d) for w, d in decl))
+    return found[0] if found else {}
+
+
+def axes_used(recs: List[Rec]) -> tuple:
+    """The external axes the records write a value for: a motion's end or via point (e1, e1_via, e2, e2_via), and E1
+    for a table record driven "e1". Their meaning comes from declared_axes, never from this."""
+    mot = [r for r in recs if r.kind in MOTION_KINDS]
+    e1 = (any(r.data.get(k) is not None for r in mot for k in ("e1", "e1_via")) or
+          any(r.kind == "table" and r.data.get("driven") == "e1" for r in recs))
+    e2 = any(r.data.get(k) is not None for r in mot for k in ("e2", "e2_via"))
+    return tuple(k for k, on in (("e1", e1), ("e2", e2)) if on)
+
+
+def external_axis_problems(recs: List[Rec], axes: Optional[Dict[str, str]] = None) -> List[str]:
+    """Reasons the records cannot be posted with their external axes. `axes`: the declared roles (None: declared_axes
+    of the records). An axis the records write a value for with no declared role is refused, naming the field to fill
+    (Station.axes.e1 / .e2), never guessed. Once the records use an axis with a planned role (turntable, positioner),
+    every motion carries every declared planned axis, a movec also at its via point (e1_via, e2_via). A missing or
+    non-numeric value is a reason, never filled with a default (no 0, no 9E9, no hold the planner did not plan)."""
+    axes = declared_axes(recs) if axes is None else dict(axes)
+    used = axes_used(recs)
+    out = ["{} values are written, but no role is declared for {}: set Station.axes.{} (\"{}\"), or the start record's "
+           "axes".format(a.upper(), a.upper(), a, "\" or \"".join(AXIS_ROLES[a])) for a in used if a not in axes]
+    if out:
+        return out
+    planned = [a for a in ("e1", "e2") if axes.get(a) in PLANNED_ROLES]
+    keys = planned if any(a in planned for a in used) else []
+    mot = [(i, r) for i, r in enumerate(recs) if r.kind in MOTION_KINDS]
+    for i, r in mot:
+        for where, suf in [("", "")] + ([(" via point", "_via")] if r.kind == "movec" else []):
+            for k in keys + [a for a in ("e1", "e2") if a not in keys and r.data.get(a + suf) is not None]:
+                v = r.data.get(k + suf)
+                if v is None:
+                    out.append("record {}{} ({}): no {} written; the planned external axis value is needed, never a "
+                               "default".format(i, where, r.kind, k.upper()))
+                elif (not isinstance(v, (int, float, np.integer, np.floating)) or isinstance(v, (bool, np.bool_))
+                      or not math.isfinite(float(v))):
+                    out.append("record {}{} ({}): {} = {!r} is not a finite number of degrees".format(
+                        i, where, r.kind, k.upper(), v))
+    return out
+
+
+def require_external_axes(recs: List[Rec], options: Optional[Dict] = None) -> None:
+    """Raise ValueError with the reasons of external_axis_problems (none: nothing); the roles are declared_axes of the
+    records and the post option axes."""
+    bad = external_axis_problems(recs, declared_axes(recs, options))
+    if bad:
+        raise ValueError("not posted: the external axis values cannot be posted as planned:\n  " + "\n  ".join(bad[:8]) +
+                         ("\n  ... {} more".format(len(bad) - 8) if len(bad) > 8 else ""))
+
+
+def _ur_ops(ops, routines=()) -> List[str]:
     out = []
     for op in ops:
         k = op[0]
@@ -446,15 +789,35 @@ def _ur_ops(ops) -> List[str]:
         elif k == "register":
             fn = "write_output_float_register" if op[3] == "float" else "write_output_integer_register"
             out.append("  {}({}, {})".format(fn, op[1], op[2]))
-        elif k == "call":
-            out.append("  " + str(op[1]))
+        elif k == "call":               # round 8: declared routines only (_template_lines)
+            out += ["  " + ln for ln in _template_lines(op[1], "urscript", routines)]
         elif k == "dwell":
-            out.append("  sleep({:.3f})".format(float(op[1])))
+            out.append("  sleep({:.3f})".format(_op_seconds(op[1])))
         elif k == "message":
             out.append('  popup("lithocam: {}", blocking=True)'.format(_text(op[1])))
-        else:   # comment (and mcode, which validation keeps out of URScript definitions)
+        elif k == "comment":
             out.append("  # " + _text(op[1]))
+        else:   # mcode, which validation keeps out of URScript definitions: refused, never a comment (claim C3)
+            raise _op_not_posted(op, "URScript")
     return out
+
+
+def _op_not_posted(op, writer: str) -> ValueError:
+    return ValueError("not posted: the I/O action {} has no {} statement. The program is refused: no action is "
+                      "written as a comment".format(" ".join(map(str, op)), writer))
+
+
+TABLE_OPS = ("do", "ao", "wait_di", "register", "call", "dwell", "message", "comment")   # robot writers
+
+
+def _table_ops(r: Rec, writer: str, index: int, allowed=TABLE_OPS, err=None) -> list:
+    """The I/O actions of a table record driven by I/O, each one the writer can express, else the post is refused."""
+    ops = r.data.get("ops") or []
+    bad = [" ".join(map(str, op)) for op in ops if not op or op[0] not in allowed]
+    if bad or not ops:
+        raise (err or RecordNotPosted)(writer, index, r.kind, "turns the table by I/O, and {}".format(
+            "the actions {} have no {} statement".format("; ".join(bad), writer) if bad else "it has no actions"))
+    return ops
 
 
 def _call_name(text) -> Optional[str]:
@@ -464,7 +827,205 @@ def _call_name(text) -> Optional[str]:
     return m.group(1) if m else None
 
 
-def _krl_ops(ops, calls=None, c2: bool = False) -> List[str]:
+# ---------------------------------------------------------------- statement templates (gripper_call, cell I/O call)
+# Round 7 (audit paged_round6_audit.md, finding 3: the denylist of round 6 kept leaking): every template line must
+# match an ALLOWLIST: lithocam's own I/O form, a plain procedure call whose arguments are literals (numbers, TRUE,
+# FALSE, a string without '"'), or a whole-line comment. Anything else refuses the post: control flow and compound
+# statements, labels, statements joined with ';', late-bound calls (CallByVar, %"..."%), interrupts, waits, stops.
+# Put such logic in a routine of the cell and call that.
+_TPL_NUM = r"\d+(?:\.\d+)?"                                   # unsigned: lithocam never writes a signed wait
+_TPL_LIT = r'(?:[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|TRUE|FALSE|"[^"]*")'
+_TPL_ARGS = _TPL_LIT + r"(?:\s*,\s*" + _TPL_LIT + r")*"
+_KRL_TEMPLATE = (re.compile(r"\$OUT\[\d+\]\s*=\s*(?:TRUE|FALSE)", re.I),
+                 re.compile(r"\$ANOUT\[\d+\]\s*=\s*[-+]?" + _TPL_NUM, re.I),
+                 re.compile(r"WAIT\s+FOR\s+\$IN\[\d+\]\s*==\s*(?:TRUE|FALSE)", re.I),
+                 re.compile(r"WAIT\s+SEC\s+(?P<wait>" + _TPL_NUM + r")", re.I),
+                 re.compile(r"(?P<call>[A-Za-z_]\w*)\s*\(\s*(?P<args>" + _TPL_ARGS + r")?\s*\)", re.I),
+                 re.compile(r";.*"))
+_RAPID_TEMPLATE = (re.compile(r"SetDO\s+[A-Za-z]\w*\s*,\s*[01]\s*;?", re.I),
+                   re.compile(r"SetAO\s+[A-Za-z]\w*\s*,\s*[-+]?" + _TPL_NUM + r"\s*;?", re.I),
+                   re.compile(r"WaitDI\s+[A-Za-z]\w*\s*,\s*[01]\s*;?", re.I),
+                   re.compile(r"WaitTime\s+(?P<wait>" + _TPL_NUM + r")\s*;?", re.I),
+                   re.compile(r"(?P<call>[A-Za-z]\w*)(?:\s+(?P<args>" + _TPL_ARGS + r"))?\s*;?", re.I),
+                   re.compile(r"!.*"))
+# control keywords and instructions a template call never names (case-insensitive; both languages ignore case)
+_KRL_TEMPLATE_BANNED = re.compile(
+    r"IF|THEN|ELSE|ENDIF|WHILE|ENDWHILE|FOR|TO|ENDFOR|LOOP|ENDLOOP|REPEAT|UNTIL|SWITCH|CASE|DEFAULT|ENDSWITCH|GOTO|"
+    r"RETURN|HALT|EXIT|INTERRUPT|TRIGGER|BRAKE|RESUME|CONTINUE|WAIT|PULSE|ANOUT|ANIN|SIGNAL|DEF|DEFFCT|END|ENDFCT|"
+    r"GLOBAL|DECL|PTP|LIN|CIRC|SPTP|SLIN|SCIRC|SPLINE|ENDSPLINE|PTP_REL|LIN_REL|CIRC_REL|"
+    # round 9 (audit paged_round8_audit.md): system functions and the second-layer words of the read-back
+    r"BAS|CWRITE|CREAD|COPEN|CCLOSE|SWRITE|SREAD|CAST_TO|CAST_FROM|MSG\w*|SET_\w+|GET_\w+", re.I)
+_RAPID_TEMPLATE_BANNED = re.compile(
+    r"IF|ELSEIF|ELSE|ENDIF|WHILE|ENDWHILE|FOR|ENDFOR|TEST|CASE|DEFAULT|ENDTEST|GOTO|RETURN|RAISE|RETRY|TRYNEXT|EXIT|"
+    r"ExitCycle|Break|Stop|StopMove|StopMoveReset|StartMove|StartMoveRetry|CallByVar|CONNECT|"
+    r"I(?:Delete|Disable|Enable|Signal\w*|Sleep|Timer|Watch|VarValue|Pers|Error|RMQMessage)|Wait\w*|Set|Reset|SetDO|"
+    r"SetAO|SetGO|PulseDO|InvertDO|Search\w*|Move\w*|Trigg\w*|Load|StartLoad|UnLoad|EraseModule|PROC|ENDPROC|"
+    r"MODULE|ENDMODULE|"
+    # round 9 (audit paged_round8_audit.md): motion settings, pendant I/O, files, data and error built-ins
+    r"ConfL|ConfJ|SpeedRefresh|WorldAccLim|PathAccLim|SingArea|CirPathMode|VelSet|AccSet|GripLoad|MechUnitLoad|"
+    r"ActUnit|DeactUnit|SoftAct|SoftDeact|TuneServo|TuneReset|TPWrite|TPReadNum|TPReadFK|TPReadDnum|TPErase|TPShow|ErrWrite|ErrLog|WarmStart|ClearPath|PDisp\w*|"
+    r"EOffs\w*|RemoveFile|RemoveDir|MakeDir|RenameFile|CopyFile|Open|Close|Rewind|Write|WriteBin|WriteAnyBin|WriteStrBin|WriteRawBytes|ReadNum|ReadStr|ReadBin|ReadAnyBin|"
+    r"ReadRawBytes|ReadStrBin|ReadVar|WriteVar|SetDataVal|"
+    r"GetDataVal|SetAllDataVal|SetSysData|GetSysData|SetStructDataVal|BookErrNo|SkipWarn|SystemStopAction|"
+    r"SpyStart|SpyStop|ProcCall|UIMsgBox|UIShow|UINumEntry|UIAlphaEntry|UIListView|UINumTune", re.I)
+
+
+# URScript (round 8, audit paged_round7_audit.md: the KRL list let powerdown and set_digital_out through): its
+# keywords and the built-in families a template or call record never names (case-sensitive, as URScript is). The
+# declared routine list is the first rule; this list is the second layer.
+_UR_TEMPLATE = (re.compile(r"(?P<call>[A-Za-z_]\w*)\(\s*(?P<args>" + _TPL_ARGS.replace("TRUE|FALSE", "True|False") +
+                           r")?\s*\)"),
+                re.compile(r"#.*"))
+_UR_BANNED = re.compile(
+    r"def|end|if|elif|else|while|for|break|continue|return|thread|run|kill|join|global|local|halt|not|and|or|True|"
+    r"False|sec|(?:set|get|end|enable|disable|socket|rpc|request|read|write|is|conveyor|encoder|path_offset|"
+    r"tool_contact|interpreter)_\w*|force_mode\w*|freedrive_mode|teach_mode|powerdown|power_off|sleep|sync|popup|"
+    r"textmsg|move[jlpc]?|servo[jc]\w*|speed[jl]|stop[jl]|protective_stop|position_deviation_warning|"
+    r"zero_ftsensor|clear_interpreter|screw_driving\w*|rg_\w*_internal|"
+    # round 9 (audit paged_round8_audit.md): fieldbus, RTDE, critical sections, counters
+    r"modbus_\w+|rtde_\w+|enter_critical|exit_critical|reset_revolution_counter|to_num|to_str|str_\w+")
+
+
+# ---------------------------------------------------------------- one line splitter (round 8)
+# Program texts and templates are split one way everywhere: at LF, a CR right before it being part of the line end.
+# Any other control character (all but tab) refuses: str.splitlines also splits at VT, FF, FS, GS, RS, NEL, LS and
+# PS, so a line hidden behind one passed the template check and was read as a line by the read-back (audit round 7).
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]")
+
+
+def program_lines(text, what: str = "program") -> List[str]:
+    """The lines of a program text or a template (see above); ValueError naming a control character."""
+    out = []
+    for k, ln in enumerate(str(text).split("\n"), start=1):
+        if ln.endswith("\r"):
+            ln = ln[:-1]
+        m = _CONTROL.search(ln)
+        if m:
+            raise ValueError("line {} of the {} holds the control character {!r}: a program line holds no control "
+                             "character but tab".format(k, what, m.group()))
+        out.append(ln)
+    return out
+
+
+# ---------------------------------------------------------------- declared routines (round 8)
+# A procedure call (a template line, a cell I/O call, a call record) may only name a routine of the cell's routine
+# list: option `routines` or the cell I/O file's "routines", {name: [argument types]}, types "num", "bool",
+# "string". There are no default names. KRL and RAPID names are not case sensitive, URScript names are.
+ROUTINE_ARG_TYPES = ("num", "bool", "string")
+
+
+def declared_routines(opt: Dict, io=None, dialect: str = "krl") -> Dict[str, Tuple[str, Tuple[str, ...]]]:
+    """{key: (name, argument types)} of the routines the post may call (key: lower-case name for KRL and RAPID)."""
+    # round 9 (audit paged_round8_audit.md): the option, when given, is the list (an empty mapping declares none and
+    # does not fall back to the cell's); anything but a mapping refuses; every name follows the dialect's call rule
+    # (identifier, length, no keyword or built-in); two names that fold to one (GRIP, grip in KRL or RAPID) refuse
+    src = (getattr(io, "routines", None) or {}) if io is not None else {}
+    if "routines" in opt and opt["routines"] is not None:
+        src = opt["routines"]
+    if not isinstance(src, dict):
+        raise ValueError("routines must be a mapping {{name: [argument types]}} (types: num, bool, string), got "
+                         "{!r}".format(src))
+    out: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
+    for name, types in src.items():
+        if not isinstance(name, str) or not name.isascii() or not name.isprintable():
+            raise ValueError("routines: {!r} is not a routine name".format(name))
+        why = _call_refusal(name, "", dialect, None)
+        if why:
+            raise ValueError("routines: " + why)
+        if not isinstance(types, (list, tuple)) or any(t not in ROUTINE_ARG_TYPES for t in types):
+            raise ValueError("routines: the argument types of {} must be a list of {} (got {!r})".format(
+                name, ", ".join(ROUTINE_ARG_TYPES), types))
+        key = _routine_key(name, dialect)
+        if key in out:
+            raise ValueError("routines: {} and {} are one name in {} (names are not case sensitive)".format(
+                out[key][0], name, DIALECT_NAMES.get(dialect, dialect)))
+        out[key] = (name, tuple(types))
+    return out
+
+
+def _routine_key(name: str, dialect: str) -> str:
+    return name if dialect == "urscript" else name.lower()
+
+
+def _split_args(text: str) -> List[str]:
+    """The arguments of a call, split at commas outside "..." strings."""
+    out, cur, q = [], [], False
+    for ch in text:
+        if ch == '"':
+            q = not q
+        if ch == "," and not q:
+            out.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if "".join(cur).strip() or out:
+        out.append("".join(cur).strip())
+    return out
+
+
+def _arg_type(a: str) -> str:
+    if a.startswith('"'):
+        return "string"
+    if a.upper() in ("TRUE", "FALSE"):
+        return "bool"
+    return "num"
+
+
+def _call_refusal(name: str, args: str, dialect: str, routines) -> str:
+    """"" when a call of `name` with the literal arguments `args` is allowed, else why not."""
+    pat, cap, src = CALL_NAME_RULES.get(dialect, CALL_NAME_RULES["krl"])
+    banned = {"rapid": _RAPID_TEMPLATE_BANNED, "urscript": _UR_BANNED}.get(dialect, _KRL_TEMPLATE_BANNED)
+    if not re.fullmatch(pat, name):
+        return "'{}' is not a routine name".format(name)
+    if len(name) > cap:
+        return "'{}': a called routine name has at most {} characters, this one {} ({})".format(name, cap, len(name),
+                                                                                              src)
+    if banned.fullmatch(name):
+        return "'{}' is a control keyword, a compound statement or a built-in I/O, wait, interrupt, stop, motion " \
+               "or power instruction".format(name)
+    if routines is None:                 # the read-back's own rebuild of an already checked template
+        return ""
+    got = routines.get(_routine_key(name, dialect))
+    if got is None:
+        return "'{}' is not a routine of the cell's routine list (option routines or the cell I/O file's " \
+               "\"routines\"; declared: {})".format(name, ", ".join(sorted(v[0] for v in routines.values())) or
+                                               "none")
+    types = tuple(_arg_type(a) for a in _split_args(args or ""))
+    if types != got[1]:
+        return "'{}' is declared with arguments ({}) and called with ({})".format(name, ", ".join(got[1]),
+                                                                                ", ".join(types))
+    return ""
+
+
+def _template_lines(text, dialect: str, routines=()) -> List[str]:
+    """The lines of a statement template (gripper_call, a cell I/O call), each checked against the allowlist above;
+    ValueError naming the first line that is not lithocam's form. `routines` (declared_routines): a call names one
+    of them with literal arguments of its declared types; None only for the read-back's rebuild of a template the
+    writer checked. Lines are split by program_lines (no control character but tab)."""
+    pats, banned = {"krl": (_KRL_TEMPLATE, _KRL_TEMPLATE_BANNED), "rapid": (_RAPID_TEMPLATE, _RAPID_TEMPLATE_BANNED),
+                    "urscript": (_UR_TEMPLATE, _UR_BANNED)}[dialect]
+    routines = {} if routines == () else routines
+    out = []
+    for ln in (x.strip() for x in program_lines(text, "template") if x.strip()):
+        m = next((p.fullmatch(ln) for p in pats if p.fullmatch(ln)), None)
+        why = "" if m else "not one of the allowed forms"
+        if m and m.groupdict().get("call"):
+            why = _call_refusal(m.group("call"), m.group("args") or "", dialect, routines)
+        if m and m.groupdict().get("wait") and float(m.group("wait")) > WAIT_MAX_S:
+            why = "a wait of more than {:g} s ({})".format(WAIT_MAX_S, WAIT_MAX_RULE)
+        if why:
+            raise ValueError(
+                "the {} statement template line '{}' is a statement lithocam does not write in a template ({}): a "
+                "template line is lithocam's own I/O form ({}), a call of a declared routine with literal arguments, or a "
+                "comment; control flow and compound statements, labels and ';'-joined statements are refused: put "
+                "them in a routine of the cell and call that".format(
+                    DIALECT_NAMES.get(dialect, dialect), ln, why,
+                    {"krl": "$OUT, $ANOUT, WAIT FOR $IN, WAIT SEC", "rapid": "SetDO, SetAO, WaitDI, WaitTime"}.get(dialect, "none in URScript")))
+        out.append(ln)
+    return out
+
+
+def _krl_ops(ops, calls=None, c2: bool = False, routines=()) -> List[str]:
     out = []
     for op in ops:
         k = op[0]
@@ -482,15 +1043,20 @@ def _krl_ops(ops, calls=None, c2: bool = False) -> List[str]:
         elif k == "register":
             out.append("  {} = {}".format(op[1], op[2]))
         elif k == "call":
-            out.append("  " + str(op[1]))
+            # one program line per statement: a multi-line template (gripper_call) is split, so the page line count
+            # of the split (and its limit) counts every line (a bundle page went over max_lines, 2026-12-06); every
+            # line must be in the template allowlist (round 7, _template_lines)
+            out += ["  " + ln for ln in _template_lines(op[1], "krl", routines)]
             if calls is not None and _call_name(op[1]):
                 calls.add(_call_name(op[1]))
-        elif k == "dwell":
-            out.append("  WAIT SEC {:.3f}".format(float(op[1])))
+        elif k == "dwell":                      # + 0.0: -0.0 is written 0.000, never with a sign
+            out.append("  WAIT SEC {:.3f}".format(_op_seconds(op[1])))
         elif k == "message":
             out += ["  ; " + _text(op[1]), "  HALT"]
-        else:
+        elif k == "comment":
             out.append("  ; " + _text(op[1]))
+        else:   # claim C3: refused, never a comment
+            raise _op_not_posted(op, "KRL")
     return out
 
 
@@ -498,7 +1064,7 @@ def _rapid_sig(prefix: str, port) -> str:
     return str(port) if isinstance(port, str) else "{}_{}".format(prefix, int(port))
 
 
-def _rapid_ops(ops) -> List[str]:
+def _rapid_ops(ops, routines=()) -> List[str]:
     out = []
     for op in ops:
         k = op[0]
@@ -510,16 +1076,491 @@ def _rapid_ops(ops) -> List[str]:
             out.append("    WaitDI {}, {};".format(_rapid_sig("DI", op[1]), 1 if op[2] else 0))
         elif k == "register":
             out.append("    SetGO {}, {};".format(op[1], op[2]))
-        elif k == "call":
-            t = str(op[1]).strip()
-            out.append("    " + (t if t.endswith(";") else t + ";"))
-        elif k == "dwell":
-            out.append("    WaitTime {:.3f};".format(float(op[1])))
+        elif k == "call":                       # one program line per statement (see _krl_ops)
+            # every line is one simple statement ending in ';' (audit 2026-12-06: a multi-line template got ';' only
+            # on its last line, a syntax error on the controller); every line must be in the template allowlist
+            # (round 7, _template_lines: no compound statement, label, ';'-joined line or control keyword)
+            for ln in _template_lines(op[1], "rapid", routines):
+                out.append("    " + (ln if ln.endswith(";") or ln.startswith("!") else ln + ";"))
+        elif k == "dwell":                      # + 0.0: -0.0 is written 0.000, never with a sign
+            out.append("    WaitTime {:.3f};".format(_op_seconds(op[1])))
         elif k == "message":
             out += ['    TPWrite "{}";'.format(_text(op[1])[:80]), "    Stop;"]
-        else:
+        elif k == "comment":
             out.append("    ! " + _text(op[1]))
+        else:   # claim C3: refused, never a comment
+            raise _op_not_posted(op, "RAPID")
     return out
+
+
+# ---------------------------------------------------------------- manual tool length (studio.toolchange)
+TOOL_LENGTH_CODE = "TOOLCHANGE_LENGTH_OUT_OF_TOLERANCE"
+
+
+def _tool_length(d: Dict):
+    """(tool id, nominal stickout mm, tolerance mm, unit tool axis in the flange frame, nominal TCP xyz mm) of a
+    tool_length record: the posted program asks for the measured stickout, stops while it differs from the nominal by
+    more than the tolerance, and moves the TCP by (measured - nominal) along the axis."""
+    T = np.asarray(d["tcp"], dtype=float)
+    a = np.asarray(d.get("axis", (0.0, 0.0, 1.0)), dtype=float)
+    a = a / np.linalg.norm(a)
+    return str(d.get("id", "")), float(d["nominal_mm"]), float(d["tol_mm"]), a, T[:3, 3] * 1000
+
+
+def _tool_length_text(tid: str, nom: float, tol: float) -> Tuple[str, str]:
+    """(the prompt, the out-of-tolerance message), each at most 80 characters (RAPID TPReadNum, TPWrite)."""
+    ask = "Tool {} stickout measured (mm)? nominal {:.2f}".format(tid, nom)[:80]
+    bad = "{}: tool {} not {:.2f} +/- {:.2f} mm".format(TOOL_LENGTH_CODE, tid, nom, tol)[:80]
+    return ask, bad
+
+
+def _ur_tool_length(d: Dict) -> List[str]:
+    tid, nom, tol, a, p = _tool_length(d)
+    ask, bad = _tool_length_text(tid, nom, tol)
+    T = np.asarray(d["tcp"], dtype=float)
+    rv = ur_rotvec6(T[:3, :3])                       # F3: length <= pi after rounding
+    xyz = ", ".join("{} + {} * lc_dl".format(ur_num6(p[k] / 1000), ur_num6(a[k])) for k in range(3))
+    return ["  # tool {}: manual length entry; the measured stickout moves the TCP along the tool axis".format(tid),
+            '  lc_len = request_float_from_operator("lithocam: {}")'.format(ask),
+            "  while norm(lc_len - {:.3f}) > {:.3f}:".format(nom, tol),
+            '    popup("lithocam: {}, measure again", blocking=True)'.format(bad),
+            '    lc_len = request_float_from_operator("lithocam: {}")'.format(ask),
+            "  end",
+            "  lc_dl = (lc_len - {:.3f}) / 1000".format(nom),
+            "  lc_tcp = p[{}, {}, {}, {}]".format(xyz, *map(ur_num6, rv)),
+            "  set_tcp(lc_tcp)  # tool {} at its measured length".format(tid)]
+
+
+def _krl_tool_length(d: Dict) -> List[str]:
+    tid, nom, tol, a, p = _tool_length(d)
+    _, bad = _tool_length_text(tid, nom, tol)
+    return ["  ; tool {}: manual length entry. Measure the stickout, enter it in LC_LEN (mm) in the variable display "
+            "(nominal {:.3f}), then Start".format(tid, nom),
+            "  LC_LEN = 0.0",
+            "  HALT",
+            "  WHILE ABS(LC_LEN - {:.3f}) > {:.3f}".format(nom, tol),
+            "    ; {}: measure again, enter LC_LEN, then Start".format(bad),
+            "    HALT",
+            "  ENDWHILE",
+            "  LC_TCP = $TOOL",
+            "  LC_TCP.X = {:.3f} + {:.6f} * (LC_LEN - {:.3f})".format(p[0], a[0], nom),
+            "  LC_TCP.Y = {:.3f} + {:.6f} * (LC_LEN - {:.3f})".format(p[1], a[1], nom),
+            "  LC_TCP.Z = {:.3f} + {:.6f} * (LC_LEN - {:.3f})".format(p[2], a[2], nom),
+            "  $TOOL = LC_TCP  ; tool {} at its measured length".format(tid)]
+
+
+KRL_TOOL_LENGTH_DECL = ["  DECL REAL LC_LEN", "  DECL FRAME LC_TCP"]
+
+
+def _rapid_tool_length(d: Dict, tool: str) -> List[str]:
+    tid, nom, tol, a, p = _tool_length(d)
+    ask, bad = _tool_length_text(tid, nom, tol)
+    xyz = ", ".join("{:.3f} + {:.6f} * lc_dl".format(p[k], a[k]) for k in range(3))
+    return ["    ! tool {}: manual length entry; the measured stickout moves the TCP along the tool axis".format(tid),
+            '    TPReadNum lc_len, "{}";'.format(ask),
+            "    WHILE Abs(lc_len - {:.3f}) > {:.3f} DO".format(nom, tol),
+            '      TPWrite "{}";'.format(bad),
+            "      Stop;",
+            '      TPReadNum lc_len, "{}";'.format(ask),
+            "    ENDWHILE",
+            "    lc_dl := lc_len - {:.3f};".format(nom),
+            "    {}.tframe.trans := [{}];  ! tool {} at its measured length".format(tool, xyz, tid)]
+
+
+RAPID_TOOL_LENGTH_DECL = ["  VAR num lc_len := 0;", "  VAR num lc_dl := 0;"]
+
+
+# ---------------------------------------------------------------- record kinds a writer cannot express
+class RecordNotPosted(ValueError):
+    """Claim C3 (the posted program is the plan): a writer never drops a record, comments it out or downgrades it.
+    A record it cannot write as motion or I/O refuses the post, naming the record kind and its place (`index` in
+    the posted record stream, start record included)."""
+
+    def __init__(self, writer: str, index: int, kind: str, why: str = ""):
+        super().__init__("not posted: record {} ({}) {}. The {} program is refused: no record is dropped or written "
+                         "as a comment".format(index, kind, why or "is not a record kind this writer posts", writer))
+        self.writer, self.index, self.kind = writer, index, kind
+
+
+def _gripper_call(r: Rec, opt: Dict, writer: str, index: int) -> str:
+    """The cell's gripper statement for a gripper record (option gripper_call, with {width} and {force})."""
+    if not opt.get("gripper_call"):
+        raise RecordNotPosted(writer, index, r.kind, "needs the cell's gripper statement (option gripper_call, with "
+                                                     "{width} and {force})")
+    program_lines(opt["gripper_call"], "gripper_call")     # round 8: no control character but tab, before any strip
+    return str(opt["gripper_call"]).format(width=r.data.get("width", 0), force=r.data.get("force", 0))
+
+
+# ---------------------------------------------------------------- URScript: short movep steps
+# URControl skips, without any message, a movep target that lies very close to the previous target (finding F1).
+# Source: URSim e-Series 5.26.3 (UR10e) measurements of 2026-12-06, lithocam_office record
+# qms/records/URSIM_UR10E_2026-12-06.md (runs 2 and 3): r = 0 movep targets 20 to 80 um from the previous target were
+# skipped at 5, 10, 20 mm/s (60 um also at 20 mm/s; 10 and 40 um were reached in one sweep each, not reliably);
+# every r = 0 movep target 90 um or more away was reached, at 5 to 50 mm/s. The e-Series Script Manual (SW 5.14,
+# sections 13.1.22 to 13.1.24) states no minimum distance for movep or movel; it only says a blended move whose blend
+# overlaps a neighbour's is skipped with an "Overlapping Blends" warning. Conservative side of the measurement: a
+# movep target under 100 um from the previous target is at risk. movel to the same pose was reached at every step
+# measured (2 um to 100 um), so the writer posts such a cut target as movel(p[...]) with r = 0.
+UR_MOVEP_MIN_STEP_M = 100e-6
+UR_MOVEP_MIN_STEP_SOURCE = ("URSim 5.26.3 UR10e measurement 2026-12-06 (record URSIM_UR10E_2026-12-06.md): movep "
+                            "targets 20-80 um from the previous target skipped, 90 um and more reached; no minimum "
+                            "documented in the e-Series Script Manual")
+# The minimum per robot model (metres, source), each measured on URSim 5.26.3 with the UR10e's probe method (r = 0
+# movep pairs on a straight line, a long leg then a short one; lithocam_office record qms/records/
+# URSIM_UR20_UR30_2026-12-07.md, probe private/ursim_scratch/ur2030/probe_step.py). The cell's post options carry it
+# (studio.program.POST_OPTIONS "movep_min_step_m"); ur_movep_min_step reads it; a model not listed uses
+# UR_MOVEP_MIN_STEP_M (the UR10e's).
+UR_MOVEP_MIN_STEP_BY_MODEL = {
+    "ur10e": (UR_MOVEP_MIN_STEP_M, UR_MOVEP_MIN_STEP_SOURCE),
+    "ur20": (120e-6, "URSim 5.26.3 UR20 measurement 2026-12-07 (record URSIM_UR20_UR30_2026-12-07.md): r = 0 movep "
+                     "targets 60 to 90 um from the previous target skipped at 5 to 20 mm/s, 100 um skipped at 20 mm/s, "
+                     "105 um and more reached at 5 to 20 mm/s; 120 um is the safe side"),
+    "ur30": (120e-6, "URSim 5.26.3 UR30 measurement 2026-12-07 (record URSIM_UR20_UR30_2026-12-07.md): r = 0 movep "
+                     "targets 60 to 100 um from the previous target skipped at 5 to 20 mm/s, 105 um and more reached; "
+                     "120 um is the safe side"),
+}
+# The writer measures the step on the text it posts: a pose target's position exactly as written (pose_p, controller
+# base, 6 decimals), so pose after pose needs no margin. Only after a joint target (movej, or a movel to joints) the
+# controller's position is forward kinematics of the 6-decimal joints, which the writer cannot compute; there it adds
+# UR_MOVEP_WRITE_MARGIN_M = the read-back's limit for FK of the planned joints against the planned pose
+# (studio.program.READBACK_FK_MM, 10 um) + the 6-decimal joint rounding (6 joints x 0.5 urad x 1.3 m UR10e reach =
+# 3.9 um), rounded up to 20 um for a TCP beyond the reach. A shortfall cannot let a short movep through: the
+# read-back (ur_short_movep with forward kinematics) then refuses the post.
+UR_MOVEP_WRITE_MARGIN_M = 20e-6
+
+
+def _ur_posted_xyz(T, B_inv: np.ndarray) -> np.ndarray:
+    """The position the URScript writer posts for the TCP pose T (pose_p: controller base, 6 decimals)."""
+    p = (B_inv @ np.asarray(T, dtype=float))[:3, 3]
+    return np.array([float("{:.6f}".format(v)) for v in p])
+
+
+def ur_movep_min_step(opt: Optional[Dict] = None) -> float:
+    """The movep minimum step of a post (metres): the post option movep_min_step_m (the cell's model value,
+    UR_MOVEP_MIN_STEP_BY_MODEL), else UR_MOVEP_MIN_STEP_M."""
+    v = (opt or {}).get("movep_min_step_m")
+    return UR_MOVEP_MIN_STEP_M if v is None else float(v)
+
+
+def _ur_stop_movel(recs: List[Rec], cut_motion: str, radii, short: set, stop: set, opt: Dict) -> set:
+    """Post option stop_motion "movel" (finding F4, UR20): the cut records the writer would post as an r = 0 movep (a
+    stop: blend radius 0, or a stop before a short step) are posted as movel to the pose instead. URSim 5.26.3 UR20,
+    2026-12-07: an r = 0 movep stop after a blended movep and a turn of about 160 deg ended 3.9 to 10.2 um short of
+    its target in 13 of 13 replays of the dome lines (with any next step, a movel next step, or none); posted as
+    movel it was reached (0.0 um, 2 of 2)."""
+    if cut_motion != "movep" or opt.get("stop_motion") != "movel":
+        return set()
+    out = set()
+    for k, r in enumerate(recs):
+        d = r.data
+        if r.kind == "movel" and d.get("cut") and d.get("pose") is not None and k not in short:
+            rr = float(d["r"]) if d.get("r") is not None else radii[k]
+            if k in stop or rr == 0.0:
+                out.add(k)
+    return out
+
+
+def _ur_short_cuts(recs: List[Rec], cut_motion: str, B_inv: Optional[np.ndarray] = None,
+                   min_step: float = UR_MOVEP_MIN_STEP_M) -> Tuple[set, set]:
+    """(cut records the URScript writer posts as movel to the pose, motion records before them that must stop
+    exactly): every cut that would be a movep closer than `min_step` (ur_movep_min_step) to the previous motion's
+    target, measured
+    on the posted 6-decimal positions (after a joint target: on the planned pose + UR_MOVEP_WRITE_MARGIN_M), and every
+    cut whose previous target is unknown: the first motion, after a target without a pose, after a tool or tool length
+    record (a new TCP moves the previous target's TCP position)."""
+    short, stop = set(), set()
+    if cut_motion != "movep":
+        return short, stop
+    B_inv = np.eye(4) if B_inv is None else np.asarray(B_inv, dtype=float)
+    prev_xyz, prev_exact, last = None, False, None
+    runtime_tcp = False            # after a tool length entry the TCP is set at run time: joint targets' TCP unknown
+    for k, r in enumerate(recs):
+        if r.kind in ("tool", "tool_length"):
+            prev_xyz, runtime_tcp = None, r.kind == "tool_length"
+            continue
+        if r.kind not in ("movej", "movel"):
+            # a record that may move the robot or run cell code (call, gripper, table, process actions with cell
+            # templates, anything not listed): the previous target is unknown; only these do not move it
+            if r.kind not in _UR_STILL_KINDS:
+                prev_xyz = None
+            continue
+        d = r.data
+        if r.kind == "movel" and d.get("cut") and d.get("pose") is not None:      # posted as a pose target
+            cur = _ur_posted_xyz(d["pose"], B_inv)
+            margin = 0.0 if prev_exact else UR_MOVEP_WRITE_MARGIN_M
+            if prev_xyz is None or float(np.linalg.norm(cur - prev_xyz)) < min_step + margin:
+                short.add(k)
+                if last is not None:
+                    stop.add(last)
+            prev_xyz, prev_exact = cur, True
+        else:                                                                       # posted as joints
+            prev_xyz = None if d.get("pose") is None or runtime_tcp else (
+                B_inv @ np.asarray(d["pose"], dtype=float))[:3, 3]
+            prev_exact = False
+        last = k
+    return short, stop
+
+
+# records that never move the robot; the writer forgets the previous target after any other (io_wait is a while
+# block: the read-back forgets the previous target at any control statement, so the writer does too)
+_UR_STILL_KINDS = ("start", "end", "comment", "speed", "dwell", "io_set", "pause", "io_map")
+_UR_MOTION_NAME = r"set_tcp|move\w*|servo\w*|speed[jl]|stop[jl]"
+_UR_POSE_ARG = r"\s*(p?)\s*\[([^\]]*)\]"
+_UR_CALL = r"\b([A-Za-z_]\w*)\s*\("
+_UR_CONTROL = r"\b(if|elif|else|while|for|end|def|thread|return|break|continue)\b"
+# URScript functions the lithocam writer emits that do not move the robot; any other call (a subroutine, a gripper
+# or cell template) may, so the read-back forgets the previous target after it
+UR_STILL_CALLS = frozenset(("set_standard_digital_out", "set_standard_analog_out", "get_standard_digital_in",
+                            "write_output_float_register", "write_output_integer_register", "sync", "sleep",
+                            "popup", "textmsg", "set_payload", "request_float_from_operator", "norm", "p"))
+
+
+def _ur_args_end(rest: str) -> int:
+    """Index in `rest` (the text after a call's opening parenthesis) of its closing parenthesis (len(rest) if none)."""
+    depth = 0
+    for i, ch in enumerate(rest):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            if depth == 0:
+                return i
+            depth -= 1
+    return len(rest)
+
+
+def _ur_nums(s: str) -> Optional[List[float]]:
+    """The numbers of a literal list, None when an element is an expression or not finite (nan, inf)."""
+    try:
+        v = [float(x) for x in s.split(",")]
+    except ValueError:
+        return None
+    return v if all(math.isfinite(x) for x in v) else None
+
+
+def ur_short_movep(text: str, joint_xyz: Optional[Callable] = None, min_step: float = UR_MOVEP_MIN_STEP_M,
+                   source: str = UR_MOVEP_MIN_STEP_SOURCE) -> List[str]:
+    """Read-back of F1 on a URScript text: one line per movep statement whose target is closer than
+    `min_step` (the robot model's, UR_MOVEP_MIN_STEP_BY_MODEL; `source` names its measurement; default the UR10e's
+    UR_MOVEP_MIN_STEP_M) to the previous motion's target (URControl may skip it without a message), or whose distance
+    cannot be read. Every statement of a line is read (string literals and comments removed); a movep is refused when
+    its target is not a literal, its position cannot be computed (joints and no `joint_xyz`), or the previous target
+    is unknown (first motion; after a non-literal target, an unknown motion statement or a non-literal set_tcp).
+    The previous target: the p[...] of a pose move (the end pose of movec), or joint_xyz(q, tcp) for a joint move
+    (the TCP position in the controller base for joints q under the TCP in force, 4x4 or None). A set_tcp moves the
+    previous target's TCP position with the flange fixed: the distance is between TCP positions under the active TCP."""
+    import re
+
+    class _Unknown:                # one per non-literal set_tcp: two of them are two different, unknown TCPs
+        pass
+
+    out: List[str] = []
+    tcp = None                     # None: no set_tcp yet (tool0); an _Unknown: a non-literal set_tcp
+    prev = None                    # ("pose", T, tcp it was posted under) | ("joint", q) | None (unknown)
+
+    def pose_of(v):
+        return _frame(_rotvec_matrix(v[3:6]), v[:3])
+
+    def xyz(target):
+        if target is None:
+            return None
+        if target[0] == "pose":
+            T, t0 = target[1], target[2]
+            if t0 is tcp:          # posted under the TCP in force (also an unknown one: same TCP, same distances)
+                return T[:3, 3]
+            if isinstance(t0, _Unknown) or isinstance(tcp, _Unknown):
+                return None
+            # set_tcp since: the flange stays where the pose put it, the TCP point moves
+            return (T @ np.linalg.inv(t0 if t0 is not None else np.eye(4)) @ (tcp if tcp is not None else np.eye(4))
+                    )[:3, 3]
+        if joint_xyz is None or isinstance(tcp, _Unknown):
+            return None
+        return np.asarray(joint_xyz(target[1], tcp), dtype=float)[:3]
+
+    for ln, line in enumerate(text.splitlines(), 1):
+        code = _ur_code(line)
+        if code is None:
+            out.append("line {}: unmatched quote: the line cannot be read".format(ln))
+            prev = None
+            continue
+        code = re.sub(r"^\s*def\s+\w+\s*\([^)]*\)\s*:", "def ", code)   # statements after a def header still count
+        ctl = [c.start() for c in re.finditer(_UR_CONTROL, code)]   # a branch, loop or block statement: from it on,
+        calls = list(re.finditer(_UR_CALL, code))                   # what ran before is not known
+        for ci, m in enumerate(calls):
+            if any(p0 < m.start() for p0 in ctl):
+                prev = None
+                ctl = [p0 for p0 in ctl if p0 > m.start()]
+            name, rest = m.group(1), code[m.end():]
+            if not re.fullmatch(_UR_MOTION_NAME, name):
+                if name not in UR_STILL_CALLS:      # a subroutine or cell template may move the robot
+                    prev = None
+                continue
+            # a call inside the motion's own arguments runs before the motion
+            inner = [c for c in calls[ci + 1:] if c.start() < m.end() + _ur_args_end(rest)]
+            if inner:
+                prev = None
+                if name == "movep":
+                    out.append("line {}: movep with a call in its arguments: the previous target is not known"
+                               .format(ln))
+                    continue
+            if name == "set_tcp":
+                a = re.match(r"\s*p\s*\[([^\]]*)\]", rest)
+                v = _ur_nums(a.group(1)) if a else None
+                tcp = pose_of(v) if v is not None and len(v) == 6 else _Unknown()
+                continue
+            if name == "movec":
+                a = re.match(_UR_POSE_ARG + r"\s*," + _UR_POSE_ARG, rest)
+                v = _ur_nums(a.group(4)) if a and a.group(3) else None
+                prev = ("pose", pose_of(v), tcp) if v is not None and len(v) == 6 else None
+                continue
+            a = re.match(_UR_POSE_ARG, rest) if name in ("movej", "movel", "movep") else None
+            cur = None
+            v = _ur_nums(a.group(2)) if a else None
+            if v is not None and len(v) == 6:
+                cur = ("pose", pose_of(v), tcp) if a.group(1) else ("joint", v)
+            if name == "movep":
+                c, p = xyz(cur), xyz(prev)
+                if cur is None:
+                    out.append("line {}: movep target is not a literal: its distance cannot be read".format(ln))
+                elif c is None:
+                    out.append("line {}: movep target position cannot be computed (joints without forward "
+                               "kinematics, or an unknown TCP)".format(ln))
+                elif p is None:
+                    out.append("line {}: movep with no readable previous target".format(ln))
+                else:
+                    dist = float(np.linalg.norm(c - p))
+                    if dist < min_step:
+                        out.append("line {}: movep target {:.1f} um from the previous target (minimum {:.0f} um: "
+                                   "{})".format(ln, dist * 1e6, min_step * 1e6, source))
+            prev = cur             # None for any other or non-literal motion: the next movep is refused
+        if ctl:                    # a control statement after the last call (an `end` closing a branch)
+            prev = None
+    return out
+
+
+# ---------------------------------------------------------------- URScript read-back grammar (audit round 4)
+# A native URScript machine post is read back against lithocam's own line forms, every line, before the short-step
+# and rotation-vector scans: the def wrapper, the statements _urscript and _ur_ops write with literal, finite numbers
+# in lithocam's format, its two while blocks (an input wait, a tool length entry), comments and blank lines, and a
+# cell call statement with literal arguments (a gripper template or a call record; the short-step read-back forgets
+# the previous target after it). Anything else (if, elif, a while or def of other form, calls in arguments,
+# variables, expressions, nan or inf) refuses the post.
+_G_N = r"-?\d+(?:\.\d+)?"                                   # a finite decimal: no exponent, nan or inf
+_G_U = r"\d+(?:\.\d+)?"                                     # unsigned (round 5: a, v, r, sleep, mass are never < 0)
+_G_N6 = r"-?\d+\.\d{6}"
+_G_V6 = r"\[" + _G_N6 + r"(?:, " + _G_N6 + r"){5}\]"
+_G_P6 = r"p" + _G_V6
+_G_S = r'"[^"\\\n]*"'                                       # a string without quotes or backslashes
+_G_C = r"(?:\s+#.*)?"                                       # a trailing comment
+_G_AVR = r", a=" + _G_U + r", v=" + _G_U + r", r=" + _G_U + r"\)"
+_G_QNOTE = r"  # q " + _G_V6 + r".*"
+_G_LIT = r"(?:" + _G_N + r"|True|False|" + _G_S + r")"
+# round 5 (audit ursim_round4_audit.md): no movec (lithocam never writes one; an injected movec moved the previous
+# target of the short-step scan and hid a 28 um movep); unsigned a, v, r, sleep and payload mass
+UR_LINE_FORMS = [
+    r"  movej\(" + _G_V6 + _G_AVR + _G_C,
+    r"  movel\(" + _G_V6 + _G_AVR + _G_C,
+    r"  movel\(" + _G_P6 + _G_AVR + _G_QNOTE,
+    r"  movep\(" + _G_P6 + _G_AVR + _G_QNOTE,
+    r"  set_tcp\(" + _G_P6 + r"\)" + _G_C,
+    r"  set_payload\(" + _G_U + r"\)" + _G_C,
+    r"  set_payload\(" + _G_U + r", \[" + _G_N6 + r", " + _G_N6 + r", " + _G_N6 + r"\]\)" + _G_C,
+    r"  sleep\(" + _G_U + r"\)" + _G_C,
+    r"  popup\(" + _G_S + r", blocking=True\)" + _G_C,
+    r"  set_standard_digital_out\(\d+, (?:True|False)\)" + _G_C,
+    r"  set_standard_analog_out\(\d+, " + _G_N + r"\)" + _G_C,
+    r"  write_output_(?:float|integer)_register\(\d+, " + _G_N + r"\)" + _G_C,
+    r"\s*#.*", r"\s*",
+]
+_UR_BLOCKS = {   # a first line and the exact lines that must follow it
+    "io_wait": ([r"  while (?:not )?get_standard_digital_in\(\d+\):" + _G_C], [r"    sync\(\)", r"  end"]),
+    "tool_length": ([r"  lc_len = request_float_from_operator\(" + _G_S + r"\)"],
+                    [r"  while norm\(lc_len - " + _G_N + r"\) > " + _G_N + r":",
+                     r"    popup\(" + _G_S + r", blocking=True\)",
+                     r"    lc_len = request_float_from_operator\(" + _G_S + r"\)", r"  end",
+                     r"  lc_dl = \(lc_len - " + _G_N + r"\) / 1000",
+                     r"  lc_tcp = p\[" + ", ".join([_G_N6 + r" \+ " + _G_N6 + r" \* lc_dl"] * 3 + [_G_N6] * 3) + r"\]",
+                     r"  set_tcp\(lc_tcp\)" + _G_C]),
+}
+# a cell call statement: a plain call with literal arguments (gripper template, cell I/O call, call record); its name
+# must not be a motion, control keyword or URScript built-in (round 5: freedrive_mode(), powerdown(), halt(),
+# set_standard_digital_out at column 0 passed): _ur_builtin. The read-back compares every call with the plan's calls.
+_G_CALL = r"  (?P<name>[A-Za-z_]\w*)\((?:" + _G_LIT + r"(?:, ?" + _G_LIT + r")*)?\)" + _G_C
+
+
+def _ur_builtin(name: str) -> bool:
+    """True for a URScript motion, control keyword or built-in family a cell call statement never names."""
+    return re.fullmatch(_UR_MOTION_NAME + r"|if|elif|else|while|for|def|thread|end|return", name) is not None or \
+        _UR_BANNED.fullmatch(name) is not None
+
+
+def ur_grammar(text: str) -> List[str]:
+    """Lines of a URScript text that are not one of lithocam's own URScript line forms (UR_LINE_FORMS, the two while
+    blocks, a cell call with literal arguments) inside one `def NAME():` ... `end` wrapper followed by `NAME()`; one
+    line per problem, empty when every line is lithocam's. Numbers must be finite decimals, ASCII only (round 5: a
+    Unicode digit matched \\d); a control character but tab refuses (program_lines)."""
+    import re
+    try:
+        lines = program_lines(text)
+    except ValueError as e:
+        return [str(e)]
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    out: List[str] = []
+    k = 0
+
+    def full(p, s):
+        return re.fullmatch(p, s, re.ASCII)
+
+    def blank(s):
+        return full(r"\s*(?:#.*)?", s) is not None
+    while k < len(lines) and blank(lines[k]):
+        k += 1
+    m = full(r"def ([A-Za-z_]\w*)\(\):", lines[k]) if k < len(lines) else None
+    if m is None:
+        return ["line {}: not lithocam's program start `def NAME():`".format(k + 1)]
+    name, k = m.group(1), k + 1
+    while k < len(lines) and lines[k] != "end":
+        s = lines[k]
+        blk = next((b for b in _UR_BLOCKS.values() if full(b[0][0], s)), None)
+        if blk is not None:
+            for j, form in enumerate(blk[1], 1):
+                if k + j >= len(lines) or full(form, lines[k + j]) is None:
+                    out.append("line {}: not lithocam's block form (expected {})".format(k + j + 1, form))
+                    break
+            k += len(blk[1]) + 1
+            continue
+        c = None if any(full(f, s) for f in UR_LINE_FORMS) else full(_G_CALL, s)
+        if c is not None and _ur_builtin(c.group("name")):
+            out.append("line {}: a call of the URScript built-in or keyword {}: not a cell call".format(
+                k + 1, c.group("name")))
+        elif c is None and not any(full(f, s) for f in UR_LINE_FORMS):
+            out.append("line {}: not one of lithocam's URScript line forms: {}".format(k + 1, s.strip()[:80]))
+        k += 1
+    if k >= len(lines):
+        return out + ["no `end` closing `def {}():`".format(name)]
+    rest = [s for s in lines[k + 1:] if not blank(s)]
+    if rest != ["{}()".format(name)]:
+        out.append("after `end`: expected only `{}()`".format(name))
+    return out
+
+
+# lithocam's plausibility bound of a URScript a= (rad/s2 or m/s2): a typing error guard, not a robot figure (the cell's
+# own value comes from its data sheet, program.ur_accel); audit 2026-12-07 (merge audit S2): a= 0, 1e9 posted
+UR_ACCEL_MAX = 100.0
+
+
+def ur_accel_value(v, what: str) -> float:
+    """A URScript a= value: a real number over 0 and at most UR_ACCEL_MAX; ValueError otherwise (never posted)."""
+    import numbers
+    ok = isinstance(v, numbers.Real) and not isinstance(v, bool)
+    try:
+        f = float(v) if ok else float("nan")
+    except (OverflowError, ValueError):
+        f = float("nan")
+    if not (math.isfinite(f) and 0.0 < f <= UR_ACCEL_MAX):
+        raise ValueError("{} = {!r} is not a URScript acceleration (a real number over 0 and at most {:g}; lithocam's "
+                         "plausibility bound)".format(what, v, UR_ACCEL_MAX))
+    return f
 
 
 # ---------------------------------------------------------------- writers
@@ -527,48 +1568,57 @@ def _urscript(recs: List[Rec], opt: Dict) -> str:
     name = "lithocam"
     out: List[str] = []
     acc_j, acc_l = opt.get("joint_accel", 1.0), opt.get("linear_accel", 0.5)
+    ur_accel_value(acc_j, "joint_accel")
+    ur_accel_value(acc_l, "linear_accel")
     vj = opt.get("joint_speed_max", 1.0) * 0.5      # rad/s
     vl = 0.1                                        # m/s
     blend = blend_mm(opt, "urscript") / 1000.0       # URScript blend radii are metres
-    fmt = lambda q: "[" + ", ".join("{:.6f}".format(float(v)) for v in q) + "]"   # noqa: E731
+    fmt = lambda q: "[" + ", ".join(ur_num6(v) for v in q) + "]"   # noqa: E731  (never -0.000000)
     B_inv = np.linalg.inv(np.asarray(opt.get("base_frame", np.eye(4)), dtype=float))
     cut_motion = opt.get("cut_motion", "movel")
     radii = blend_radii(recs, blend)
+    min_step = ur_movep_min_step(opt)
+    short, stop = _ur_short_cuts(recs, cut_motion, B_inv, min_step)     # F1: cut targets movep would skip
+    stop_ml = _ur_stop_movel(recs, cut_motion, radii, short, stop, opt)  # F4: r = 0 cut stops posted as movel
     proc, note = _process(recs, opt, "urscript")
+    routines = declared_routines(opt, proc.io, "urscript")
     if _uses_e1(recs):
         raise ValueError("URScript has no external axis: these records drive the turntable as E1. A UR cell turns "
                          "the table by the operator (table driven 'operator') or by a PLC through I/O ('io').")
+    if "e2" in axes_used(recs):
+        raise ValueError("URScript has no external axis: these records carry E2 values, which URScript cannot write "
+                         "(never dropped). Use a controller with external axes (krl, rapid)")
 
-    def pose_p(T):
-        T = B_inv @ np.asarray(T, dtype=float)
-        return "p[{:.6f}, {:.6f}, {:.6f}, {:.6f}, {:.6f}, {:.6f}]".format(*T[:3, 3], *rotvec(T[:3, :3]))
+    def pose_p(T):     # F3: rotation vector of length <= pi after rounding (ur_rotvec6)
+        return ur_p(B_inv @ np.asarray(T, dtype=float))
 
     for k, r in enumerate(recs):
         d = r.data
         if r.kind == "start":
             name = str(d.get("name", name))
             out.append("def {}():".format(name))
-            out += _ur_ops(_start_ops(proc, note))
+            out += _ur_ops(_start_ops(proc, note), routines)
         elif r.kind == "end":
-            out += _ur_ops(_end_ops(proc, opt))
+            out += _ur_ops(_end_ops(proc, opt), routines)
             out += ["end", "{}()".format(name)]
         elif r.kind in PROCESS_KINDS:
-            out += _ur_ops(proc.ops(r.kind, d))
+            out += _ur_ops(proc.ops(r.kind, d), routines)
         elif r.kind == "dwell":
             out.append("  sleep({:.3f})".format(float(d.get("seconds", 0.0))))
         elif r.kind == "comment":
             out.append("  # " + str(d.get("text", "")).replace("\n", " "))
         elif r.kind == "tool":
             T = np.asarray(d["tcp"], dtype=float)
-            p = "p[{:.6f}, {:.6f}, {:.6f}, {:.6f}, {:.6f}, {:.6f}]".format(*T[:3, 3], *rotvec(T[:3, :3]))
-            out.append("  set_tcp({})  # tool {}".format(p, d.get("id", "")))
+            out.append("  set_tcp({})  # tool {}".format(ur_p(T), d.get("id", "")))
             m, cog, _ = payload(d)
             if m is not None and cog is not None:
-                out.append("  set_payload({:.3f}, [{:.6f}, {:.6f}, {:.6f}])".format(m, *[c / 1000 for c in cog]))
+                out.append("  set_payload({:.3f}, [{}, {}, {}])".format(m, *[ur_num6(c / 1000) for c in cog]))
             elif m is not None:
                 out.append("  set_payload({:.3f})  # centre of gravity unknown: set it in the installation".format(m))
             else:
                 out.append("  # payload not set: enter the spindle and cutter mass before running")
+        elif r.kind == "tool_length":
+            out += _ur_tool_length(d)
         elif r.kind == "speed":
             if d.get("linear"):
                 vl = float(d["linear"]) / 1000
@@ -576,12 +1626,18 @@ def _urscript(recs: List[Rec], opt: Dict) -> str:
                 vj = opt.get("joint_speed_max", 1.0) * float(d["joint"])
         elif r.kind == "movej":
             v = opt.get("joint_speed_max", 1.0) * float(d["vj"]) if d.get("vj") else vj
-            rr = float(d["r"]) if d.get("r") is not None else radii[k]
+            rr = 0.0 if k in stop else float(d["r"]) if d.get("r") is not None else radii[k]
             out.append("  movej({}, a={}, v={:.4f}, r={:.4f})".format(fmt(d["q"]), acc_j, v, rr))
         elif r.kind == "movel":
             v = float(d["v"]) / 1000 if d.get("v") else vl          # record speed in mm/s
-            rr = float(d["r"]) if d.get("r") is not None else radii[k]
-            if cut_motion == "movep" and d.get("cut") and d.get("pose") is not None:
+            rr = 0.0 if k in stop or k in short else float(d["r"]) if d.get("r") is not None else radii[k]
+            if k in short:   # a short cut step: movel to the pose, stop exactly (movep would skip it, F1)
+                out.append("  movel({}, a={}, v={:.4f}, r={:.4f})  # q {}  short step: movel (movep minimum "
+                           "{:.0f} um)".format(pose_p(d["pose"]), acc_l, v, rr, fmt(d["q"]), min_step * 1e6))
+            elif k in stop_ml:   # an r = 0 cut stop: movel to the pose (movep may end short of it, F4)
+                out.append("  movel({}, a={}, v={:.4f}, r=0.0000)  # q {}  stop: movel".format(
+                    pose_p(d["pose"]), acc_l, v, fmt(d["q"])))
+            elif cut_motion == "movep" and d.get("cut") and d.get("pose") is not None:
                 # constant tool speed through the cut; target pose in the controller base frame
                 out.append("  movep({}, a={}, v={:.4f}, r={:.4f})  # q {}".format(pose_p(d["pose"]), acc_l, v,
                                                                                rr, fmt(d["q"])))
@@ -600,16 +1656,115 @@ def _urscript(recs: List[Rec], opt: Dict) -> str:
             neg = "not " if d.get("value", True) else ""   # wait while the input differs from the wanted value
             out += ["  while {}get_standard_digital_in({}):".format(neg, int(d["port"])), "    sync()", "  end"]
         elif r.kind == "table" and d.get("driven") == "io":   # a PLC turns it: request, wait for in position
-            out += _ur_ops(d.get("ops") or [])
+            out += _ur_ops(_table_ops(r, "URScript", k), routines)
         elif r.kind == "table":   # the UR has no table axis: the operator (or a PLC) turns it
             out.append('  popup("lithocam: turn the table to {:.1f} deg, then Continue", blocking=True)'.format(
                 float(d.get("deg", 0.0))))
         elif r.kind == "gripper":
-            out.append(opt.get("gripper_call", "  # gripper width {width} mm force {force} N: set the cell's gripper "
-                                               "call").format(**{"width": d.get("width", 0), "force": d.get("force", 0)}))
+            out += ["  " + ln for ln in _template_lines(_gripper_call(r, opt, "URScript", k), "urscript", routines)]
         elif r.kind == "call":
             out.append("  {}()".format(d.get("name", "")))
-    return "\n".join(out) + "\n"
+        elif r.kind == "io_map":           # the cell I/O definition, read by _process
+            pass
+        else:
+            raise RecordNotPosted("URScript", k, r.kind)
+    # a tool without a known payload: URScript posts it for the machine (ruling D10, pending the owner), and the header
+    # and the warnings say so in plain words (wiresaw fixes 8, finding 5)
+    note_ = payload_unverified(recs)
+    if note_:
+        at = next((i + 1 for i, ln in enumerate(out) if ln.startswith("def ")), 0)
+        out.insert(at, "  # WARNING: " + note_)
+        if isinstance(opt.get("warnings"), list) and ("WARNING: " + note_) not in opt["warnings"]:
+            opt["warnings"].append("WARNING: " + note_)
+    return "\n".join(_UR_NEG_ZERO.sub("", ln) for ln in out) + "\n"   # no -0.0 in any posted field
+
+
+_UR_NEG_ZERO = __import__("re").compile(r"(?<![\w.])-(?=0(?:\.0+)?(?![\d.]))")
+
+
+def _krl_vel_pct(frac: float, what: str) -> int:
+    """$VEL_AXIS (whole percent of each axis's top speed) for a fraction: rounded down, so the posted speed never
+    exceeds the fraction (until 2026-12-05 it was rounded to nearest and raised to 1: 25.6 % posted 26, 0.4 % posted 1).
+    A fraction under 1 % has no $VEL_AXIS value at or below it: refused (ValueError)."""
+    pct = int(math.floor(float(frac) * 100.0 + 1e-9))
+    if pct < 1:
+        raise ValueError("{} {:.2f} % is below 1 %, the least $VEL_AXIS value (whole percent): KRL cannot post it at or "
+                         "below the limit".format(what, 100.0 * float(frac)))
+    return min(100, pct)
+
+
+PAYLOAD_UNVERIFIED = ("payload not entered: the controller's payload setting is unverified (tool(s) {}): the program "
+                      "sets no payload for them and the robot runs with the payload the controller holds. Enter the "
+                      "mass (Station.wire_load, the spindle mass) or set and check the payload in the installation "
+                      "before running (ruling D10)")
+
+
+def payload_unverified(recs: Sequence[Rec]) -> str:
+    """PAYLOAD_UNVERIFIED for the tool records whose payload mass is not known (payload()), each with the reason
+    the load data gave (mass_text: a corrupt tool library mass was hidden, wiresaw fixes 9, finding 6); "" when
+    every tool's mass is known. The URScript writer, the plug-in posts and Session.export_simulation use it."""
+    unknown: List[str] = []
+    for r in recs:
+        if r.kind == "tool" and payload(r.data)[0] is None:
+            tid = str(r.data.get("id", ""))
+            why = str(r.data.get("mass_text") or "").replace("\n", " ")
+            item = "{} ({})".format(tid, why) if why else tid
+            if item not in unknown:
+                unknown.append(item)
+        elif r.kind == "comment" and r.data.get(PAYLOAD_UNKNOWN) and str(r.data[PAYLOAD_UNKNOWN]) not in unknown:
+            unknown.append(str(r.data[PAYLOAD_UNKNOWN]))
+    return PAYLOAD_UNVERIFIED.format(", ".join(unknown)) if unknown else ""
+
+
+# the key of a comment record that is a payload or load diagram header line (studio.program.gate_records): a split
+# KRL or RAPID program carries those lines on its main program and on every part (wiresaw fixes 10, finding 4)
+LOAD_HEADER = "load_header"
+
+# the key of a comment record that states a mounted load not known for the motions before the first tool record
+# (studio.program.load_check; wiresaw fixes 11): the KRL and RAPID writers refuse it unless allow_unknown_payload, as
+# a tool record of unknown mass (ruling D10); the value names the load and the reason
+PAYLOAD_UNKNOWN = "payload_unknown"
+MOUNTED_UNKNOWN = ("PLACEHOLDER: payload of {} not known: the program sets no load data for these motions; set the "
+                   "load data on the controller before running (ruling D10)")
+
+
+def _mounted_unknown_gate(d: Dict, opt: Dict, dialect: str) -> None:
+    """A PAYLOAD_UNKNOWN comment record: refused (ValueError) unless allow_unknown_payload; then the warning."""
+    if not d.get(PAYLOAD_UNKNOWN):
+        return
+    if not opt.get("allow_unknown_payload"):
+        raise ValueError("the mounted payload {} is not known, and the {} program runs with it. Enter the mass (the "
+                         "spindle preset, the end-effector file, Station.wire_load), or pass "
+                         "allow_unknown_payload=True to post a PLACEHOLDER to set on the controller".format(
+                             d[PAYLOAD_UNKNOWN], dialect.upper()))
+    w = "WARNING: " + str(d.get("text", ""))
+    if isinstance(opt.get("warnings"), list) and w not in opt["warnings"]:
+        opt["warnings"].append(w)
+
+
+def _placeholder_payload_lines(lines: Sequence[str], prefix: str) -> List[str]:
+    """The writer's PLACEHOLDER payload notes among `lines`, with the part's comment prefix, for every file of a
+    split program (a paged post kept them on one file: wiresaw fixes 11)."""
+    out: List[str] = []
+    for ln in lines:
+        t = ln.strip()
+        for c in (";", "!"):
+            if t.startswith((c + " PLACEHOLDER: payload of tool", c + " PLACEHOLDER: centre of gravity of tool")):
+                s = prefix + t[2:]
+                if s not in out:
+                    out.append(s)
+    return out
+
+
+def load_header_lines(recs: Sequence[Rec]) -> List[str]:
+    """The texts of the comment records marked LOAD_HEADER, or starting "load diagram", in record order, once each."""
+    out: List[str] = []
+    for r in recs:
+        if r.kind == "comment":
+            t = str(r.data.get("text", "")).replace("\n", " ")
+            if (r.data.get(LOAD_HEADER) or t.startswith("load diagram")) and t not in out:
+                out.append(t)
+    return out
 
 
 def _krl(recs: List[Rec], opt: Dict) -> str:
@@ -626,6 +1781,7 @@ def _krl_files(recs: List[Rec], opt: Dict) -> List[str]:
     cur_cp = [None]
     cur_apo = [blend if blend > 0 else None]         # $APO.CDIS in force (mm)
     proc, note = _process(recs, opt, "krl")
+    routines = declared_routines(opt, proc.io, "krl")
     gen = krl_generation(opt)
     c2 = gen == "KR C2"
     axis_tag = "" if c2 else "AXIS: "      # the open KR C2 post writes PTP {A1 ..}, the KR C4 post PTP {AXIS: A1 ..}
@@ -635,11 +1791,17 @@ def _krl_files(recs: List[Rec], opt: Dict) -> List[str]:
     e1 = _uses_e1(recs)
     ext = lambda d: (", E1 {:.4f}".format(_e1(d)) if _e1(d) is not None else "") + (   # noqa: E731
         ", E2 {:.4f}".format(float(d["e2"])) if d.get("e2") is not None else "")   # E2: printing extruder axis
-    for r in recs:
+    for ri, r in enumerate(recs):
         d = r.data
         if r.kind == "start":
             krl_check_name(d.get("name", "lithocam"), "program", gen)
+            if not re.fullmatch(r"[A-Za-z_$][\w$]*", str(d.get("name", "lithocam")), re.A):   # round 8, any generation
+                raise ValueError("the KRL program name {!r} is not an identifier (letters, digits, _ and $, not "
+                                 "starting with a digit; no space or line end): rename the program".format(
+                                     d.get("name", "lithocam")))
             out += ["&ACCESS RVP", "DEF {}()".format(d.get("name", "lithocam"))]
+            if any(x.kind == "tool_length" for x in recs):   # the manual length entry's variables
+                out += KRL_TOOL_LENGTH_DECL
             out += _krl_generation_lines(gen)
             if c2:                         # the open KR C2 post declares BAS (and every called routine) with EXT
                 decl_at[0] = len(out)
@@ -655,16 +1817,17 @@ def _krl_files(recs: List[Rec], opt: Dict) -> List[str]:
                 out.append("  $APO.CPTP = {}  ; percent, source: {}".format(cptp[0], _text(cptp[1])))
             if blend > 0:
                 out.append("  $APO.CDIS = {:.2f}".format(blend))
-            out += _krl_ops(_start_ops(proc, note), calls, c2)
+            out += _krl_ops(_start_ops(proc, note), calls, c2, routines)
             body0[0] = len(out)
         elif r.kind == "end":
-            out += _krl_ops(_end_ops(proc, opt), calls, c2)
+            out += _krl_ops(_end_ops(proc, opt), calls, c2, routines)
             out.append("END")
         elif r.kind in PROCESS_KINDS:
-            out += _krl_ops(proc.ops(r.kind, d), calls, c2)
+            out += _krl_ops(proc.ops(r.kind, d), calls, c2, routines)
         elif r.kind == "dwell":
             out.append("  WAIT SEC {:.3f}".format(float(d.get("seconds", 0.0))))
         elif r.kind == "comment":
+            _mounted_unknown_gate(d, opt, "krl")
             out.append("  ; " + str(d.get("text", "")).replace("\n", " "))
         elif r.kind == "tool":
             T = np.asarray(d["tcp"], dtype=float)
@@ -680,9 +1843,11 @@ def _krl_files(recs: List[Rec], opt: Dict) -> List[str]:
                 out.append("  $LOAD = {{M {:.3f}, CM {{X {:.3f}, Y {:.3f}, Z {:.3f}, A 0, B 0, C 0}}, J {{X {:.4f}, "
                            "Y {:.4f}, Z {:.4f}}}}}".format(m, cx, cy, cz, jx, jy, jz))
             out += ["  ; " + n for n in notes]
+        elif r.kind == "tool_length":
+            out += _krl_tool_length(d)
         elif r.kind == "speed":
             if d.get("joint"):
-                pct = max(1, min(100, round(float(d["joint"]) * 100)))
+                pct = _krl_vel_pct(float(d["joint"]), "the speed record's joint speed")
                 out += ["  $VEL_AXIS[{}] = {}".format(i, pct) for i in range(1, 7)]
             if d.get("linear"):
                 out.append("  $VEL.CP = {:.4f}".format(float(d["linear"]) / 1000))
@@ -718,15 +1883,19 @@ def _krl_files(recs: List[Rec], opt: Dict) -> List[str]:
             first_motion[0] = "LIN"
             out.append("  LIN {{X {:.3f}, Y {:.3f}, Z {:.3f}, A {:.4f}, B {:.4f}, C {:.4f}{}}}{}  ; q [{}]".format(
                 x, y, z, a, b, c, ext(d), cdis, ", ".join("{:.6f}".format(float(v)) for v in d["q"])))
-        elif r.kind in ("movej", "movel"):   # joint targets: the verified configuration
+        elif r.kind == "movel":     # claim C3: never downgraded to a joint move (PTP takes another path)
+            raise RecordNotPosted("KRL", ri, r.kind, "is a linear move without a TCP pose; a joint move would take another path. Give the record its pose")
+        elif r.kind == "movej":   # joint targets: the verified configuration
             if d.get("vj"):
-                pct = max(1, min(100, round(float(d["vj"]) * 100)))
+                pct = _krl_vel_pct(float(d["vj"]), "the link speed")
                 out += ["  $VEL_AXIS[{}] = {}".format(i, pct) for i in range(1, 7)]
             first_motion[0] = first_motion[0] or "PTP"
-            if _e1(d) is not None:
-                out.append("  PTP {{E6AXIS: {}{}}}{}".format(deg(d["q"]), ext(d), approx))
+            # round 5 (ur-semantic): the plan's exact stop (r = 0) is never approximated (C_PTP passed it by)
+            apx = "" if d.get("r") is not None and float(d["r"]) <= 0 else approx
+            if _e1(d) is not None or d.get("e2") is not None:   # E2 alone (the extruder) is written too, never dropped
+                out.append("  PTP {{E6AXIS: {}{}}}{}".format(deg(d["q"]), ext(d), apx))
             else:
-                out.append("  PTP {{{}{}}}{}".format(axis_tag, deg(d["q"]), approx))
+                out.append("  PTP {{{}{}}}{}".format(axis_tag, deg(d["q"]), apx))
         elif r.kind == "pause":
             s = float(d.get("seconds", -1))
             if s < 0 and d.get("text"):
@@ -741,17 +1910,21 @@ def _krl_files(recs: List[Rec], opt: Dict) -> List[str]:
             out.append("  ; turntable E1 to {:.3f} deg with the next motion (coordinated, no stop)".format(
                 float(d.get("deg", 0.0))))
         elif r.kind == "table" and d.get("driven") == "io":
-            out += _krl_ops(d.get("ops") or [], calls, c2)
+            out += _krl_ops(_table_ops(r, "KRL", ri), calls, c2, routines)
         elif r.kind == "table":
             out.append("  ; turntable to {:.3f} deg (external axis E1 once the cell defines it)".format(
                 float(d.get("deg", 0.0))))
             out.append("  HALT")
         elif r.kind == "gripper":
-            out.append("  ; gripper width {} mm force {} N".format(d.get("width", 0), d.get("force", 0)))
+            out += _krl_ops([("call", _gripper_call(r, opt, "KRL", ri).strip())], calls, c2, routines)
         elif r.kind == "call":
             out.append("  {}()".format(d.get("name", "")))
             if _call_name(str(d.get("name", "")) + "("):
                 calls.add(str(d.get("name", "")))
+        elif r.kind == "io_map":           # the cell I/O definition, read by _process
+            pass
+        else:
+            raise RecordNotPosted("KRL", ri, r.kind)
     for n in sorted(calls):
         krl_check_name(n, "called routine", gen)
     if c2 and cptp is not None:
@@ -779,24 +1952,39 @@ def _krl_files(recs: List[Rec], opt: Dict) -> List[str]:
     head, body = out[:body0[0]], out[body0[0]:-1]
     part_gen = "  ; part of program {}, posted for KUKA controller generation {}{}".format(
         name, gen, "; the header of {} lists what is unverified for KR C2".format(name) if c2 else "") if gen else None
-    extra = ([part_gen] if part_gen else []) + ext_block(calls)      # lines a part adds to its wrapper (upper bound)
-    nb = None if nbytes is None else nbytes - sum(len(ln.encode("utf-8")) + 1 for ln in extra)
-    chunks = _split_body(body, _krl_stop, limit - 3 - len(extra), "krl", limit, nb)
+    hdr = header_block(out, "krl")         # round 9: the plan's header comment block goes on the wrapper and every page
+    loadh = ["  ; " + t for t in load_header_lines(recs)]          # on the main program and every part (finding 4)
+    loadh += [ln for ln in _placeholder_payload_lines(out, "  ; ") if ln not in loadh]
+    extra = ([part_gen] if part_gen else []) + ext_block(calls) + loadh   # lines a part adds to its wrapper (bound)
+    extra += ["  " + h for h in hdr]
+    if any(x.kind == "tool_length" for x in recs):                   # a part with a length entry declares its variables
+        extra += KRL_TOOL_LENGTH_DECL
+    rl, rb = _bundle_reserve(opt)
+    nb = None if nbytes is None else nbytes - sum(len(ln.encode("utf-8")) + 1 for ln in extra) - rb
+    chunks = _split_body(body, _krl_stop, limit - 3 - len(extra) - rl, "krl", limit, nb)
     parts = part_names(opt, name, len(chunks))
     for p in parts:
         krl_check_name(p, "part", gen)
-    main = head +["  ; program split into {} parts of at most {} lines ({}); copy every file to the same folder on "
-                   "the controller".format(len(parts), limit, _limit_note(opt, "krl"))] + \
-        ["  {}()".format(p) for p in parts] + ["END"]
+    # the main program's header and load lines, each once (merge fix 2026-12-07: a load line the head or the header
+    # block already holds was written twice on the main program)
+    hmiss = _header_missing(hdr, head, "  ", "krl")
+    have = {ln.strip() for ln in head} | {ln.strip() for ln in hmiss}
+    main = head + [ln for ln in loadh if ln.strip() not in have] + [
+        "  ; program split into {} parts of at most {} lines ({}); copy every file to the same folder on "
+        "the controller".format(len(parts), limit, _limit_note(opt, "krl"))] + \
+        hmiss + ["  {}()".format(p) for p in parts] + ["END"]
     main = declared(main, set(parts) | called_in(head))
-    if len(main) > limit:
-        raise ValueError("the KRL main program needs {} lines to call {} parts, more than max_lines {}".format(
-            len(main), len(parts), limit))
+    hm = _bundle_main_lines(opt, len(parts))
+    if len(main) + hm > limit:
+        raise ValueError("the KRL main program needs {} lines to call {} parts{}, more than max_lines {}".format(
+            len(main) + hm, len(parts), " (with {} bundle header lines)".format(hm) if hm else "", limit))
     files = ["\n".join(main) + "\n"]
     for p, c in zip(parts, chunks):
         blk = ext_block(called_in(c))
-        files.append("\n".join(["&ACCESS RVP", "DEF {}()".format(p)] + ([part_gen] if part_gen else []) + blk + c +
-                               ["END"]) + "\n")
+        if any("LC_LEN" in ln for ln in c):
+            blk = KRL_TOOL_LENGTH_DECL + blk
+        files.append("\n".join(["&ACCESS RVP", "DEF {}()".format(p)] + ([part_gen] if part_gen else []) +
+                               _part_header(hdr, loadh, c, "  ", "krl") + blk + c + ["END"]) + "\n")
     _check_bytes(files, nbytes, "krl")
     return files
 
@@ -809,6 +1997,113 @@ def _krl_c2_ptp_cp(out: List[str]) -> None:
     for a, b in zip(motions, motions[1:]):
         if out[a].endswith(" C_PTP") and out[b].startswith("  LIN "):
             out[a] += " C_DIS"
+
+
+# Owner decision 2026-12-07: 0.1.0a3 ships as a simulation and dry-run alpha. Every posted program (every dialect,
+# every file of a paged, split or folder post, native and plug-in) carries this line in its header block, and every
+# read-back of a posted file requires it (carries_alpha). SECURITY.md: programs are for simulators until a hardware gate.
+ALPHA_BANNER = ("lithocam 0.1.0a3 ALPHA: not verified on hardware. Check this program in the robot maker's simulator "
+                "and dry-run it with the spindle off before any cut.")
+_ALPHA_KEY = re.sub(r"[^0-9a-z]+", "", ALPHA_BANNER.lower())
+# a whole-line comment of any dialect lithocam writes or reads (KRL ;, RAPID and FANUC !, URScript #, G-code ( ) and ;,
+# // and ' of plug-in posts), after an optional block number (N10) or FANUC line number (1:)
+_ALPHA_COMMENT = re.compile(r"^\s*(?:N\d+\s*|\d+\s*:\s*)?(?:;|!|#|//|'|\()\s?(.*?)\s*[;)]?\s*$")
+# the first motion statement ends the header block (KRL, RAPID, URScript, FANUC TP, G-code)
+_ALPHA_MOTION = re.compile(r"^\s*(?:N\d+\s*|\d+\s*:\s*)?(?:(?:PTP|LIN|CIRC|SPTP|SLIN|SCIRC|SPLINE|Move\w*)\b|"
+                           r"move[jlpc]\s*\(|[JLC]\s+P\[|G0*[0-3](?!\d))", re.I)
+# the cutter location file (_cl: one record per line, its kind then its data as JSON): a comment record is a whole-line
+# comment, a motion record ends the header block (rc suite 2026-12-07: no CL file could carry the banner, so every CL
+# post was refused)
+_ALPHA_CL_COMMENT = re.compile(r"^comment (\{.*\})\s*$")
+_ALPHA_CL_MOTION = re.compile(r"^move[jlpc] \{")
+
+
+def with_alpha(recs: Sequence[Rec]) -> List[Rec]:
+    """`recs` with the ALPHA_BANNER comment after the start record and the header comments that follow it (the
+    SIMULATION ONLY and other banners stay first), unless a comment holds it already."""
+    recs = list(recs)
+    if any(r.kind == "comment" and str(r.data.get("text", "")) == ALPHA_BANNER for r in recs):
+        return recs
+    at = 1 if recs and recs[0].kind == "start" else 0
+    while at < len(recs) and recs[at].kind == "comment":
+        at += 1
+    return recs[:at] + [Rec("comment", {"text": ALPHA_BANNER})] + recs[at:]
+
+
+def carries_alpha(text: str, header_only: bool = True) -> bool:
+    """Whether a program text carries ALPHA_BANNER in its whole-line comments: those before its first motion
+    (header_only), or anywhere. The comment texts are joined and compared by letters and digits alone, so a writer that
+    splits a long comment into pieces (FANUC TP) or escapes a character (an XML .urp: &#x27;) still carries it; a code
+    line never counts. header_only=False also reads the whole text that way (a plug-in post's own file format)."""
+    import html
+    text = html.unescape(str(text))
+    parts = []
+    for ln in text.splitlines():
+        if header_only and (_ALPHA_MOTION.match(ln) or _ALPHA_CL_MOTION.match(ln)):
+            break
+        m = _ALPHA_COMMENT.match(ln)
+        if m:
+            parts.append(m.group(1))
+            continue
+        c = _ALPHA_CL_COMMENT.match(ln)
+        if c:
+            try:
+                d = json.loads(c.group(1))
+            except ValueError:
+                continue
+            if isinstance(d, dict) and isinstance(d.get("text"), str):
+                parts.append(d["text"])
+    if _ALPHA_KEY in re.sub(r"[^0-9a-z]+", "", "".join(parts).lower()):
+        return True
+    return not header_only and _ALPHA_KEY in re.sub(r"[^0-9a-z]+", "", text.lower())
+
+
+def alpha_refusal(files: Sequence[str], what: str = "file") -> str:
+    """"" when every program text carries ALPHA_BANNER in its header block, else the refusal naming the first that
+    does not."""
+    for k, t in enumerate(files, start=1):
+        if not carries_alpha(t):
+            return ("{} {} lacks the alpha banner in its header block ({!r}; owner decision 2026-12-07: every posted "
+                    "program carries it)".format(what, k, ALPHA_BANNER))
+    return ""
+
+
+# The plan's header comment block (round 9, owner rule: three audits found warnings on page 1 only): every whole-line
+# comment before the first motion (controller header, SIMULATION ONLY, STARTER and EXAMPLE VALUES banners, payload
+# and load notes, PLACEHOLDER and WARNING lines, the cut-twist warning), FOLD markers, LITHOCAM bundle lines and the
+# writer's own split notes excepted. A paged or split program carries it on the wrapper and on every page.
+_HDR_MOTION = {"krl": re.compile(r"(?:PTP|LIN|CIRC|SPTP|SLIN|SCIRC|SPLINE)\b", re.I),
+               "rapid": re.compile(r"Move\w*\b", re.I)}
+# (the bundle lines only: "LITHOCAM BUNDLE/LIMIT/PAGE"; the alpha banner "lithocam 0.1.0a3 ALPHA ..." is a header line)
+_HDR_SKIP = re.compile(r"[;!]\s*(?:END)?FOLD\b|[;!] LITHOCAM (?:BUNDLE|LIMIT|PAGE) |[;!] program split into |"
+                       r"; part of program ", re.I)
+
+
+def header_block(lines, dialect: str) -> List[str]:
+    """The header comment lines (stripped) of a KRL or RAPID text or line list, see above."""
+    lines = lines.split("\n") if isinstance(lines, str) else lines
+    mark = ";" if dialect == "krl" else "!"
+    out: List[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if _HDR_MOTION[dialect].match(s):
+            break
+        if s.startswith(mark) and not _HDR_SKIP.match(s) and s not in out:
+            out.append(s)
+    return out
+
+
+def _header_missing(hdr: List[str], lines: List[str], indent: str, dialect: str) -> List[str]:
+    have = set(header_block(lines, dialect))
+    return [indent + h for h in hdr if h not in have]
+
+
+def _part_header(hdr: List[str], loadh: List[str], lines: List[str], indent: str, dialect: str) -> List[str]:
+    """The lines a part file adds on top of its chunk: the plan's header block lines it lacks (round 9, paged posts)
+    and the payload and load diagram lines it lacks (wiresaw fixes 10, finding 4), each once."""
+    out = _header_missing(hdr, lines, indent, dialect)
+    have = {ln.strip() for ln in out} | {ln.strip() for ln in lines}
+    return out + [ln for ln in loadh if ln.strip() not in have]
 
 
 def _too_big(lines: List[str], limit: Optional[int], nbytes: Optional[int]) -> bool:
@@ -905,13 +2200,53 @@ def _rapid_stop(line: str) -> bool:
 
 PART_OVERHEAD_BYTES = 120      # the lines a part adds around its body (DEF or MODULE, PROC, END), upper bound
 
+# Program bundle (studio.pagebundle, plan 2026-12-05): with the option bundle_header the writer leaves room for the
+# header lines the bundle adds to a split program: BUNDLE_PAGE_LINES per page (the bundle line and the page line), and
+# in the main program 2 + one line per page (the bundle line, the limit line and every page line). Bytes: an upper
+# bound of each line (the plan key, the 64-hex digests, a page name of at most 32 characters, a source of at most 200
+# characters). studio.pagebundle checks every file against the limits again after the header is in.
+BUNDLE_PAGE_LINES = 2
+BUNDLE_PAGE_BYTES = 400
+
+
+def _extra_lines(opt: Dict) -> int:
+    """Lines a caller adds at the top of every file after the writer (option extra_lines_per_file, e.g. the
+    SIMULATION ONLY banner of export_simulation): the split keeps room for them."""
+    n = int(opt.get("extra_lines_per_file") or 0)
+    if n < 0:
+        raise ValueError("extra_lines_per_file must be 0 or more (got {})".format(n))
+    return n
+
+
+def _bundle_reserve(opt: Dict) -> Tuple[int, int]:
+    """(lines, bytes) a page keeps free for the bundle header and the caller's extra lines (an upper bound of
+    BUNDLE_PAGE_BYTES per extra line), (0, 0) without the option bundle_header."""
+    if not opt.get("bundle_header"):
+        return 0, 0
+    x = _extra_lines(opt)
+    return BUNDLE_PAGE_LINES + x, BUNDLE_PAGE_BYTES * (1 + x)
+
+
+def _bundle_main_lines(opt: Dict, n_parts: int) -> int:
+    """Header lines the bundle (and the caller's extra lines) add to the main program (wrapper) of n_parts pages,
+    0 without bundle_header."""
+    return 2 + n_parts + _extra_lines(opt) if opt.get("bundle_header") else 0
+
 
 def _split_body(body: List[str], stop, cap: int, dialect: str, limit: int, nbytes: Optional[int] = None
                 ) -> List[List[str]]:
     """Body lines cut into chunks of at most `cap` lines and, with `nbytes`, of at most that many bytes with the
     part's wrapper lines, each cut right after a line where the robot stands still (`stop`), so a split adds no
     stop inside a cut or a blended path (02 F4)."""
-    safe = [k + 1 for k, ln in enumerate(body) if stop(ln)] + [len(body)]
+    # a manual tool length entry (prompt, check loop, TCP update) is never cut: its stops are not split points
+    inside, blk = [], False
+    for ln in body:
+        if "manual length entry" in ln:
+            blk = True
+        inside.append(blk)
+        if "at its measured length" in ln:
+            blk = False
+    safe = [k + 1 for k, ln in enumerate(body) if stop(ln) and not inside[k]] + [len(body)]
     acc = [0]
     for ln in body:
         acc.append(acc[-1] + len(ln.encode("utf-8")) + 1)
@@ -958,7 +2293,14 @@ def _rapid_files(recs: List[Rec], opt: Dict) -> List[str]:
     tooldata: Dict[str, str] = {}                    # declared tooldata name -> its data
     lin_conf = [False]
     proc, note = _process(recs, opt, "rapid")
+    routines = declared_routines(opt, proc.io, "rapid")
     e1 = _uses_e1(recs)
+    if isinstance(opt.get("warnings"), list) and any((x.kind == "speed" and x.data.get("joint")) or (
+            x.kind in ("movej", "movel") and x.data.get("vj")) for x in recs):
+        # round 5 (open, owner call): lithocam's RAPID has no statement for a joint speed fraction; MoveAbsJ runs at
+        # the speeddata in force (its TCP speed, v_ori 500 deg/s)
+        opt["warnings"].append("WARNING: RAPID: the plan's joint speed (a fraction of the joint speed limit) is not "
+                               "posted; every MoveAbsJ runs at the speeddata in force (TCP speed, v_ori 500 deg/s)")
 
     zones: Dict[float, str] = {}
 
@@ -976,6 +2318,8 @@ def _rapid_files(recs: List[Rec], opt: Dict) -> List[str]:
         return zones[mm]
 
     zone = zone_of(_approx_mm(blend / 1000.0))      # the same rounding as a record's own radius
+    if any(x.kind == "tool_length" for x in recs):   # the manual length entry's variables (module data)
+        head += RAPID_TOOL_LENGTH_DECL
 
     def extax(d) -> str:
         v = _e1(d)
@@ -983,27 +2327,34 @@ def _rapid_files(recs: List[Rec], opt: Dict) -> List[str]:
         return "[{}, {}, 9E9, 9E9, 9E9, 9E9]".format("9E9" if v is None else "{:.4f}".format(v),
                                                      "9E9" if e2 is None else "{:.4f}".format(float(e2)))
 
-    for r in recs:
+    prev_q = [None]                                  # the joints of the motion before (a joint move's link time)
+    last_q = None
+    for ri, r in enumerate(recs):
         d = r.data
+        if r.kind in ("movej", "movel"):
+            prev_q[0], last_q = last_q, np.asarray(d["q"], float)
         if r.kind == "start":
             name = str(d.get("name", name))
             if e1:
                 body += ["    ! eax_a = turntable angle (deg) about +z of the work frame, 0 = the part as loaded; it",
                          "    ! moves in the same MoveAbsJ/MoveL as the arm. PLACEHOLDER: the table's mechanical unit,",
                          "    ! its activation (ActUnit) and calibration are cell configuration, set for your cell"]
-            body += _rapid_ops(_start_ops(proc, note))
+            body += _rapid_ops(_start_ops(proc, note), routines)
         elif r.kind == "end":
-            body += _rapid_ops(_end_ops(proc, opt))
+            body += _rapid_ops(_end_ops(proc, opt), routines)
         elif r.kind in PROCESS_KINDS:
-            body += _rapid_ops(proc.ops(r.kind, d))
+            body += _rapid_ops(proc.ops(r.kind, d), routines)
         elif r.kind == "dwell":
             body.append("    WaitTime {:.3f};".format(float(d.get("seconds", 0.0))))
         elif r.kind == "comment":
+            _mounted_unknown_gate(d, opt, "rapid")
             body.append("    ! " + str(d.get("text", "")).replace("\n", " "))
         elif r.kind == "tool":
             T = np.asarray(d["tcp"], dtype=float)
             q = quat(T[:3, :3])
-            tool = "t_" + "".join(ch if ch.isalnum() else "_" for ch in str(d.get("id", "tool")))
+            # a non-ASCII character stays and the post is refused (ascii_program): identifiers are never renamed
+            # silently (round 8: an emoji or a zero-width space was '_', isalnum() is False for them)
+            tool = "t_" + "".join(ch if ch.isalnum() or not ch.isascii() else "_" for ch in str(d.get("id", "tool")))
             m, notes = _payload_gate(d, opt, "rapid")
             _, cog, J = payload(d)
             # tool load [mass, cog mm, axes of moment, Ix, Iy, Iz]; RAPID needs a mass > 0, so an unknown one (only
@@ -1021,22 +2372,30 @@ def _rapid_files(recs: List[Rec], opt: Dict) -> List[str]:
                 tooldata[tool] = data
                 head += ["  ! " + n for n in notes]
                 head.append("  PERS tooldata {} := {};".format(tool, data))
+        elif r.kind == "tool_length":
+            body += _rapid_tool_length(d, tool)
         elif r.kind == "speed":
             n_speed += 1
             speed = "v_lc{}".format(n_speed)
             lin = float(d.get("linear") or 100.0)
             head.append("  VAR speeddata {} := [{:.1f}, 500, 5000, 1000];".format(speed, lin))
         elif r.kind == "movel" and d.get("pose") is not None:
-            # straight line to a robtarget (TCP in the robot base, wobj0). Quadrants cf1, cf4, cf6 come from the
-            # verified joints; cfx is not derived, so configuration monitoring is off for linear moves and the
-            # move keeps the configuration that the joint move before it set.
+            # straight line to a robtarget (TCP in the robot base, wobj0). With opt["rapid_conf"] (q -> [cf1, cf4,
+            # cf6, cfx], studio.program.rapid_confdata: ABB's confdata rule for the robot) every robtarget carries the
+            # confdata of its planned joints and configuration monitoring is on (ConfL \On: the controller follows the
+            # planned configuration or stops). Without it (the plain writer) cf1, cf4, cf6 are the quadrants, cfx is
+            # 0 and monitoring is off; studio.program.write_checked never posts such a program (2026-12-05).
+            conf_fn = opt.get("rapid_conf")
             if not lin_conf[0]:
-                body.append("    ConfL \\Off;")
+                body.append("    ConfL \\On;" if conf_fn is not None else "    ConfL \\Off;")
                 lin_conf[0] = True
             T = np.asarray(d["pose"], dtype=float)
             qq = quat(T[:3, :3])
             qd = [math.degrees(float(v)) for v in d["q"]]
-            cf = [int(math.floor(qd[j] / 90.0)) for j in (0, 3, 5)]
+            if conf_fn is not None:
+                cf4 = [int(v) for v in conf_fn(np.asarray(d["q"], float))]
+            else:
+                cf4 = [int(math.floor(qd[j] / 90.0)) for j in (0, 3, 5)] + [0]
             sp = speed
             if d.get("v"):
                 key = round(float(d["v"]), 3)
@@ -1045,12 +2404,40 @@ def _rapid_files(recs: List[Rec], opt: Dict) -> List[str]:
                     head.append("  VAR speeddata {} := [{:.3f}, 500, 5000, 1000];".format(speeds[key], key))
                 sp = speeds[key]
             zn = zone if d.get("r") is None else zone_of(_approx_mm(d["r"]))
-            body.append("    MoveL [[{:.3f}, {:.3f}, {:.3f}], [{:.6f}, {:.6f}, {:.6f}, {:.6f}], [{}, {}, {}, 0], "
+            body.append("    MoveL [[{:.3f}, {:.3f}, {:.3f}], [{:.6f}, {:.6f}, {:.6f}, {:.6f}], [{}, {}, {}, {}], "
                         "{}], {}, {}, {};  ! q [{}]".format(
-                            *(T[:3, 3] * 1000), *qq, *cf, extax(d), sp, zn, tool,
+                            *(T[:3, 3] * 1000), *qq, *cf4, extax(d), sp, zn, tool,
                             ", ".join("{:.6f}".format(float(v)) for v in d["q"])))
-        elif r.kind in ("movej", "movel"):
-            body.append("    MoveAbsJ [[{}], {}], {}, {}, {};".format(deg(d["q"]), extax(d), speed, zone, tool))
+        elif r.kind == "movel":     # claim C3: never downgraded to a joint move (MoveAbsJ takes another path)
+            raise RecordNotPosted("RAPID", ri, r.kind, "is a linear move without a TCP pose; a joint move would take another path. Give the record its pose")
+        elif r.kind == "movej":
+            # a joint move with a link speed ("vj", the fraction of each axis's top speed; studio.link_limits): the
+            # time argument \T makes the move last as long as its slowest axis at that fraction needs (the axis top
+            # speeds from opt["axis_speed_rad_s"]; without them the speed is not posted and a comment says so)
+            sp_j = speed
+            # the first joint move starts wherever the robot stands: timed for the farthest start inside the axis
+            # limits (opt["axis_range_rad"], (lower, upper) per axis); until 2026-12-05 it posted no time at all
+            rng = opt.get("axis_range_rad")
+            if r.kind == "movej" and d.get("vj") and (prev_q[0] is not None or rng is not None):
+                vmax = opt.get("axis_speed_rad_s")
+                if vmax is not None:
+                    q_ = np.asarray(d["q"], float)
+                    if prev_q[0] is not None:
+                        dq = np.abs(q_ - prev_q[0])
+                    else:
+                        lo_, hi_ = np.asarray(rng, float).reshape(-1, 2).T
+                        dq = np.maximum(np.abs(q_ - lo_), np.abs(hi_ - q_))
+                    t_link = float(np.max(dq / (float(d["vj"]) * np.asarray(vmax, float))))
+                    if t_link > 0:
+                        sp_j = "{} \\T:={:.3f}".format(speed, math.ceil(t_link * 1000.0) / 1000.0)
+                else:
+                    body.append("    ! link speed {:.0f} % not posted: the axis top speeds are not given".format(
+                        100.0 * float(d["vj"])))
+            elif r.kind == "movej" and d.get("vj"):
+                body.append("    ! link speed {:.0f} % not posted: the first move's start is not known and the axis "
+                            "ranges are not given".format(100.0 * float(d["vj"])))
+            zj = zone if d.get("r") is None else zone_of(_approx_mm(d["r"]))   # round 5: the record's own radius
+            body.append("    MoveAbsJ [[{}], {}], {}, {}, {};".format(deg(d["q"]), extax(d), sp_j, zj, tool))
         elif r.kind == "pause":
             s = float(d.get("seconds", -1))
             if s < 0 and d.get("text"):
@@ -1065,35 +2452,98 @@ def _rapid_files(recs: List[Rec], opt: Dict) -> List[str]:
             body.append("    ! turntable eax_a to {:.3f} deg with the next motion (coordinated, no stop)".format(
                 float(d.get("deg", 0.0))))
         elif r.kind == "table" and d.get("driven") == "io":
-            body += _rapid_ops(d.get("ops") or [])
+            body += _rapid_ops(_table_ops(r, "RAPID", ri), routines)
         elif r.kind == "table":
             body.append("    ! turntable to {:.3f} deg (external axis once the cell defines it)".format(
                 float(d.get("deg", 0.0))))
             body.append("    Stop;")
         elif r.kind == "gripper":
-            body.append("    ! gripper width {} mm force {} N".format(d.get("width", 0), d.get("force", 0)))
+            body += _rapid_ops([("call", _gripper_call(r, opt, "RAPID", ri).strip())], routines)
         elif r.kind == "call":
             body.append("    {};".format(d.get("name", "")))
+        elif r.kind == "io_map":           # the cell I/O definition, read by _process
+            pass
+        else:
+            raise RecordNotPosted("RAPID", ri, r.kind)
     whole = ["MODULE {}".format(name)] + head + ["  PROC main()"] + body + ["  ENDPROC", "ENDMODULE"]
     limit, nbytes = max_lines(opt, "rapid"), max_bytes(opt)
     if (limit is None and nbytes is None) or not _too_big(whole, limit, nbytes):
+        _rapid_names(name, [], [], list(tooldata))   # a single file too: identifiers, 32 characters, the main clash
         return ["\n".join(whole) + "\n"]
     limit = limit if limit is not None else max(len(whole), 20)
+    _rapid_names(name, [], [], list(tooldata))     # the program and tool names first: the part names derive from them
     # a main module (the data declarations, global to the task, and main calling the parts in order) and one module
     # per part with one procedure each
-    chunks = _split_body(body, _rapid_stop, limit - 4, "rapid", limit, nbytes)
+    rl, rb = _bundle_reserve(opt)
+    hdr = header_block(whole, "rapid")     # round 9: the plan's header comment block on the wrapper and every page
+    hb = sum(len(h.encode("utf-8")) + 5 for h in hdr)
+    loadh = ["    ! " + t for t in load_header_lines(recs)]        # on the main module and every part (finding 4)
+    loadh += [ln for ln in _placeholder_payload_lines(head, "    ! ") if ln not in loadh]
+    lb = sum(len(ln.encode("utf-8")) + 1 for ln in loadh)
+    chunks = _split_body(body, _rapid_stop, limit - 4 - rl - len(hdr) - len(loadh), "rapid", limit,
+                         None if nbytes is None else nbytes - rb - hb - lb)
     parts = part_names(opt, name, len(chunks))
-    main = ["MODULE {}".format(name)] + head + ["  PROC main()",
+    hmiss = _header_missing(hdr, head, "    ", "rapid")       # header and load lines once each (as KRL)
+    have = {ln.strip() for ln in head} | {ln.strip() for ln in hmiss}
+    main = ["MODULE {}".format(name)] + head + ["  PROC main()"] + [ln for ln in loadh if ln.strip() not in have] + [
             "    ! program split into {} modules of at most {} lines ({}); load every module into the task".format(
-                len(parts), limit, _limit_note(opt, "rapid"))] + ["    {};".format(p) for p in parts] + \
+                len(parts), limit, _limit_note(opt, "rapid"))] + hmiss + \
+        ["    {};".format(p) for p in parts] + \
         ["  ENDPROC", "ENDMODULE"]
-    if len(main) > limit:
-        raise ValueError("the RAPID main module needs {} lines (data and {} calls), more than max_lines {}".format(
-            len(main), len(parts), limit))
-    files = ["\n".join(main) + "\n"] + ["\n".join(["MODULE {}".format(p), "  PROC {}()".format(p)] + c +
-                                                 ["  ENDPROC", "ENDMODULE"]) + "\n" for p, c in zip(parts, chunks)]
+    hm = _bundle_main_lines(opt, len(parts))
+    if len(main) + hm > limit:
+        raise ValueError("the RAPID main module needs {} lines (data and {} calls{}), more than max_lines {}".format(
+            len(main) + hm, len(parts), ", with {} bundle header lines".format(hm) if hm else "", limit))
+    # each part module holds one procedure; the module and its procedure never share a name (audit 2026-12-06:
+    # a task-global name clash on the controller; the module is <part>_m, the procedure <part>)
+    mods = [p + RAPID_PART_MODULE_SUFFIX for p in parts]
+    _rapid_names(name, parts, mods, list(tooldata))
+    files =["\n".join(main) + "\n"] + ["\n".join(["MODULE {}".format(m), "  PROC {}()".format(p)] +
+                                                 _part_header(hdr, loadh, c, "    ", "rapid") + c +
+                                                 ["  ENDPROC", "ENDMODULE"]) + "\n"
+                                       for p, m, c in zip(parts, mods, chunks)]
     _check_bytes(files, nbytes, "rapid")
     return files
+
+
+# RAPID names of every post, one file or split. The 32-character cap is a conservative refusal from forum sources,
+# not a value read in an ABB manual: forums.robotstudio.com/discussion/2061 (identifiers "can be 32 chars now", from
+# RobotWare 5.09 by the poster's memory) and tech-community.robotics.abb.com/t/number-of-characters-in-irc5-0/5485
+# (2013 reply: "RobotWare 5.08 and later supports RAPID identifiers with 32 characters", pointing to the RAPID
+# Overview manual without a page; older manuals said 16 for a robtarget name). The ABB RAPID Overview/Kernel PDFs
+# (3HAC050947-001, 3HAC050946-001) were not readable here (search 2026-12-06), so no manual is cited. A longer name
+# is refused, never cut. RAPID names are not case sensitive: a module named main clashes with PROC main() of the
+# task (audit 2026-12-06), so the program name main (the Studio default Main) is refused for RAPID.
+RAPID_NAME_MAX = 32
+RAPID_NAME_SOURCE = ("forum sources only: forums.robotstudio.com/discussion/2061, "
+                     "tech-community.robotics.abb.com/t/number-of-characters-in-irc5-0/5485; no ABB manual value read")
+RAPID_PART_MODULE_SUFFIX = "_m"
+
+
+# Round 7 (audit paged_round6_audit.md, finding 1: "Main ", "Main!", a name holding a line end and a 37-character
+# tooldata posted): every RAPID name lithocam writes (program module, part procedure, part module, tooldata; lithocam
+# declares no wobjdata, its moves use wobj0) must be an identifier, ^[A-Za-z][A-Za-z0-9_]*$, of at most
+# RAPID_NAME_MAX characters (the forum sources above), else the post is refused; nothing is renamed or cut.
+RAPID_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+
+
+def _rapid_names(name: str, parts: List[str], mods: List[str], tools: Sequence[str] = ()) -> None:
+    """Refuse a RAPID program whose module, part procedure, part module or tooldata name is not an identifier
+    (RAPID_NAME) or is longer than RAPID_NAME_MAX, or whose program name is main or a part's procedure or module
+    name (names are not case sensitive)."""
+    for n in [name] + list(parts) + list(mods) + list(tools):
+        if not str(n).isascii():        # refused after the writer by ascii_program, which names the letter and line
+            continue
+        if not RAPID_NAME.fullmatch(str(n)):
+            raise ValueError("the RAPID name {!r} is not an identifier (a letter, then letters, digits or _; no space, "
+                             "sign or line end): rename the program, part_name or tool".format(n))
+        if len(n) > RAPID_NAME_MAX:
+            raise ValueError("the RAPID name '{}' has {} characters, more than {} ({}): shorten the program name, "
+                             "part_name or tool id".format(n, len(n), RAPID_NAME_MAX, RAPID_NAME_SOURCE))
+    if name.lower() == "main" or name.lower() in {x.lower() for x in parts + mods}:
+        raise ValueError("the RAPID program name '{}' is also the name of the procedure main or of a part procedure "
+                         "or module (RAPID names are not case sensitive; MODULE {} would clash with PROC main() in "
+                         "the task): rename the program".format(name, name))
 
 
 def _cl(recs: List[Rec], opt: Dict) -> str:
@@ -1144,6 +2594,10 @@ def parse_cl(text: str) -> List[Rec]:
 # its -z axis. The axis letters and the limits come from the chain.
 class GcodeError(ValueError):
     pass
+
+
+class GcodeRecordNotPosted(GcodeError, RecordNotPosted):
+    """A record the G-code writer cannot express (claim C3): a GcodeError that names the record kind and place."""
 
 
 def _gc_refused(refusal) -> GcodeError:
@@ -1326,7 +2780,7 @@ class MillMachine:
         for a, L in self.axes.items():
             if a not in ("x", "y", "z", "primary", "secondary"):
                 raise GcodeError("unknown axis '{}' (use x, y, z, primary, secondary)".format(a))
-            if not (isinstance(L, str) and len(L) == 1 and L.isalpha() and L.isupper()) or L in _GC_RESERVED:
+            if not (isinstance(L, str) and len(L) == 1 and L.isascii() and L.isalpha() and L.isupper()) or L in _GC_RESERVED:
                 raise GcodeError("axis letter {!r} for {} must be one capital letter, not one of {}".format(
                     L, a, "".join(sorted(_GC_RESERVED))))
         if len(set(self.axes.values())) != len(self.axes):
@@ -1639,7 +3093,16 @@ def cl_points(recs: List[Rec], work_frame=None) -> List[Tuple[np.ndarray, np.nda
         if r.kind in ("movel", "movej") and r.data.get("pose") is not None:
             T = Wi @ np.asarray(r.data["pose"], dtype=float)
             out.append((T[:3, 3] * 1000.0, -T[:3, 2] / np.linalg.norm(T[:3, 2]), bool(r.data.get("cut"))))
+        elif _arc_rec(r):                 # the via point (on the arc block) and the end point
+            for key in ("pose_via", "pose"):
+                T = Wi @ np.asarray(r.data[key], dtype=float)
+                out.append((T[:3, 3] * 1000.0, -T[:3, 2] / np.linalg.norm(T[:3, 2]), True))
     return out
+
+
+def _arc_rec(r: Rec) -> bool:
+    """A movec record with its via and end poses (the G-code writer posts it as one G2/G3 block)."""
+    return r.kind == "movec" and r.data.get("pose") is not None and r.data.get("pose_via") is not None
 
 
 def _gc_comment(text) -> str:
@@ -1653,16 +3116,19 @@ def _gc_ops(ops, mc: MillMachine, warn: List[str]) -> List[str]:
         k = op[0]
         if k in ("mcode", "call"):
             out.append(str(op[1]))
-        elif k == "dwell":
-            out.append("G4 P" + _fnum(float(op[1]) * (1000.0 if mc.dwell_in_ms else 1.0), 3))
+        elif k == "dwell":                  # checked like every dwell (merge audit S2: G4 P-5, Pnan, P99999 posted)
+            try:
+                s_ = _op_seconds(op[1])
+            except ValueError as e:
+                raise GcodeError(str(e)) from None
+            out.append("G4 P" + _fnum(s_ * (1000.0 if mc.dwell_in_ms else 1.0), 3))
         elif k == "message":
             out += [_gc_comment(op[1]), "M0"]
         elif k == "comment":
             out.append(_gc_comment(op[1]))
-        else:
-            w = "{} {} is not posted in G-code".format(k, op[1])
-            warn.append(w)
-            out.append(_gc_comment(w))
+        else:                  # claim C3: an I/O action is posted or the program is refused, never a comment
+            raise GcodeError("not posted: the I/O action {} {} has no G-code statement (G-code cell I/O gives "
+                             "M-code actions). The program is refused".format(k, " ".join(map(str, op[1:]))))
     return out
 
 
@@ -1957,18 +3423,23 @@ def _gc_build(recs: List[Rec], mc: MillMachine, W, io, tool_length: Optional[flo
         feed = float(v) * 60.0 if v else feed_default[0]
         if not feed or feed <= 0:
             raise GcodeError("record {}: a cutting move without a feed".format(k))
+        return run[e - 1], [arc_block(P[0], P[1:e + 1], plane, c, ccw, sweep, rad, feed, k)]
+
+    def arc_block(p0, ends, plane, c, ccw, sweep, rad, feed, k) -> str:
+        """The G2/G3 block of an arc from the current position about centre c to ends[-1], after the travel check of
+        the points it passes (`ends`) and its extremes along the plane's two axes."""
         start = np.array([float(st["last"][Lx]), float(st["last"][Ly]), float(st["last"][Lz])])
-        end = P[e]
+        end = ends[-1]
         if any(lin_limits):     # the points the arc replaces and its extremes along the plane's two axes
             ia, ib = {"G17": (0, 1), "G18": (2, 0), "G19": (1, 2)}[plane]
-            t0 = math.atan2(P[0][ib] - c[ib], P[0][ia] - c[ia])
+            t0 = math.atan2(p0[ib] - c[ib], p0[ia] - c[ia])
             lo_t, hi_t = min(t0, t0 + sweep), max(t0, t0 + sweep)
             for m in range(int(math.ceil(lo_t / (math.pi / 2))), int(math.floor(hi_t / (math.pi / 2))) + 1):
                 Q = c.copy()
                 Q[ia] += rad * math.cos(m * math.pi / 2)
                 Q[ib] += rad * math.sin(m * math.pi / 2)
                 travel(Q, (0.0, 0.0), k)
-            for Pk in P[1:e + 1]:
+            for Pk in ends:
                 travel(Pk, (0.0, 0.0), k)
         off = c - start
         ow = {"G17": [("I", 0), ("J", 1)], "G18": [("I", 0), ("K", 2)], "G19": [("J", 1), ("K", 2)]}[plane]
@@ -1977,7 +3448,58 @@ def _gc_build(recs: List[Rec], mc: MillMachine, W, io, tool_length: Optional[flo
                         fword(feed, abs(sweep) * rad, 0.0))
         st["tip"] = end
         st["cut"] = True
-        return run[e - 1], [line]
+        return line
+
+    def circle(k) -> List[str]:
+        """A movec record (pose_via, pose) as one G2/G3 block: from the current tip through the via point to the end
+        point, in the XY, ZX or YZ plane of a machine that fits arcs. Anything else refuses the post (claim C3)."""
+        r, d = recs[k], recs[k].data
+
+        def no(why):
+            return GcodeRecordNotPosted("G-code", k, r.kind, why)
+        if not mc.arcs:
+            raise no("is a circular move, and machine {} posts no G2/G3 (arcs false)".format(mc.name))
+        if d.get("pose") is None or d.get("pose_via") is None:
+            raise no("is a circular move without pose and pose_via")
+        if st["tip"] is None or need_approach[0]:
+            raise no("is a circular move with no start point: a linear move with a pose must come before it")
+        pts3 = [np.asarray(st["tip"], dtype=float)]
+        for key in ("pose_via", "pose"):
+            T = Wi @ np.asarray(d[key], dtype=float)
+            tilt = _ang_deg(-T[:3, 2] / np.linalg.norm(T[:3, 2]), fixed_axis)
+            if tilt > mc.vertical_tol_deg:
+                raise no("has its {} tool axis {:.3f} deg from vertical; a 3-axis arc keeps the tool vertical".format(
+                    key, tilt))
+            pts3.append(T[:3, 3] * 1000.0)
+        for plane, (a, b, n) in (("G17", (0, 1, 2)), ("G18", (2, 0, 1)), ("G19", (1, 2, 0))):
+            if max(abs(p[n] - pts3[0][n]) for p in pts3) <= 1e-6:
+                break
+        else:
+            raise no("is not in the XY, ZX or YZ plane of the machine (G17, G18, G19)")
+        (x0, y0), (x1, y1), (x2, y2) = [(p[a], p[b]) for p in pts3]
+        dd = 2 * (x0 * (y1 - y2) + x1 * (y2 - y0) + x2 * (y0 - y1))
+        if abs(dd) < 1e-9:
+            raise no("has its start, via and end points on one line")
+        s0, s1, s2 = x0 * x0 + y0 * y0, x1 * x1 + y1 * y1, x2 * x2 + y2 * y2
+        cx = (s0 * (y1 - y2) + s1 * (y2 - y0) + s2 * (y0 - y1)) / dd
+        cy = (s0 * (x2 - x1) + s1 * (x0 - x2) + s2 * (x1 - x0)) / dd
+        rad = math.hypot(x0 - cx, y0 - cy)
+        if not mc.arc_min_radius <= rad <= mc.arc_max_radius:
+            raise no("has radius {:.4f} mm, outside the machine's arc radius {:g} to {:g} mm".format(
+                rad, mc.arc_min_radius, mc.arc_max_radius))
+        th = [math.atan2(y - cy, x - cx) for x, y in ((x0, y0), (x1, y1), (x2, y2))]
+        tv, te = (th[1] - th[0]) % (2 * math.pi), (th[2] - th[0]) % (2 * math.pi)
+        if te < 1e-9:
+            raise no("ends where it starts")
+        ccw = tv < te
+        sweep = te if ccw else -(2 * math.pi - te)
+        v = d.get("v")
+        feed = float(v) * 60.0 if v else feed_default[0]
+        if not feed or feed <= 0:
+            raise GcodeError("record {}: a cutting move without a feed".format(k))
+        c3 = pts3[0].copy()
+        c3[a], c3[b] = cx, cy
+        return [arc_block(pts3[0], pts3[1:], plane, c3, ccw, sweep, rad, feed, k)]
 
     k = 0
     while k < len(recs):
@@ -2018,7 +3540,16 @@ def _gc_build(recs: List[Rec], mc: MillMachine, W, io, tool_length: Optional[flo
                 tmpl = mc.tcp_on if mc.tcp else mc.length_comp
                 if tmpl:
                     if "{pocket}" in tmpl and pk is None:
-                        w = "no tool length compensation for {}: no pocket number in the cell I/O".format(tid)
+                        # a wrong active tool length drives the tool into the stone: no machine post without the
+                        # compensation (claim C3); a simulation-only program (name ..._SIMONLY) keeps the warning
+                        field = "tool_change.pockets.{} in the cell I/O (the machine file's io or the io option)".format(
+                            tid)
+                        if not str(recs[0].data.get("name", "")).endswith("_SIMONLY"):
+                            raise GcodeRecordNotPosted("G-code", k, r.kind, "has no tool length compensation: the "
+                                                       "{} template needs the pocket number of tool {}. Enter {}, "
+                                                       "or post SIMULATION ONLY".format(
+                                                           "TCP" if mc.tcp else "length_comp", tid, field))
+                        w = "SIMULATION ONLY: no tool length compensation for {}: enter {}".format(tid, field)
                         warn.append(w)
                         lines.append(_gc_comment(w))
                     else:
@@ -2047,12 +3578,44 @@ def _gc_build(recs: List[Rec], mc: MillMachine, W, io, tool_length: Optional[flo
             need_approach[0] = True       # a robot joint move: the machine retracts and approaches the next point
         elif r.kind == "io_map":
             pass
-        else:
-            w = "{} record not posted in G-code".format(r.kind)
-            warn.append(w)
-            add([_gc_comment(w)])
+        elif r.kind == "movec":
+            add(circle(k))
+        elif r.kind == "table" and d.get("driven") == "io":
+            add(_gc_ops(_table_ops(r, "G-code", k, ("mcode", "call", "dwell", "message", "comment"),
+                                   GcodeRecordNotPosted), mc, warn))
+        elif r.kind == "table" and d.get("driven") in (None, "operator"):   # the operator turns it: a program stop
+            add(_gc_ops([("message", "turn the table to {:.1f} deg, then cycle start".format(
+                float(d.get("deg", 0.0))))], mc, warn))
+        else:   # claim C3: never a comment in place of a motion, an I/O action or a safety check
+            why = {"table": "drives the table as an external axis ({}); this G-code writer posts no table axis".format(
+                       d.get("driven")),
+                   "tool_length": "is a manual tool length check; G-code here has no operator entry to compare the "
+                                  "measured length: post it with the KRL, RAPID or URScript writer",
+                   "io_set": "sets a digital output; G-code cell I/O has no ports, only M-code actions",
+                   "io_wait": "waits for a digital input; the G-code read-back models no input wait",
+                   "call": "calls a routine; the G-code read-back models no subprogram call in the body",
+                   "gripper": "drives a gripper; G-code has no gripper statement"}.get(r.kind, "")
+            raise GcodeRecordNotPosted("G-code", k, r.kind, why)
         k += 1
     return items
+
+
+_GC_MOTION = re.compile(r"(?:N\d+\s*)?(?:G0?[0-3]\b|[XYZABC][-+\d.])", re.I)
+_GC_VARYING = re.compile(r"\((?:lithocam .* file \d+/\d+|.* part \d+/\d+|continue from file \d+)\)$")
+
+
+def gcode_header_block(lines) -> List[str]:
+    """The header comment lines of a G-code text or line list (round 9): every "( ... )" comment line before the
+    first motion block, the per-file "file k/n", "part k/n" and "continue" lines excepted."""
+    lines = lines.split("\n") if isinstance(lines, str) else lines
+    out: List[str] = []
+    for ln in lines:
+        s = re.sub(r"^N\d+\s*", "", ln.strip())
+        if _GC_MOTION.match(s):
+            break
+        if s.startswith("(") and s.endswith(")") and not _GC_VARYING.match(s) and s not in out:
+            out.append(s)
+    return out
 
 
 def _gc_header(mc: MillMachine, io, name: str, k: int, n: int, number: Optional[int]) -> List[str]:
@@ -2061,6 +3624,7 @@ def _gc_header(mc: MillMachine, io, name: str, k: int, n: int, number: Optional[
         h.append("O{:04d}".format(number))
     h.append(_gc_comment("lithocam {} file {}/{}".format(name, k, n)))
     h.append(_gc_comment("machine {} kinematics {} tcp {}".format(mc.name, mc.kinematics, "on" if mc.tcp else "off")))
+    h.append(_gc_comment(ALPHA_BANNER))          # every file (owner decision 2026-12-07; _gcode_unaccounted requires it)
     if mc.placeholder:
         h.append(_gc_comment("WARNING: PLACEHOLDER machine definition, set every value for your machine"))
     if io is not None and io.placeholder:
@@ -2124,7 +3688,17 @@ def write_gcode(recs: List[Rec], machine=None, work_frame=None, io=None, tool_le
     Before the texts are returned they are scanned with the read-back's own word rules (`readback_words`): a word
     the read-back does not model, from a header, a footer, a compensation template or a cell I/O action, is refused
     here (GcodeError with the typed refusal `gcode_not_modelled`). Nothing is posted that the gate cannot read."""
+    recs = checked_waits(recs, "gcode", GcodeRecordNotPosted)   # round 7 audit: G4 P-1, G4 Pnan, G4 Pinf posted
+    try:       # round 7: an ASCII program name
+        check_program_name(name or (recs[0].data.get("name", "lithocam") if recs and recs[0].kind == "start"
+                                    else "lithocam"), "gcode")
+    except ValueError as e:
+        raise GcodeError(str(e)) from None
     texts = _write_gcode(recs, machine, work_frame, io, tool_length, warnings, name)
+    try:       # comments in ASCII, nothing else non-ASCII
+        texts = [ascii_program(t, "gcode", warnings) for t in texts]
+    except ValueError as e:
+        raise GcodeError(str(e)) from None
     mc = _gc_machine({"machine": machine})
     for _ in _rb_blocks(texts, mc, _gc_io(list(recs), {"io": io}, mc, [])):
         pass
@@ -2157,12 +3731,14 @@ def _write_gcode(recs: List[Rec], machine=None, work_frame=None, io=None, tool_l
             lines += it.lines
         lines += mc.footer
         return ["\n".join(_numbered(lines, mc.line_numbers)) + "\n"]
-    # split
+    # split. Round 9 (owner rule): the header comment block (the header's machine and WARNING lines, the plan's
+    # comments before the first motion) goes on the main program and on every file or subprogram
+    hdr = gcode_header_block(_gc_header(mc, io_, name, 1, 1, None) + [ln for it in items for ln in it.lines])
     parts: List[List[_GItem]] = []
     if mc.split == "subprograms":
-        cap = mc.max_lines - 3
+        cap = mc.max_lines - 3 - len(hdr)
     else:
-        worst = len(_gc_header(mc, io_, name, 99, 99, mc.program_number)) + len(mc.footer)
+        worst = len(_gc_header(mc, io_, name, 99, 99, mc.program_number)) + len(mc.footer) + len(hdr)
         cap = mc.max_lines - worst - 24       # room for the resume and stop blocks
     if cap < 4:
         raise GcodeError("max_lines {} is too small for this machine's header and footer".format(mc.max_lines))
@@ -2188,6 +3764,7 @@ def _write_gcode(recs: List[Rec], machine=None, work_frame=None, io=None, tool_l
     texts = []
     if mc.split == "subprograms":
         main = _gc_header(mc, io_, name, 1, len(parts) + 1, mc.program_number)
+        main += [h for h in hdr if h not in main]
         main += ["M98 P{}".format(mc.sub_number + k) for k in range(1, len(parts) + 1)] + list(mc.footer)
         if len(main) > mc.max_lines:
             raise GcodeError("the main program needs {} lines for {} subprograms, more than max_lines".format(
@@ -2195,14 +3772,16 @@ def _write_gcode(recs: List[Rec], machine=None, work_frame=None, io=None, tool_l
         texts.append("\n".join(_numbered(main, mc.line_numbers)) + "\n")
         for k, part in enumerate(parts, start=1):
             lines = ["O{}".format(mc.sub_number + k), _gc_comment("{} part {}/{}".format(name, k, len(parts)))]
-            for it in part:
-                lines += it.lines
+            body = [ln for it in part for ln in it.lines]
+            lines += [h for h in hdr if h not in gcode_header_block(body)] + body
             lines.append("M99")
             texts.append("\n".join(_numbered(lines, mc.line_numbers)) + "\n")
         return texts
     for k, part in enumerate(parts, start=1):
         num = None if mc.program_number is None else mc.program_number + k - 1
         lines = _gc_header(mc, io_, name, k, len(parts), num)
+        body = [ln for it in part for ln in it.lines]
+        lines += [h for h in hdr if h not in lines and h not in gcode_header_block(body)]
         if k > 1:
             lines += [_gc_comment("continue from file {}".format(k - 1))] + _gc_resume(mc, io_, parts[k - 2][-1].state,
                                                                                       warn)
@@ -2483,10 +4062,11 @@ class GcodeCheck:
     tip_errors: List[float] = field(default_factory=list)
     axis_errors: List[float] = field(default_factory=list)
     rotary_mismatch: int = 0      # chain machines: blocks at the pose whose rotary words are not the record's hint
+    unaccounted: str = ""         # round 9: "" when every file is the writer's, line for line, with the header block
 
     @property
     def ok(self) -> bool:
-        return self.matched == self.n
+        return self.matched == self.n and not self.unaccounted
 
 
 def _hint_words_ok(g: "GPoint", hint, tol: float) -> bool:
@@ -2502,7 +4082,7 @@ def _hint_words_ok(g: "GPoint", hint, tol: float) -> bool:
 
 def compare_gcode(recs: List[Rec], texts, machine=None, work_frame=None, tool_length: Optional[float] = None,
                   tol_mm: Optional[float] = None, tol_deg: Optional[float] = None, max_skip: int = 64,
-                  io=None) -> GcodeCheck:
+                  io=None, account: bool = False) -> GcodeCheck:
     """Static verification gate for G-code: every pose record must reappear, in order, as a motion block end (or a
     point on an arc block) within tol_mm and tol_deg. Extra blocks between (approach, rewind, linearisation) are
     allowed. Defaults: tol_mm = 2 units of the last decimal; tol_deg = pole_deg + 1e-3 (5-axis) or
@@ -2520,7 +4100,8 @@ def compare_gcode(recs: List[Rec], texts, machine=None, work_frame=None, tool_le
     got = gcode_points(texts, mc, tool_length, io=_gc_io(list(recs), {"io": io}, mc, []))
     hints = [None] * len(exp)
     if mc.kinematics == "chain" and mc.five:
-        hints = [r.data.get("rotary") for r in recs if r.kind in ("movel", "movej") and r.data.get("pose") is not None]
+        hints = [h for r in recs for h in ([r.data.get("rotary")] if r.kind in ("movel", "movej") and
+                                           r.data.get("pose") is not None else [None, None] if _arc_rec(r) else [])]
     tol_rot = 0.5 * 10.0 ** (-mc.rotary_decimals) + 1e-9
     j = 0
     chk = GcodeCheck(len(exp), 0, 0.0, 0.0, 0)
@@ -2552,11 +4133,50 @@ def compare_gcode(recs: List[Rec], texts, machine=None, work_frame=None, tool_le
             jj += 1
     chk.max_tip_err = max(chk.tip_errors, default=0.0)
     chk.max_axis_err = max(chk.axis_errors, default=0.0)
+    if account:     # the post gates: the texts were written with these same arguments (round 9)
+        chk.unaccounted = _gcode_unaccounted(recs, texts, machine, work_frame, io, tool_length)
     return chk
 
 
+def _fanuc(recs: List[Rec], opt: Dict) -> str:
+    """FANUC TP (.LS): lithocam.post_fanuc (sources, design and refusals in its docstring)."""
+    from . import post_fanuc
+    return post_fanuc.write(recs, opt)
+def _gcode_unaccounted(recs, texts, machine, work_frame, io, tool_length) -> str:
+    """Round 9 (audit paged_round8_audit.md: an extra M3 S99999 or G4 P99999, a dropped M3 or G4, a form feed and the
+    text EVIL read back PASS): every file is the writer's for these records, line for line (the writer run again on
+    its own), and every file carries the header comment block of the first. "" or the first difference."""
+    texts = [texts] if isinstance(texts, str) else list(texts)
+    try:
+        want = write_gcode(list(recs), machine, work_frame, io, tool_length)
+    except ValueError as e:
+        return "the writer refuses the records: {}".format(e)
+    hdr = gcode_header_block(texts[0]) if texts else []
+    for k, t in enumerate(texts, start=1):
+        try:
+            program_lines(t, "G-code file")
+        except ValueError as e:
+            return "file {}: {}".format(k, e)
+        if not carries_alpha(t):                # owner decision 2026-12-07: the alpha banner in every file's header
+            return alpha_refusal([t], "file").replace("file 1", "file {}".format(k), 1)
+        miss = [h for h in hdr if h not in gcode_header_block(t)]
+        if miss:
+            return "file {} lacks the header line {} (every file carries the whole header comment block)".format(
+                k, miss[0])
+    if len(texts) != len(want):
+        return "{} files, the writer writes {}".format(len(texts), len(want))
+    for k, (g, w) in enumerate(zip(texts, want), start=1):
+        gl, wl = g.rstrip("\n").split("\n"), w.rstrip("\n").split("\n")
+        for j, (a, b) in enumerate(zip(gl, wl), start=1):
+            if a.rstrip("\r") != b:
+                return "file {} line {}: {!r} is not the writer's {!r}".format(k, j, a.strip(), b)
+        if len(gl) != len(wl):
+            return "file {} has {} lines, the writer's {}".format(k, len(gl), len(wl))
+    return ""
+
+
 WRITERS: Dict[str, Callable[[List[Rec], Dict], str]] = {"urscript": _urscript, "krl": _krl, "rapid": _rapid,
-                                                         "cl": _cl, "gcode": _gcode}
+                                                         "cl": _cl, "gcode": _gcode, "fanuc": _fanuc}
 FILE_WRITERS: Dict[str, Callable[[List[Rec], Dict], List[str]]] = {"krl": _krl_files, "rapid": _rapid_files}
 class _Extensions(dict):
     def __missing__(self, dialect):          # plug-in posts (lithocam.posts_compat) name their own extension
@@ -2566,7 +4186,8 @@ class _Extensions(dict):
         raise KeyError(dialect)
 
 
-EXTENSIONS = _Extensions({"urscript": ".script", "krl": ".src", "rapid": ".mod", "cl": ".cl", "gcode": ".nc"})
+EXTENSIONS = _Extensions({"urscript": ".script", "krl": ".src", "rapid": ".mod", "cl": ".cl", "gcode": ".nc",
+                          "fanuc": ".ls"})
 
 
 def _plugin(dialect: str):
@@ -2575,6 +4196,14 @@ def _plugin(dialect: str):
         return None
     from . import posts_compat
     return posts_compat if posts_compat.is_post(dialect) else None
+
+
+def _plugin_sim_only(recs, dialect: str) -> None:
+    """A plug-in post writes SIMULATION ONLY records only (owner decision 2026-12-06: no plug-in post is verified for
+    machine use): the start record's name ends with _SIMONLY (posts_compat.simulation_only)."""
+    pc = _plugin(dialect)
+    if not pc.is_simulation_only(list(recs)):
+        raise ValueError(pc.machine_refusal(dialect))
 
 
 def write(recs: List[Rec], dialect: str, **options) -> str:
@@ -2593,11 +4222,15 @@ def write(recs: List[Rec], dialect: str, **options) -> str:
     calibration (a UR controller calibration.conf path or lithocam.urcal.Calibration) corrects every joint target
     of records planned on the nominal UR10e so the calibrated arm reaches the planned poses
     (lithocam.urcal.calibrated_records). A plug-in post name (lithocam.posts_compat.names(), e.g. "fanuc_r30ia")
-    gives its main program file."""
+    gives its main program file; it posts SIMULATION ONLY records only (posts_compat.simulation_only), else it refuses
+    with posts_compat.machine_refusal (round 10: post.write was a way around the owner's SIMULATION ONLY rule)."""
     if _plugin(dialect) is not None:
+        _plugin_sim_only(recs, dialect)
         return _plugin(dialect).write(recs, dialect, **options)
     recs = _prepared(recs, dialect, options)
-    return WRITERS[dialect](recs, options)
+    if dialect == "gcode":                       # write_gcode checks its own encoding
+        return WRITERS[dialect](recs, options)
+    return ascii_program(WRITERS[dialect](recs, options), dialect, options.get("warnings"))
 
 
 def _prepared(recs: List[Rec], dialect: str, options: Dict) -> List[Rec]:
@@ -2615,19 +4248,115 @@ def _prepared(recs: List[Rec], dialect: str, options: Dict) -> List[Rec]:
         recs.insert(0, Rec("start", {"name": "lithocam"}))
     if recs[-1].kind != "end":
         recs.append(Rec("end"))
-    return recs
+    circ = [i for i, r in enumerate(recs) if r.kind == "movec"]
+    if circ:                                 # no native writer writes a circular move: refused, never dropped
+        raise ValueError("not posted: record {} is a circular move (movec), which the {} writer does not write; use a "
+                         "plug-in post with circular moves (lithocam.posts_compat)".format(circ[0], dialect))
+    require_external_axes(recs, options)     # declared roles; E1 (and E2) on every motion that drives them, no default
+    check_program_name(recs[0].data.get("name", "lithocam"), dialect)
+    io = _process(recs, {k: v for k, v in options.items() if k != "warnings"}, dialect)[0].io
+    check_call_names(recs, dialect, declared_routines(options, io, dialect))
+    return checked_waits(recs, dialect)
+
+
+# The routine a call record names is written as code ("  name()" KRL and URScript, "name;" RAPID), so it must be
+# a plain identifier (round 7, flag 2: a name holding "; SetDO DO_9, 1" or "$OUT[9]=TRUE" was written unchecked).
+# KRL: KRL_NAME_MAX (24, sourced above). RAPID: RAPID_NAME and RAPID_NAME_MAX (32, the forum sources below).
+# URScript: no UR document read for a name length, so a conservative 32 is refused above. A plug-in post (another
+# dialect) gets the strictest rule, KRL's 24. A control keyword or an I/O, wait, stop or motion instruction is no
+# routine name (the template lists).
+CALL_NAME_RULES = {"krl": (r"[A-Za-z_][A-Za-z0-9_]*", 24, "KRL_NAME_MAX, KSS 5.5 section 10.3.3"),
+                   "rapid": (r"[A-Za-z][A-Za-z0-9_]*", 32, "RAPID_NAME_MAX, forum sources"),
+                   "urscript": (r"[A-Za-z_][A-Za-z0-9_]*", 32, "no UR source read: a conservative bound")}
+
+
+def check_call_names(recs: Sequence[Rec], dialect: str, routines=()) -> None:
+    """Refuse (RecordNotPosted naming the record) a call record whose name is not an identifier of the dialect's
+    rule (CALL_NAME_RULES; another dialect: KRL's), is a control keyword or built-in instruction (the dialect's own
+    list: KRL, RAPID, URScript), or is not a declared routine without arguments (`routines`, declared_routines;
+    round 8: no default names)."""
+    routines = {} if routines == () else routines
+    for k, r in enumerate(recs):
+        if r.kind != "call":
+            continue
+        n = r.data.get("name", "")
+        if not isinstance(n, str) or not n.isascii() or not n.isprintable():
+            why = "'{!r}' is not a routine name".format(n)
+        else:
+            why = _call_refusal(n, "", dialect, routines)
+        if why:
+            raise RecordNotPosted(DIALECT_NAMES.get(dialect, dialect), k, r.kind, "names " + why + ": a called "
+                                  "routine is a declared identifier (ASCII letters, digits, _; no space, ';', quote "
+                                  "or line end)")
+
+# Dwell and pause times (round 7, audit paged_round6_audit.md finding 4). Every writer posts a time with 3 decimals
+# (1 ms). No controller document read for lithocam states a largest WAIT SEC, WaitTime, sleep, G4 or FANUC WAIT time,
+# so the bound is the stated rule: a time must survive an IEEE 754 binary32 float at the posted precision. Binary32
+# has a 24-bit significand; below 2^14 s its spacing is at most 2^-10 s (0.98 ms), so every 1 ms value in
+# [0, 16384] s rounds back to itself (checked for all 16,384,001 values, 2026-12-06); above 16384 s the spacing is
+# 2^-9 s and 1 ms steps are lost. A larger time refuses.
+WAIT_MAX_S = 16384.0
+WAIT_MAX_RULE = ("no controller limit read; the largest time an IEEE 754 32-bit float holds to the posted 1 ms is "
+                 "2^14 = 16384 s")
+
+
+def wait_refusal(v, kind: str = "dwell") -> str:
+    """"" when `v` is a time a dwell or pause may wait (the rule above), else why not. A negative pause is a stop."""
+    import numbers
+    if isinstance(v, bool) or not isinstance(v, numbers.Real):
+        return "waits {!r}: a {} time is a number of seconds".format(v, kind)
+    try:
+        float(v)
+    except OverflowError:
+        return "waits {}: a {} time this large is not a number of seconds".format(str(v)[:20] + "...", kind)
+    if not math.isfinite(float(v)) or (kind == "dwell" and float(v) < 0):
+        return "waits {} s: a {} needs a finite time{}".format(float(v), kind, " of 0 s or more" if kind == "dwell"
+                                                               else " (a negative time is a stop)")
+    if float(v) > WAIT_MAX_S:
+        return "waits {:g} s: a {} of more than {:g} s is refused ({})".format(float(v), kind, WAIT_MAX_S,
+                                                                            WAIT_MAX_RULE)
+    return ""
+
+
+def _op_seconds(v) -> float:
+    """The seconds of a cell I/O or table dwell action, checked like a dwell record (round 8: cell I/O dwells of
+    99999 s, True or nan were posted); -0.0 as 0.0. ValueError when refused."""
+    why = wait_refusal(v, "dwell")
+    if why:
+        raise ValueError("not posted: a cell I/O dwell action " + why)
+    return float(v) + 0.0
+
+
+def checked_waits(recs: Sequence[Rec], dialect: str, err=None) -> List[Rec]:
+    """The records with every dwell and pause time checked, -0.0 written as 0.0 (a new record, the input is not
+    changed). Refused (`err`, default RecordNotPosted, naming the record and its place): a time that is not a number
+    (bool, None, text), not finite, a negative dwell (a negative pause is a stop), or more than WAIT_MAX_S. The native
+    writers (_prepared), write_gcode and the plug-in posts (posts_compat.post_program) all run it."""
+    out = list(recs)
+    for k, r in enumerate(out):     # audit 2026-12-06: WAIT SEC -1.000 posted, a pause of nan posted as a stop
+        if r.kind not in ("dwell", "pause"):
+            continue
+        v = r.data.get("seconds", 0.0 if r.kind == "dwell" else -1)
+        why = wait_refusal(v, r.kind)
+        if why:
+            raise (err or RecordNotPosted)(DIALECT_NAMES.get(dialect, dialect), k, r.kind, why)
+        if float(v) == 0.0:
+            out[k] = Rec(r.kind, dict(r.data, seconds=0.0))          # -0.0 (and 0) as 0.0: never "-0.000"
+    return out
 
 
 def write_files(recs: List[Rec], dialect: str, **options) -> List[str]:
     """One text per program file: the G-code split, or a single text for the robot dialects (a plug-in post: every
     file it saves, main program first)."""
     if _plugin(dialect) is not None:
+        _plugin_sim_only(recs, dialect)
         return _plugin(dialect).write_files(recs, dialect, **options)
     if dialect == "gcode":
         return write_gcode(recs, options.get("machine"), options.get("work_frame"), options.get("io"),
                            options.get("tool_length"), options.get("warnings"))
     if dialect in FILE_WRITERS:          # KRL and RAPID: a main program and its parts when longer than max_lines
-        return FILE_WRITERS[dialect](_prepared(recs, dialect, options), options)
+        return [ascii_program(t, dialect, options.get("warnings"))
+                for t in FILE_WRITERS[dialect](_prepared(recs, dialect, options), options)]
     return [write(recs, dialect, **options)]
 
 
@@ -2635,7 +4364,7 @@ def program_name(text: str, dialect: str) -> str:
     """The routine or module a program file defines (KRL DEF name, RAPID MODULE name, URScript def), "" if none."""
     import re
     pat = {"krl": r"^\s*(?:GLOBAL\s+)?DEF\s+(\w+)\s*\(", "rapid": r"^\s*MODULE\s+(\w+)",
-           "urscript": r"^\s*def\s+(\w+)\s*\("}.get(dialect)
+           "urscript": r"^\s*def\s+(\w+)\s*\(", "fanuc": r"^/PROG\s+(\w+)"}.get(dialect)
     m = re.search(pat, text, re.M) if pat else None
     return m.group(1) if m else ""
 
@@ -2648,9 +4377,16 @@ def joint_targets(text: str, dialect: str) -> List[List[float]]:
     if _plugin(dialect) is not None:
         return _plugin(dialect).joint_targets(text, dialect)
     out = []
-    if dialect == "urscript":   # movej/movel joint targets, and the verified joints noted on each movep
-        for m in re.finditer(r"move[jl]\(\[([^\]]*)\]|movep\(p\[[^\]]*\][^#\n]*# q \[([^\]]*)\]", text):
-            out.append([float(v) for v in (m.group(1) or m.group(2)).split(",")])
+    if dialect == "urscript":   # movej/movel joint targets, and the verified joints noted on each pose movep/movel
+        for line in text.split("\n"):           # code only: a commented-out motion is no motion (audit round 4)
+            code, note = _ur_split(line)
+            for m in re.finditer(r"move[jl]\(\[([^\]]*)\]|move[lp]\(p\[[^\]]*\]", code):
+                if m.group(1) is not None:
+                    out.append([float(v) for v in m.group(1).split(",")])
+                    continue
+                n = re.match(r" q \[([^\]]*)\]", note)
+                if n:
+                    out.append([float(v) for v in n.group(1).split(",")])
     elif dialect == "krl":   # PTP axis targets (E1 left out), and the verified joints noted on each LIN
         for m in re.finditer(r"PTP \{(?:(?:E6)?AXIS: ?)?(A1 [^}]*)\}|LIN \{[^}]*\}[^;\n]*; q \[([^\]]*)\]", text):
             if m.group(1):
@@ -2664,15 +4400,715 @@ def joint_targets(text: str, dialect: str) -> List[List[float]]:
                 out.append([math.radians(float(v)) for v in m.group(1).split(",")])
             else:
                 out.append([float(v) for v in m.group(2).split(",")])
+    elif dialect == "fanuc":   # joint positions, J3 back through the J2/J3 linkage the program states
+        from . import post_fanuc
+        out = post_fanuc.joint_targets(text)
     elif dialect == "cl":
         out = [list(r.data["q"]) for r in parse_cl(text) if r.kind in ("movej", "movel")]
     return out
 
 
+# ---------------------------------------------------------------- I/O read-back (claim C3: posted = plan, I/O too)
+# Native KRL and RAPID. expected_io lists, from the records alone, every I/O and wait event the program must hold and
+# the number of motions before it: io_set, io_wait, dwell, pause (a wait or a stop), a table turned by an operator
+# (stop) or by I/O (its actions), a manual tool length entry (KRL two HALTs, RAPID one Stop), and the cell I/O
+# actions of the process records with the cell I/O definition (cell_io.Process, the start actions and the safety-net
+# actions at the end). read_io reads every I/O and wait statement of a program text: KRL $OUT/$OUT_C/$ANOUT
+# assignments, WAIT FOR, WAIT SEC, HALT, PULSE, ANOUT, TRIGGER; RAPID Set, Reset, SetDO, SetAO, SetGO, PulseDO,
+# InvertDO, WaitDI, WaitDO, WaitAI, WaitAO, WaitGI, WaitGO, WaitUntil, WaitTime, Stop, EXIT, Break. compare_io refuses
+# any wrong signal, value or order, an event at another place in the motion stream, and any extra or missing one.
+IO_MOTION = {"krl": ("PTP", "LIN", "CIRC", "SPTP", "SLIN", "SCIRC", "SPLINE"),
+             "rapid": ("MoveAbsJ", "MoveL", "MoveJ", "MoveC", "MoveExtJ")}
+_RAPID_IO = ("Set", "Reset", "SetDO", "SetAO", "SetGO", "PulseDO", "InvertDO", "WaitDI", "WaitDO", "WaitAI",
+             "WaitAO", "WaitGI", "WaitGO", "WaitUntil", "WaitTime", "Stop", "EXIT", "Break")
+# I/O-like statements lithocam never writes, read as unplanned events wherever they stand (audit 2026-12-06): KRL
+# system I/O variables and I/O or wait keywords anywhere on a line (IF $IN[3] == TRUE THEN, $FLAG[1] = TRUE);
+# RAPID I/O on a motion (MoveLDO, MoveJAO, ...Sync), trigger and interrupt instructions (TriggIO, TriggL, ISignalDI),
+# I/O read functions (DInput, TestDI) and lithocam signal names (DO_5) anywhere on a line.
+# Round 7 (audit paged_round6_audit.md finding 2): comments are cut only outside string literals, RAPID lines are
+# split into statements at ';' outside strings, and EVERY statement (motions too) is scanned, strings blanked, for
+# any I/O, interrupt, wait or search construct; one that is not exactly lithocam's own form is an 'other' event and
+# refuses. KRL adds interrupts, BRAKE, RESUME, $BIN_OUT/$BIN_IN, $TIMER*, $IN_*/$OUT_* and a TRUE/FALSE assignment
+# to any name (a signal alias such as oSpindle = TRUE; lithocam assigns TRUE/FALSE only to $OUT).
+_KRL_IO_ANY = re.compile(r"\$(OUT|OUT_C|ANOUT|IN|ANIN|FLAG|CYCFLAG|BIN_OUT|BIN_IN|TIMER\w*|OUT_\w+|IN_\w+)\b|"
+                         r"\b(WAIT|PULSE|ANOUT|ANIN|TRIGGER|HALT|SIGNAL|INTERRUPT|BRAKE|RESUME)\b|"
+                         r"^[$A-Za-z_][\w$.\[\]]*\s*=\s*(TRUE|FALSE|NOT)\b", re.I)
+_RAPID_IO_ANY = re.compile(
+    r"\b(Set|Reset|SetDO|SetAO|SetGO|PulseDO|InvertDO|SetAllDataVal|Wait\w*|Stop|StopMove|EXIT|ExitCycle|Break|"
+    r"CONNECT|IDelete|IDisable|IEnable|ISignal\w*|ISleep|ITimer|IWatch|IVarValue|IPers|IError|IRMQMessage|"
+    r"Search\w*|Trigg\w*|Move\w*(DO|AO|GO|Sync)|IODisable|IOEnable|AliasIO|DInput|DOutput|AInput|AOutput|GInput|"
+    r"GOutput|TestDI|TestAndSet|ValidIO|IOUnitState)\b|\b(DO|DI|AO|AI|GO|GI)_\w+|\\(DOp|DIp|AOp|GOp)\b", re.I)
+_RAPID_MOTION = {x.lower() for x in IO_MOTION["rapid"]}
+_STRING = re.compile(r'"[^"]*"')
+_KRL_LITERAL = re.compile(r'"[^"]*"|\'[^\']*\'')       # KRL "..." strings and '...' literals, left to right
+# Second layer (round 8, audit paged_round7_audit.md): advance-run, file, late-bound and error-handling words.
+_KRL_MORE = re.compile(r"\b(CONTINUE|CWRITE|CREAD|COPEN|CCLOSE|SWRITE|SREAD|CAST_TO|CAST_FROM)\b", re.I)
+_RAPID_MORE = re.compile(r"%|\b(CallByVar|RAISE|RETRY|TRYNEXT|StartMove\w*|StopMove\w*|SetDataVal|GetDataVal|"
+                         r"SetSysData|WarmStart|ClearPath|VelSet|AccSet|PDisp\w*|EOffs\w*|RemoveFile|Open|Close|"
+                         r"Write\w*|ReadNum|ReadStr|Load|StartLoad|UnLoad|EraseModule)\b", re.I)
+
+
+def _code_part(line: str, mark: str, quotes: str = '"') -> str:
+    """`line` before its comment: the first `mark` (KRL ';', RAPID '!') outside a literal opened by one of `quotes`
+    (KRL: " and ', round 8: a '"' char literal no longer opens a string)."""
+    q = None
+    for i, ch in enumerate(line):
+        if q is not None:
+            if ch == q:
+                q = None
+        elif ch in quotes:
+            q = ch
+        elif ch == mark:
+            return line[:i]
+    return line
+
+
+def _rapid_statements(line: str) -> List[str]:
+    """The statements of a RAPID line: its code part split after every ';' outside a string (each keeps its ';';
+    a last part without one is a statement too: PROC main(), WHILE ... DO, or a statement missing its ';'). A ';'
+    inside "..." never splits."""
+    out, cur, q = [], [], False
+    for ch in _code_part(line, "!"):
+        cur.append(ch)
+        if ch == '"':
+            q = not q
+        elif ch == ";" and not q:
+            out.append("".join(cur).strip())
+            cur = []
+    out.append("".join(cur).strip())
+    return [s for s in out if s]
+
+
+# ---------------------------------------------------------------- the line grammar of lithocam's own KRL and RAPID
+# Round 8 (audit paged_round7_audit.md: keyword lists kept leaking): the read-back's FIRST rule is a whole-program
+# allowlist. Every KRL line and RAPID statement (comments cut outside literals) must match one of the forms
+# lithocam's writers emit: structure (DEF/END, MODULE/PROC), header data, motions, its own I/O and wait forms, the
+# manual tool length block, and calls (a call names a routine the text itself defines, the page calls of a bundle,
+# or is an event compared with the plan: a declared routine of a call record, a template or a cell I/O action).
+# Anything else is an 'other' event and refuses, before any I/O scan. The keyword scans stay as a second layer.
+_N = r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"
+_K_ID = r"[A-Za-z_$][\w$]*"
+_R_ID = r"[A-Za-z]\w*"
+
+
+_KRL_FORMS = [re.compile(f.replace(" N", " " + _N).replace("{ID}", _K_ID), re.I) for f in (
+    r"&ACCESS RVP", r"(?:GLOBAL\s+)?DEF\s+{ID}\s*\(\s*\)", r"END", r"DECL REAL LC_LEN", r"DECL FRAME LC_TCP",
+    r"EXT BAS \(BAS_COMMAND :IN,REAL :IN \)", r"EXT {ID}\(\)", r"BAS\(#INITMOV, 0\)",
+    r"\$BASE = \{X 0, Y 0, Z 0, A 0, B 0, C 0\}", r"\$APO\.(?:CPTP|CDIS) = N",
+    r"\$TOOL = \{X N, Y N, Z N, A N, B N, C N\}", r"\$TOOL = LC_TCP",
+    r"\$LOAD = \{M N, CM \{X N, Y N, Z N, A 0, B 0, C 0\}, J \{X N, Y N, Z N\}\}", r"\$VEL_AXIS\[[1-6]\] = \d+",
+    r"\$VEL\.CP = N", r"LC_LEN = 0\.0", r"WHILE ABS\(LC_LEN - N\) > N", r"ENDWHILE", r"LC_TCP = \$TOOL",
+    r"LC_TCP\.[XYZ] = N \+ N \* \(LC_LEN - N\)")]
+_KRL_MOTION_FORMS = [re.compile(f.replace(" N", " " + _N), re.I) for f in (
+    r"PTP \{(?:AXIS: |E6AXIS: )?A1 N, A2 N, A3 N, A4 N, A5 N, A6 N(?:, E[12] N)*\}(?: C_PTP)?(?: C_DIS)?",
+    r"LIN \{X N, Y N, Z N, A N, B N, C N(?:, E[12] N)*\}(?: C_DIS)?")]
+_KRL_CALL = re.compile(r"(" + _K_ID + r")\s*\(\s*(" + _TPL_ARGS + r")?\s*\)", re.I)
+_RAPID_FORMS = [re.compile(f.replace(" N", " " + _N).replace("[N", "[" + _N).replace("{ID}", _R_ID), re.I) for f in (
+    r"MODULE {ID}", r"ENDMODULE", r"PROC {ID}\s*\(\s*\)", r"ENDPROC",
+    r"VAR zonedata {ID} := \[FALSE, N, N, N, N, N, N\];", r"VAR speeddata {ID} := \[N, 500, 5000, 1000\];",
+    r"PERS tooldata {ID} := \[TRUE, \[\[N, N, N\], \[N, N, N, N\]\], \[N, \[N, N, N\], \[1, 0, 0, 0\], N, N, N\]\];",
+    r"VAR num lc_(?:len|dl) := 0;", r"ConfL \\(?:Off|On);", r'TPWrite "[^"]*";', r'TPReadNum lc_len, "[^"]*";',
+    r"WHILE Abs\(lc_len - N\) > N DO", r"ENDWHILE", r"lc_dl := lc_len - N;",
+    r"{ID}\.tframe\.trans := \[N \+ N \* lc_dl, N \+ N \* lc_dl, N \+ N \* lc_dl\];")]
+_RAPID_MOTION_FORMS = [re.compile(f.replace(" N", " " + _N).replace("[N", "[" + _N).replace("{ID}", _R_ID), re.I)
+                       for f in (r"MoveL \[\[N, N, N\], \[N, N, N, N\], \[N, N, N, N\], \[N, N, N, N, N, N\]\], {ID}, "
+                                 r"{ID}, {ID};",
+                                 r"MoveAbsJ \[\[N, N, N, N, N, N\], \[N, N, N, N, N, N\]\], {ID}(?: \\T:=[0-9]+\.[0-9]{3})?, {ID}, "
+                                 r"{ID};")]
+_RAPID_CALL = re.compile(r"(" + _R_ID + r")(?:\s+(" + _TPL_ARGS + r"))?\s*;", re.I)
+
+
+def _call_args(args: Optional[str]) -> str:
+    return ", ".join(a.upper() if a.upper() in ("TRUE", "FALSE") else a for a in _split_args(args or ""))
+
+
+def _defined(text: str, dialect: str) -> set:
+    """The routines a program text defines itself (KRL DEF, RAPID PROC), lower case: calls of them are structure."""
+    pat = r"^\s*(?:GLOBAL\s+)?DEF\s+([\w$]+)\s*\(" if dialect == "krl" else r"^\s*PROC\s+(\w+)\s*\("
+    return {m.group(1).lower() for m in re.finditer(pat, text, re.M | re.I)}
+
+
+def _io_event(op, dialect: str):
+    """The event of one cell I/O or table action (None for a comment or a call: not I/O)."""
+    k = op[0]
+    if k == "do":
+        return ("do", _rapid_sig("DO", op[1]) if dialect == "rapid" else str(int(op[1])), bool(op[2]))
+    if k == "ao":
+        return ("ao", _rapid_sig("AO", op[1]) if dialect == "rapid" else str(int(op[1])), round(float(op[2]), 4))
+    if k == "wait_di":
+        return ("wait_di", _rapid_sig("DI", op[1]) if dialect == "rapid" else str(int(op[1])), bool(op[2]))
+    if k == "register":
+        return ("register", str(op[1]), str(op[2]))
+    if k == "dwell":
+        return ("dwell", round(float(op[1]), 3))
+    if k == "message":
+        return ("stop",)
+    return None
+
+
+def expected_io(recs: Sequence[Rec], dialect: str, io=None, gripper_call=None) -> List[Tuple[int, tuple]]:
+    """(motions before it, event) of every I/O and wait event the records ask for (see the note above). A gripper
+    record's events are those of the cell's gripper statement (option gripper_call) filled with the record's width
+    and force: the I/O of the template belongs to that record, at its place."""
+    proc, _ = _process(list(recs), {"io": io} if io is not None else {}, dialect)
+    out: List[Tuple[int, tuple]] = []
+    n = 0
+    ops_of = {"krl": lambda o: _krl_ops(o, routines=None), "rapid": lambda o: _rapid_ops(o, None),
+              "urscript": lambda o: _ur_ops(o, None)}[dialect]
+
+    def add(ops):
+        for op in ops:
+            if op and op[0] == "call":         # a template's I/O and calls, as the writer writes them (round 8)
+                out.extend((n, ev) for _, ev in read_io("\n".join(ops_of([op])), dialect))
+                continue
+            ev = _io_event(op, dialect)
+            if ev is not None:
+                out.append((n, ev))
+    for ri, r in enumerate(recs):
+        d = r.data
+        if r.kind in ("movej", "movel", "movec"):
+            n += 1
+        elif r.kind == "start":
+            add(proc.io.start_ops() if proc.io is not None else [])
+        elif r.kind == "end":
+            for k in proc.still_on():
+                add(proc.ops(k, {"on": False, "rpm": 0}))
+        elif r.kind in PROCESS_KINDS:
+            add(proc.ops(r.kind, d))
+        elif r.kind == "io_set":
+            add([("do", d["port"], d.get("value", True))])
+        elif r.kind == "io_wait":
+            add([("wait_di", d["port"], d.get("value", True))])
+        elif r.kind == "dwell":
+            add([("dwell", float(d.get("seconds", 0.0)))])
+        elif r.kind == "pause":
+            s = float(d.get("seconds", -1))
+            out.append((n, ("dwell", round(s, 3)) if s >= 0 else ("stop",)))
+        elif r.kind == "table" and d.get("driven") == "io":
+            add(_table_ops(r, DIALECT_NAMES[dialect], ri))
+        elif r.kind == "table" and d.get("driven") != "e1":
+            out.append((n, ("stop",)))
+        elif r.kind == "tool_length":          # URScript: the operator entry block (a popup while out of tolerance)
+            out += [(n, ("tool_length",))] if dialect == "urscript" else [(n, ("stop",))] * (2 if dialect == "krl"
+                                                                                           else 1)
+        elif r.kind == "call":                 # a call record: an event at its place (round 8)
+            nm = str(d.get("name", ""))
+            out.append((n, ("call", nm if dialect == "urscript" else nm.lower(), "")))
+        elif r.kind == "gripper" and gripper_call:
+            t = _gripper_call(r, {"gripper_call": gripper_call}, DIALECT_NAMES[dialect], ri).strip()
+            out += [(n, ev) for _, ev in read_io("\n".join(ops_of([("call", t)])), dialect)]
+    return out
+
+
+def _ur_read_io(text: str) -> List[Tuple[int, tuple]]:
+    """(motions before it, event) of every I/O, wait, stop and call statement of a URScript text (round 5, audit
+    ursim_round4_audit.md: no I/O read-back for URScript; an added set_standard_digital_out, freedrive_mode() or
+    powerdown() read back PASS). Comments are cut outside strings; a line that is none of these and not one of the
+    statements lithocam writes around them (def, end, the program call, set_tcp, set_payload, sync in an input wait,
+    the tool length block) is an 'other' event."""
+    out: List[Tuple[int, tuple]] = []
+    n, name, in_len = 0, None, False
+    num = r"-?\d+(?:\.\d+)?"
+    lit = r'(?:-?\d+(?:\.\d+)?|True|False|"[^"\\]*")'
+    for line in program_lines(text):
+        s = _ur_split(line)[0].strip()
+        if not s:
+            continue
+        if in_len:                             # the tool length block: its popup and second request are one event
+            in_len = s != "set_tcp(lc_tcp)"
+            continue
+        m = re.fullmatch(r"def ([A-Za-z_]\w*)\(\):", s, re.A)
+        if m and name is None:
+            name = m.group(1)
+            continue
+        if re.fullmatch(r"(?:movej|movel|movep)\(.*\)", s, re.A):
+            n += 1
+            continue
+        m = re.fullmatch(r"set_standard_digital_out\((\d+), (True|False)\)", s, re.A)
+        if m:
+            out.append((n, ("do", m.group(1), m.group(2) == "True")))
+            continue
+        m = re.fullmatch(r"set_standard_analog_out\((\d+), (" + num + r")\)", s, re.A)
+        if m:
+            out.append((n, ("ao", m.group(1), round(float(m.group(2)), 4))))
+            continue
+        m = re.fullmatch(r"write_output_(?:float|integer)_register\((\d+), (" + num + r")\)", s, re.A)
+        if m:
+            out.append((n, ("register", m.group(1), m.group(2))))
+            continue
+        m = re.fullmatch(r"while (not )?get_standard_digital_in\((\d+)\):", s, re.A)
+        if m:
+            out.append((n, ("wait_di", m.group(2), m.group(1) is not None)))
+            continue
+        m = re.fullmatch(r"sleep\((\d+(?:\.\d+)?)\)", s, re.A)       # unsigned: a negative sleep is not lithocam's
+        if m:
+            out.append((n, ("dwell", round(float(m.group(1)), 3))))
+            continue
+        if re.fullmatch(r'popup\("[^"\\]*", blocking=True\)', s, re.A):
+            out.append((n, ("stop",)))
+            continue
+        if re.fullmatch(r'lc_len = request_float_from_operator\("[^"\\]*"\)', s, re.A):
+            out.append((n, ("tool_length",)))
+            in_len = True
+            continue
+        if s in ("end", "sync()") or (name is not None and s == name + "()") or \
+                re.fullmatch(r"set_tcp\(p\[[^\]]*\]\)|set_payload\(.*\)", s, re.A):
+            continue                           # structure; the TCP and payload are read per motion
+        m = re.fullmatch(r"([A-Za-z_]\w*)\(((?:" + lit + r"(?:, ?" + lit + r")*)?)\)", s, re.A)
+        if m and not _ur_builtin(m.group(1)):
+            out.append((n, ("call", m.group(1), ", ".join(_split_args(m.group(2))))))
+            continue
+        out.append((n, ("other", s)))
+    return out
+
+
+def read_io(text: str, dialect: str, registers: Sequence[str] = (), defined=None) -> List[Tuple[int, tuple]]:
+    """(motions before it, event) of every I/O, wait and call statement of a KRL or RAPID text (see the notes
+    above): lines split by program_lines (ValueError on a control character), every line first checked against
+    lithocam's line grammar ('other' when it matches none), then read. `registers`: the names a cell I/O register
+    action assigns (KRL `name = value`, RAPID SetGO). URScript: _ur_read_io."""
+    if dialect == "urscript":
+        return _ur_read_io(text)
+    out: List[Tuple[int, tuple]] = []
+    n = 0
+    regs = {r.lower() for r in registers}
+    num = r"[-+]?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?"
+    # round 9 (audit paged_round8_audit.md: an added DEF EvilSub() made EvilSub() a "page call"): `defined`, the
+    # routines the text may define (the program and its pages); a DEF or PROC of any other name is not lithocam's
+    defined = _defined(text, dialect) if defined is None else {d.lower() for d in defined}
+    dpat = re.compile(r"(?:GLOBAL\s+)?DEF\s+([\w$]+)\s*\(" if dialect == "krl" else r"PROC\s+(\w+)\s*\(", re.I)
+    for line in program_lines(text):
+        if dialect == "krl":
+            s = _code_part(line, ";", "\"'").strip()     # ';' inside "..." or '...' is not a comment (rounds 7, 8)
+            dm = dpat.match(s)
+            if dm and dm.group(1).lower() not in defined:
+                out.append((n, ("other", s)))
+                continue
+            if s:
+                n, ev = _krl_io_line(s, n, regs, num, defined)
+                if ev is not None:
+                    out.append((n, ev))
+        else:
+            for s in _rapid_statements(line):
+                dm = dpat.match(s)
+                if dm and dm.group(1).lower() not in defined:
+                    out.append((n, ("other", s)))
+                    continue
+                n, ev = _rapid_io_statement(s, n, regs, num, defined)
+                if ev is not None:
+                    out.append((n, ev))
+    return out
+
+
+def _krl_io_line(s: str, n: int, regs, num: str, defined) -> Tuple[int, Optional[tuple]]:
+    """(motions so far, the event of one KRL line or None): the grammar first, then the events, then the scan."""
+    bare = _KRL_LITERAL.sub('""', s)
+    second = _KRL_IO_ANY.search(bare) or _KRL_MORE.search(bare)
+    if any(p.fullmatch(s) for p in _KRL_MOTION_FORMS):
+        return n + 1, (("other", s) if second else None)
+    m = re.fullmatch(r"\$OUT\[(\d+)\]\s*=\s*(TRUE|FALSE)", s, re.I)
+    if m:
+        return n, ("do", m.group(1), m.group(2).upper() == "TRUE")
+    m = re.fullmatch(r"\$ANOUT\[(\d+)\]\s*=\s*(" + num + ")", s, re.I)
+    if m:
+        return n, ("ao", m.group(1), round(float(m.group(2)), 4))
+    m = re.fullmatch(r"WAIT\s+FOR\s*\(?\s*\$IN\[(\d+)\]\s*==\s*(TRUE|FALSE)\s*\)?", s, re.I)
+    if m:
+        return n, ("wait_di", m.group(1), m.group(2).upper() == "TRUE")
+    m = re.fullmatch(r"WAIT\s+SEC\s+(\d+(?:\.\d+)?)", s, re.I)
+    if m:                                      # unsigned: a signed wait (-0.000 too) is not lithocam's: 'other'
+        return n, ("dwell", round(float(m.group(1)), 3))
+    if s.upper() == "HALT":
+        return n, ("stop",)
+    m = re.fullmatch(r"([A-Za-z_$][\w$.\[\]]*)\s*=\s*(" + _N + ")", s)
+    if m and m.group(1).lower() in regs:
+        return n, ("register", m.group(1), m.group(2).strip())
+    if any(p.fullmatch(s) for p in _KRL_FORMS):
+        return n, (("other", s) if second else None)
+    m = _KRL_CALL.fullmatch(s)
+    if m and not second:
+        if m.group(1).lower() in defined:      # a call of a routine of this text (a bundle's page): structure
+            return n, None
+        return n, ("call", m.group(1).lower(), _call_args(m.group(2)))
+    return n, ("other", s)                     # not a line lithocam writes (round 8), or the second layer
+
+
+def _rapid_io_statement(s: str, n: int, regs, num: str, defined=()) -> Tuple[int, Optional[tuple]]:
+    """(motions so far, the event of one RAPID statement or None): the grammar first (lithocam's own forms read as
+    events), any other statement is 'other'; the scan for I/O, interrupt, wait, stop, search and late-bound
+    constructs (strings blanked) is the second layer."""
+    bare = _STRING.sub('""', s)
+    second = _RAPID_IO_ANY.search(bare) or _RAPID_MORE.search(bare)
+    if any(p.fullmatch(s) for p in _RAPID_MOTION_FORMS):    # RAPID is not case sensitive (MOVEABSJ is MoveAbsJ)
+        # a motion that also names a signal or any I/O construct is not lithocam's (round 7: M14 tested)
+        return n + 1, (("other", s) if second else None)
+    # digital values are 0 or 1 only (audit 2026-12-06: SetDO DO_5, 2; read as TRUE before)
+    m = re.fullmatch(r"(SetDO|WaitDI)\s+(\w+)\s*,\s*([01])\s*;", s, re.I)
+    if m:
+        return n, ({"setdo": "do", "waitdi": "wait_di"}[m.group(1).lower()], m.group(2), m.group(3) == "1")
+    m = re.fullmatch(r"SetAO\s+(\w+)\s*,\s*(" + num + r")\s*;", s, re.I)
+    if m:
+        return n, ("ao", m.group(1), round(float(m.group(2)), 4))
+    m = re.fullmatch(r"SetGO\s+(\w+)\s*,\s*(" + _N + r")\s*;", s, re.I)
+    if m and m.group(1).lower() in regs:
+        return n, ("register", m.group(1), m.group(2))
+    m = re.fullmatch(r"WaitTime\s+(\d+(?:\.\d+)?)\s*;", s, re.I)   # unsigned: -0.000 is not lithocam's
+    if m:
+        return n, ("dwell", round(float(m.group(1)), 3))
+    if re.fullmatch(r"Stop\s*;", s, re.I):
+        return n, ("stop",)
+    if any(p.fullmatch(s) for p in _RAPID_FORMS):
+        return n, (("other", s) if second else None)
+    m = _RAPID_CALL.fullmatch(s)
+    if m and not second:
+        if m.group(1).lower() in defined:      # a call of a procedure of this text (a bundle's page): structure
+            return n, None
+        return n, ("call", m.group(1).lower(), _call_args(m.group(2)))
+    return n, ("other", s)
+
+
+def _program_routines(recs: Sequence[Rec], text: str, dialect: str, pages=None) -> set:
+    """The routines a posted text may define (round 9): the program (KRL DEF <name>, RAPID PROC main) and its pages,
+    `pages` when the caller knows them, else the default part names <name>_p<k>."""
+    name = str(recs[0].data.get("name", "lithocam")) if recs and recs[0].kind == "start" else "lithocam"
+    out = {name.lower(), "main"} if dialect == "rapid" else {name.lower()}
+    if pages is not None:
+        return out | {str(p).lower() for p in pages}
+    return out | {d for d in _defined(text, dialect) if re.fullmatch(re.escape(name.lower()) + r"_p\d+", d)}
+
+
+def compare_io(recs: Sequence[Rec], text: str, dialect: str, io=None, gripper_call=None, pages=None
+               ) -> Tuple[int, str]:
+    """(I/O and wait events read back, "" on PASS or the first difference) of a KRL or RAPID text against the
+    records: signal, value, order and place in the motion stream, nothing extra, nothing missing. `io`,
+    `gripper_call`: the cell I/O and gripper statement options the post used."""
+    want = expected_io(recs, dialect, io, gripper_call)
+    regs = [ev[1] for _, ev in want if ev[0] == "register"]
+    try:
+        got = read_io(text, dialect, regs, _program_routines(recs, text, dialect, pages))
+    except ValueError as e:                    # a control character (program_lines)
+        return 0, "the program text is not lithocam's: {}".format(e)
+    for k, (at, ev) in enumerate(got):
+        # an I/O or wait statement not in the form lithocam writes (malformed, a non-binary digital value, a negative
+        # wait, I/O on a motion, a trigger, an I/O test) refuses even when the plan's template holds the same text
+        # (audit 2026-12-06: such lines were 'other' on both sides and passed)
+        if ev[0] == "other":
+            return len(got), "I/O event {}: {!r} after motion {} is a line or statement lithocam does not write " \
+                             "(not in its line grammar, or an I/O, wait, interrupt, search or late-bound construct)" \
+                             "".format(k + 1, ev[1], at)
+    for k, (g, w) in enumerate(zip(got, want)):
+        if g != w:
+            return len(got), "I/O event {}: posted {} after motion {}, planned {} after motion {}".format(
+                k + 1, g[1], g[0], w[1], w[0])
+    if len(got) > len(want):
+        return len(got), "I/O event {} posted, not planned: {} after motion {}".format(
+            len(want) + 1, got[len(want)][1], got[len(want)][0])
+    if len(got) < len(want):
+        return len(got), "planned I/O event {} not posted: {} after motion {}".format(
+            len(got) + 1, want[len(got)][1], want[len(got)][0])
+    return len(got), ""
+
+
+# ---------------------------------------------------------------- motion settings read-back (round 5, SECURITY.md S1)
+# A posted speed, blend (zone), acceleration or load that differs from the plan must not pass. write_checked's
+# statement accounting runs the same writer again, so a writer that is itself wrong passed it (audit
+# ursim_round4_audit.md; paged_posts round 9, "speeds, zones and loads have no independent semantic read-back").
+# plan_motion_settings states, from the records and the writer options alone (no writer run), what every motion must
+# run with; read_motion_settings reads from the posted text what the controller runs each motion with (the value in
+# force, code only, comments cut); compare_motion_settings refuses any difference, and a motion count that differs.
+# Plan rules the writers also use: blend_radii (the plan's blend radius of a move without its own "r"),
+# _ur_short_cuts (the exact stops F1 needs), _approx_mm (a radius as the posted approximation distance).
+# URScript: kind, v, r, a, the payload and the TCP in force. KRL: LIN $VEL.CP and C_DIS with $APO.CDIS; PTP
+# $VEL_AXIS[1..6] and C_PTP with $APO.CPTP (C_DIS on a KR C2 PTP-CP); $LOAD in force. RAPID: the TCP speed of the
+# speeddata, the zone (fine, a predefined zN or lithocam's zonedata form) and the load of the tooldata of each move.
+@dataclass
+class MotionSetting:
+    kind: str
+    speed: object = None
+    blend: object = None
+    accel: object = None
+    load: object = None
+    tcp: object = None            # URScript only: 4x4 TCP in force, None (tool0) or "runtime" (a tool length entry)
+    line: int = 0
+
+
+_SETTING_TOL = {"urscript": {"speed": 0.51e-4, "blend": 0.51e-4, "accel": 1e-9, "load": 0.51e-3},
+                "krl": {"speed": 0.51e-4, "blend": 0.0051, "accel": 0.0, "load": 0.51e-3},
+                "rapid": {"speed": 0.51e-3, "blend": 0.0051, "accel": 0.0, "load": 0.51e-3}}
+
+
+def plan_motion_settings(recs: Sequence[Rec], dialect: str, opt: Optional[Dict] = None) -> List[MotionSetting]:
+    """What each motion record must be posted with (see the note above), from the records and options alone."""
+    opt = {k: v for k, v in dict(opt or {}).items() if k != "warnings"}
+    recs = list(recs)
+    out: List[MotionSetting] = []
+    blend = blend_mm(opt, dialect)
+    if dialect == "urscript":
+        if opt.get("calibration") is not None:
+            from .urcal import calibrated_records
+            recs = calibrated_records(recs, opt["calibration"])
+        acc_j, acc_l = float(opt.get("joint_accel", 1.0)), float(opt.get("linear_accel", 0.5))
+        jsm = float(opt.get("joint_speed_max", 1.0))
+        vj, vl = jsm * 0.5, 0.1
+        B_inv = np.linalg.inv(np.asarray(opt.get("base_frame", np.eye(4)), dtype=float))
+        cut = opt.get("cut_motion", "movel")
+        radii = blend_radii(recs, blend / 1000.0)
+        short, stop = _ur_short_cuts(recs, cut, B_inv, ur_movep_min_step(opt))
+        short = short | _ur_stop_movel(recs, cut, radii, short, stop, opt)     # F4 stops: movel to the pose too
+        load, tcp = None, None
+        for k, r in enumerate(recs):
+            d = r.data
+            if r.kind == "speed":
+                vl = float(d["linear"]) / 1000 if d.get("linear") else vl
+                vj = jsm * float(d["joint"]) if d.get("joint") else vj
+            elif r.kind == "tool":
+                tcp = np.asarray(d["tcp"], dtype=float)
+                m, cog, _ = payload(d)
+                if m is not None:
+                    load = (m, None if cog is None else tuple(c / 1000 for c in cog))
+            elif r.kind == "tool_length":
+                tcp = "runtime"
+            elif r.kind in ("movej", "movel"):
+                rr = float(d["r"]) if d.get("r") is not None else radii[k]
+                if r.kind == "movej":
+                    out.append(MotionSetting("movej", jsm * float(d["vj"]) if d.get("vj") else vj,
+                                             0.0 if k in stop else rr, acc_j, load, tcp))
+                    continue
+                kind = "movel_p" if k in short else "movep" if (cut == "movep" and d.get("cut") and
+                                                                d.get("pose") is not None) else "movel"
+                out.append(MotionSetting(kind, float(d["v"]) / 1000 if d.get("v") else vl,
+                                         0.0 if k in stop or k in short else rr, acc_l, load, tcp))
+        return out
+    if dialect == "krl":
+        cptp = krl_cptp(opt)
+        c2 = krl_generation(opt) == "KR C2"
+        cp, axis, load = None, None, None
+        apo = blend if blend > 0 else None
+        motions = [k for k, r in enumerate(recs) if r.kind in ("movej", "movel")]
+        nxt = dict(zip(motions, motions[1:]))
+        lin = lambda r: r.kind == "movel" and r.data.get("pose") is not None   # noqa: E731
+        for k, r in enumerate(recs):
+            d = r.data
+            if r.kind == "speed":
+                axis = max(1, min(100, round(float(d["joint"]) * 100))) if d.get("joint") else axis
+                cp = float(d["linear"]) / 1000 if d.get("linear") else cp
+            elif r.kind == "tool":
+                m, cog, J = payload(d)
+                if m is not None:
+                    load = (m,) + tuple(cog or (0.0, 0.0, 0.0)) + tuple(J or (0.0, 0.0, 0.0))
+            elif lin(r):
+                cp = float(d["v"]) / 1000 if d.get("v") else cp
+                dist = _approx_mm(d["r"]) if d.get("r") is not None else blend
+                apo = dist if dist > 0 else apo
+                out.append(MotionSetting("LIN", cp, dist if dist > 0 else 0.0, None, load))
+            elif r.kind in ("movej", "movel"):
+                axis = max(1, min(100, round(float(d["vj"]) * 100))) if d.get("vj") else axis
+                # the plan's exact stop (r = 0) is no C_PTP (round 5); C_DIS on a KR C2 PTP-CP (writer note)
+                ptp = cptp is not None and not (d.get("r") is not None and float(d["r"]) <= 0)
+                cd = ptp and c2 and k in nxt and lin(recs[nxt[k]])
+                out.append(MotionSetting("PTP", None if axis is None else (axis,) * 6,
+                                         (cptp[0] if ptp else 0, cd, apo if cd else 0.0), None, load))
+        return out
+    if dialect == "rapid":
+        zone = _approx_mm(blend / 1000.0)
+        speed, load = 100.0, None
+        for r in recs:
+            d = r.data
+            if r.kind == "speed":
+                speed = round(float(d.get("linear") or 100.0), 1)       # posted with one decimal (speeddata)
+            elif r.kind == "tool":
+                m, cog, J = payload(d)
+                load = (m if m is not None else 0.001,) + tuple(cog or (0.0, 0.0, 1.0)) + tuple(J or (0.0, 0.0, 0.0))
+            elif r.kind in ("movej", "movel"):
+                zn = _approx_mm(d["r"]) if d.get("r") is not None else zone
+                if r.kind == "movel" and d.get("pose") is not None:
+                    out.append(MotionSetting("MoveL", round(float(d["v"]), 3) if d.get("v") else speed, zn, None,
+                                             load))
+                else:
+                    out.append(MotionSetting("MoveAbsJ", speed, zn, None, load))
+        return out
+    raise ValueError("motion settings are read for urscript, krl and rapid (got '{}')".format(dialect))
+
+
+_SN = r"-?\d+(?:\.\d+)?"          # a posted number (the line grammars allow nothing else where a setting stands)
+
+
+def read_motion_settings(text: str, dialect: str) -> List[MotionSetting]:
+    """What the controller runs each motion of a posted text with (the value in force; see the note above). A motion
+    statement that is not in lithocam's form reads as kind 'unreadable: ...' (a difference)."""
+    out: List[MotionSetting] = []
+    lines = program_lines(text)
+    if dialect == "urscript":
+        load, tcp = None, None
+        for ln, line in enumerate(lines, 1):
+            s = _ur_split(line)[0].strip()
+            m = re.fullmatch(r"set_tcp\(p\[(" + _SN + r"(?:, " + _SN + r"){5})\]\)", s, re.A)
+            if m:
+                v = [float(x) for x in m.group(1).split(",")]
+                tcp = _frame(_rotvec_matrix(v[3:]), v[:3])
+                continue
+            if s.startswith("set_tcp"):
+                tcp = "runtime"
+                continue
+            m = re.fullmatch(r"set_payload\((" + _SN + r")(?:, \[(" + _SN + r"), (" + _SN + r"), (" + _SN + r")\])?\)",
+                             s, re.A)
+            if m:
+                load = (float(m.group(1)), None if m.group(2) is None else tuple(float(m.group(i)) for i in (2, 3, 4)))
+                continue
+            if s.startswith("set_payload"):
+                load = "unreadable"
+                continue
+            if re.match(r"(?:move\w*|servo\w*|speed[jl])\s*\(", s, re.A):
+                m = re.fullmatch(r"(move[jlp])\((p?)\[[^\]]*\], a=(" + _SN + r"), v=(" + _SN + r"), r=(" + _SN +
+                                 r")\)", s, re.A)
+                if m is None:
+                    out.append(MotionSetting("unreadable: " + s[:60], line=ln))
+                    continue
+                kind = m.group(1) + ("_p" if m.group(1) == "movel" and m.group(2) else "")
+                if m.group(1) == "movep" and not m.group(2):
+                    kind = "movep joints"
+                out.append(MotionSetting(kind, float(m.group(4)), float(m.group(5)), float(m.group(3)), load, tcp, ln))
+        return out
+    if dialect == "krl":
+        cp, cdis, cptp, load = None, None, None, None
+        axis: List[Optional[int]] = [None] * 6
+        for ln, line in enumerate(lines, 1):
+            s = _code_part(line, ";", "\"'").strip()
+            m = re.fullmatch(r"\$VEL\.CP\s*=\s*(" + _SN + ")", s, re.I | re.A)
+            if m:
+                cp = float(m.group(1))
+                continue
+            m = re.fullmatch(r"\$VEL_AXIS\[([1-6])\]\s*=\s*(\d+)", s, re.I | re.A)
+            if m:
+                axis[int(m.group(1)) - 1] = int(m.group(2))
+                continue
+            m = re.fullmatch(r"\$APO\.(CDIS|CPTP)\s*=\s*(" + _SN + ")", s, re.I | re.A)
+            if m:
+                if m.group(1).upper() == "CDIS":
+                    cdis = float(m.group(2))
+                else:
+                    cptp = float(m.group(2))
+                continue
+            m = re.fullmatch(r"\$LOAD\s*=\s*\{M (" + _SN + r"), CM \{X (" + _SN + r"), Y (" + _SN + r"), Z (" + _SN +
+                             r"), A 0, B 0, C 0\}, J \{X (" + _SN + r"), Y (" + _SN + r"), Z (" + _SN + r")\}\}", s, re.A)
+            if m:
+                load = tuple(float(m.group(i)) for i in range(1, 8))
+                continue
+            if s.upper().startswith("$LOAD"):
+                load = "unreadable"
+                continue
+            if not re.match(r"(?:PTP|LIN|CIRC|SPTP|SLIN|SCIRC|SPLINE|PTP_REL|LIN_REL|CIRC_REL)\b", s, re.I):
+                continue
+            m = re.fullmatch(r"(PTP|LIN) \{[^}]*\}( C_PTP)?( C_DIS)?", s, re.A)
+            if m is None or (m.group(1) == "LIN" and m.group(2)):
+                out.append(MotionSetting("unreadable: " + s[:60], line=ln))
+            elif m.group(1) == "LIN":
+                out.append(MotionSetting("LIN", cp, cdis if m.group(3) else 0.0, None, load, None, ln))
+            else:
+                ax = None if all(a is None for a in axis) else tuple(axis)
+                out.append(MotionSetting("PTP", ax, (cptp if m.group(2) else 0, bool(m.group(3)),
+                                                     cdis if m.group(3) else 0.0), None, load, None, ln))
+        return out
+    if dialect == "rapid":
+        speeds, zones, tools = {}, {}, {}
+        stmts = [(ln, st) for ln, line in enumerate(lines, 1) for st in _rapid_statements(line)]
+        for _, st in stmts:
+            m = re.fullmatch(r"VAR speeddata (\w+) := \[(" + _SN + r"), 500, 5000, 1000\];", st, re.A)
+            if m:
+                speeds[m.group(1).lower()] = float(m.group(2))
+            m = re.fullmatch(r"VAR zonedata (\w+) := \[FALSE, (" + ", ".join(["(" + _SN + ")"] * 6) + r")\];",
+                             st, re.A)
+            if m:
+                z = [float(x) for x in m.group(2).split(",")]
+                form = "[FALSE, {:.2f}, {:.2f}, {:.2f}, {:.3f}, {:.2f}, {:.3f}]".format(
+                    z[0], z[0], z[0], z[0] / 10, z[0], z[0] / 10)
+                zones[m.group(1).lower()] = z[0] if form == "[FALSE, " + m.group(2) + "]" else "not lithocam's form"
+            m = re.fullmatch(r"PERS tooldata (\w+) := \[TRUE, \[\[[^\]]*\], \[[^\]]*\]\], \[(" + _SN + r"), \[(" +
+                             _SN + r"), (" + _SN + r"), (" + _SN + r")\], \[1, 0, 0, 0\], (" + _SN + r"), (" + _SN +
+                             r"), (" + _SN + r")\]\];", st, re.A)
+            if m:
+                tools[m.group(1).lower()] = tuple(float(m.group(i)) for i in range(2, 9))
+
+        def speed_of(n):
+            n = n.lower()
+            if n in speeds:
+                return speeds[n]
+            m = re.fullmatch(r"v(\d+)", n, re.A)
+            return float(m.group(1)) if m else "unknown speeddata " + n
+
+        def zone_of(n):
+            n = n.lower()
+            if n == "fine":
+                return 0.0
+            if n in zones:
+                return zones[n]
+            m = re.fullmatch(r"z(\d+)", n, re.A)
+            return float(m.group(1)) if m and float(m.group(1)) in _RAPID_ZONES else "unknown zonedata " + n
+
+        def load_of(n):
+            n = n.lower()
+            return None if n == "tool0" else tools.get(n, "unknown tooldata " + n)
+        for ln, st in stmts:
+            if not re.match(r"Move\w*\b", st, re.I):
+                continue
+            # a joint move at the link speed carries its time (\T:=s, the writer's form; the time itself is read back
+            # by studio.link_limits.readback_rapid_speed): merge of ur-semantic with tool-upright, 2026-12-07
+            m = re.fullmatch(r"(MoveL|MoveAbsJ) \[.*\], (\w+)(?: \\T:=[0-9]+\.[0-9]{3})?, (\w+), (\w+);", st, re.A)
+            if m is None:
+                out.append(MotionSetting("unreadable: " + st[:60], line=ln))
+                continue
+            out.append(MotionSetting(m.group(1), speed_of(m.group(2)), zone_of(m.group(3)), None,
+                                     load_of(m.group(4)), None, ln))
+        return out
+    raise ValueError("motion settings are read for urscript, krl and rapid (got '{}')".format(dialect))
+
+
+def _same(a, b, tol: float) -> bool:
+    if a is None or b is None or isinstance(a, str) or isinstance(b, str):
+        return (a is None and b is None) or (isinstance(a, str) and a == b)
+    if isinstance(a, (tuple, list)) or isinstance(b, (tuple, list)):
+        return isinstance(a, (tuple, list)) and isinstance(b, (tuple, list)) and len(a) == len(b) and \
+            all(_same(x, y, tol) for x, y in zip(a, b))
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a == b
+    return math.isfinite(float(a)) and abs(float(a) - float(b)) <= tol
+
+
+def compare_motion_settings(recs: Sequence[Rec], text: str, dialect: str, opt: Optional[Dict] = None
+                            ) -> Tuple[int, str]:
+    """(motions read back, "" on PASS or the first difference) of the motion settings of a posted URScript, KRL or
+    RAPID text against the plan (plan_motion_settings with the writer options `opt`)."""
+    try:
+        want = plan_motion_settings(recs, dialect, opt)
+        got = read_motion_settings(text, dialect)
+    except (ValueError, KeyError, TypeError, IndexError) as e:
+        return 0, "the motion settings cannot be read: {}".format(e)
+    if len(got) != len(want):
+        return len(got), "{} motions read back, {} planned".format(len(got), len(want))
+    tol = _SETTING_TOL[dialect]
+    for k, (g, w) in enumerate(zip(got, want), start=1):
+        where = "motion {} (line {})".format(k, g.line)
+        if g.kind != w.kind:
+            return len(got), "{}: posted as {}, planned {}".format(where, g.kind, w.kind)
+        for f in ("speed", "blend", "accel", "load"):
+            if not _same(getattr(g, f), getattr(w, f), tol[f]):
+                return len(got), "{}: {} posted {}, planned {}".format(where, f, getattr(g, f), getattr(w, f))
+        if dialect == "urscript":
+            a, b = g.tcp, w.tcp
+            if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+                dm, dg = pose_error(a, b)
+                ok = dm <= 0.002 and dg <= 0.001
+            else:
+                ok = (a is None and b is None) or (isinstance(a, str) and a == b)
+            if not ok:
+                return len(got), "{}: the TCP in force is not the plan's tool".format(where)
+    return len(got), ""
+
+
 @dataclass
 class Motion:
     """One motion statement read back from a posted program (read_motions)."""
-    cartesian: bool                      # a Cartesian target (URScript movep, KRL LIN, RAPID MoveL); else joints
+    cartesian: bool                      # a Cartesian target (URScript movep or pose movel, KRL LIN, RAPID MoveL)
     pose: Optional[np.ndarray] = None    # 4x4 TCP target, metres: URScript in the controller base, KRL and RAPID in
     #                                      the robot root frame (lithocam posts $BASE zero and wobj0)
     tcp: Optional[np.ndarray] = None     # 4x4 TCP in the flange frame in force for this motion (metres); None = none
@@ -2735,15 +5171,19 @@ def read_motions(text: str, dialect: str) -> List[Motion]:
     line_of = lambda pos: text.count("\n", 0, pos) + 1   # noqa: E731
     if dialect == "urscript":
         tcp = None
-        for m in re.finditer(r"set_tcp\(p\[([^\]]*)\]\)|movep\(p\[([^\]]*)\][^#\n]*# q \[|move[jl]\(\[", text):
-            if m.group(1) is not None:
-                v = [float(x) for x in m.group(1).split(",")]
-                tcp = _frame(_rotvec_matrix(v[3:]), v[:3])
-            elif m.group(2) is not None:
-                v = [float(x) for x in m.group(2).split(",")]
-                out.append(Motion(True, _frame(_rotvec_matrix(v[3:]), v[:3]), tcp, line_of(m.start())))
-            else:
-                out.append(Motion(False, None, tcp, line_of(m.start())))
+        for ln, line in enumerate(text.split("\n"), start=1):   # code only (audit round 4: `# set_tcp(...)`)
+            code, note = _ur_split(line)
+            for m in re.finditer(r"set_tcp\(p\[([^\]]*)\]\)|move[lp]\(p\[([^\]]*)\]|move[jl]\(\[", code):
+                if m.group(1) is not None:
+                    v = [float(x) for x in m.group(1).split(",")]
+                    tcp = _frame(_rotvec_matrix(v[3:]), v[:3])
+                elif m.group(2) is not None:
+                    if not re.match(r" q \[", note):  # a pose move without its joint note is not read (as before)
+                        continue
+                    v = [float(x) for x in m.group(2).split(",")]
+                    out.append(Motion(True, _frame(_rotvec_matrix(v[3:]), v[:3]), tcp, ln))
+                else:
+                    out.append(Motion(False, None, tcp, ln))
     elif dialect == "krl":
         tcp = None
         for m in re.finditer(r"\$TOOL = \{([^}]*)\}|LIN \{([^}]*)\}[^;\n]*; q \[|PTP \{(?:(?:E6)?AXIS: ?)?A1 ", text):
@@ -2762,7 +5202,7 @@ def read_motions(text: str, dialect: str) -> List[Motion]:
             p = np.array([float(x) for x in m.group(2).split(",")]) / 1000
             tools[m.group(1)] = _frame(_quat_matrix([float(x) for x in m.group(3).split(",")]), p)
         pat = (r"MoveL \[\[([^\]]*)\], \[([^\]]*)\], \[[^\]]*\], \[[^\]]*\]\], \w+, \w+, (\w+);[^\n]*! q \[|"
-               r"MoveAbsJ \[\[[^\]]*\], \[[^\]]*\]\], \w+, \w+, (\w+);")
+               r"MoveAbsJ \[\[[^\]]*\], \[[^\]]*\]\], \w+(?: \\T:=[0-9.]+)?, \w+, (\w+);")
         for m in re.finditer(pat, text):
             name = m.group(3) if m.group(3) is not None else m.group(4)
             tcp = None if name == "tool0" else tools.get(name)

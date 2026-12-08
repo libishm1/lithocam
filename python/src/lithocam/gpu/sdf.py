@@ -23,7 +23,7 @@ from typing import Dict, Optional, Sequence
 
 import numpy as np
 
-from . import DEVICE, available, warp
+from . import available, device, warp
 
 TILE = 8
 CAPSULE, ROUNDCYL, CONE = 0, 1, 2
@@ -130,7 +130,9 @@ def sweep_samples(cell: float, p0, p1, a0, a1=None):
         u1 = np.asarray(a1, float).reshape(-1, 3)
         u1 = np.broadcast_to(u1 / np.linalg.norm(u1, axis=1, keepdims=True), p0.shape)
         v = (1 - s)[:, None] * u0[rep] + s[:, None] * u1[rep]
-        axes = v / np.linalg.norm(v, axis=1, keepdims=True)
+        ln = np.linalg.norm(v, axis=1, keepdims=True)
+        # O92: opposite end axes blend to zero halfway: keep the start axis there instead of 0/0
+        axes = np.where(ln > 1e-12, v / np.where(ln > 1e-12, ln, 1.0), u0[rep])
     return rep, tips, axes, s
 
 
@@ -185,14 +187,14 @@ class DeviceGrid:
         self.wp = warp()
         self.stock = stock
         self.max_pairs = int(max_pairs)
-        self.g = self.wp.array(np.ascontiguousarray(stock.sdf, np.float32), dtype=float, device=DEVICE)
+        self.g = self.wp.array(np.ascontiguousarray(stock.sdf, np.float32), dtype=float, device=device())
         self.host_stale = False
-        self.info = {"device": DEVICE, "prims": 0, "pairs": 0, "launches": 0, "kernel_s": 0.0, "bin_s": 0.0,
+        self.info = {"device": device(), "prims": 0, "pairs": 0, "launches": 0, "kernel_s": 0.0, "bin_s": 0.0,
                      "upload_s": 0.0, "download_s": 0.0}
 
     def upload(self):
         t0 = time.perf_counter()
-        self.g.assign(self.wp.array(np.ascontiguousarray(self.stock.sdf, np.float32), dtype=float, device=DEVICE))
+        self.g.assign(self.wp.array(np.ascontiguousarray(self.stock.sdf, np.float32), dtype=float, device=device()))
         self.host_stale = False
         self.info["upload_s"] += time.perf_counter() - t0
 
@@ -223,7 +225,7 @@ class DeviceGrid:
         pb_r = np.where((kind == ROUNDCYL)[:, None], pb, pb - ref)
         nx, ny, nz = st.shape
         ntx, nty = -(-nx // TILE), -(-ny // TILE)
-        d = DEVICE
+        d = device()
         rem = wp.zeros(max(int(nsteps), 1), dtype=wp.float64, device=d)
         W = dict(kind=wp.array(kind.astype(np.int32), dtype=wp.int32, device=d),
                  anc=wp.array(anc.astype(np.int32), dtype=wp.vec3i, device=d),
@@ -293,7 +295,7 @@ def apply(stock, prims: Prims, max_pairs: int = 20_000, info: Optional[Dict] = N
     t2 = time.perf_counter()
     g.sync()
     t3 = time.perf_counter()
-    info.update(device=DEVICE, prims=g.info["prims"], pairs=g.info["pairs"], launches=g.info["launches"],
+    info.update(device=device(), prims=g.info["prims"], pairs=g.info["pairs"], launches=g.info["launches"],
                 upload_s=t1 - t0, kernel_s=t2 - t1, download_s=t3 - t2)
     return v0 - stock.volume()
 

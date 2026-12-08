@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a safety or security finding privately
+    url: https://github.com/libishm1/lithocam/blob/main/SECURITY.md
+    about: False clears, posts that differ from the plan, limit or refusal bypasses and unsafe defaults are reported privately, not as issues.

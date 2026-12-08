@@ -60,6 +60,8 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+from .. import decisions as _dec
+
 DEFAULTS: Dict[str, object] = {
     "mode": "one",              # "one" (one configuration, regions when needed), "single" (never regions), "free"
     "table_deg": [10.0, 20.0, 30.0, 45.0],    # preference: table offsets (both signs) tried on a pass, smallest first
@@ -160,10 +162,15 @@ def _cls(cfg, robot, Q) -> np.ndarray:
 
 def units(moves) -> List[tuple]:
     """(a, b) index ranges of the passes of a step's moves: the link moves into a pass, its approach and entry,
-    its cuts and its retract (the first non-cut move after its last cut). The last unit runs to the end."""
+    its cuts and its retract (the first non-cut move after its last cut). The last unit runs to the end: the moves
+    after the step's last cut (its retract, all of it) stay with their pass, so they are solved at the table angle
+    of the cut they leave. Until 2026-11-29 they were a unit of their own, without a cut, and kept the step's table
+    angle when their pass had been given a table offset: the retract's first sample stood at one table angle and
+    the rest at another (statue roughing setup 9: 25 deg and 70 deg), and all but that first sample were trimmed."""
     out, a, n = [], 0, len(moves)
+    last = max((k for k in range(n) if moves[k][0] in CUT_KINDS), default=-1)
     for k in range(1, n):
-        if moves[k][0] not in CUT_KINDS and moves[k - 1][0] in CUT_KINDS:
+        if moves[k][0] not in CUT_KINDS and moves[k - 1][0] in CUT_KINDS and k < last:
             out.append((a, k + 1))
             a = k + 1
     if a < n:
@@ -338,6 +345,7 @@ def _turn_cost(wl, weight: float = TURN_COST_WEIGHT):
         d4, d6 = Q[..., 3] - n4, Q[..., 5] - n6
         t = np.maximum(np.maximum(np.abs(d4), np.abs(d6)), np.abs(d4 + d6))
         return weight * t * t
+    cost.reuse_key = ("turn_cost", float(weight), n4, n6)      # the whole of what it depends on (studio.reuse)
     return cost
 
 
@@ -571,16 +579,39 @@ def wrist_text(cfg) -> str:
     return "wrist turn limit: " + ", ".join(parts)
 
 
-def limited_robot(robot, cfg):
+def pin_branches(ik, branches) -> None:
+    """Keep the closed-form IK copy `ik` on the branch codes `branches` (studio.analytic_ik, 0..7): its solve()
+    reports every other branch as not solved, so every caller of the copy (nearest, chain, branches, the ladder's
+    layers and masks) sees only them. One arm configuration for a whole program (studio.arm_config). The copy only:
+    never the robot's own IK."""
+    if branches is None or ik is None:
+        return
+    keep = np.zeros(8, bool)
+    keep[[int(b) for b in branches]] = True
+    base = ik.solve
+
+    def solve(T, hint=None):
+        Q, V = base(T, hint)
+        return Q, np.asarray(V, bool) & keep[None, :]
+    ik.solve = solve
+    ik.pinned = tuple(sorted(int(b) for b in branches))
+
+
+def limited_robot(robot, cfg, branches=None):
     """A copy of the robot whose moving joints carry the wrist turn window as their limits, with its own closed-form
     IK (a copy of the robot's, the window and the combined limit set on it) and `wrist_sum` (read by
-    lithocam.linkplan). The robot itself, its joints and its IK are not changed. cfg None: the robot itself."""
-    if cfg is None:
+    lithocam.linkplan). The robot itself, its joints and its IK are not changed. cfg None: the robot's own limits.
+    `branches`: the IK copy keeps to these branch codes (pin_branches). cfg and branches None: the robot itself."""
+    if cfg is None and branches is None:
         return robot
     import copy
     from . import analytic_ik
-    lo, hi = wrist_window(robot, cfg)
-    ws = wrist_sum(cfg)
+    if cfg is None:
+        lo, hi = np.asarray(robot.lower, float).copy(), np.asarray(robot.upper, float).copy()
+        ws = None
+    else:
+        lo, hi = wrist_window(robot, cfg)
+        ws = wrist_sum(cfg)
     ik0 = analytic_ik.for_robot(robot)
     jm = {id(j): copy.copy(j) for j in robot.joints}
     rw = copy.copy(robot)
@@ -591,13 +622,17 @@ def limited_robot(robot, cfg):
     for j, jt in enumerate(rw.active):
         jt.lower, jt.upper = float(lo[j]), float(hi[j])
     rw.wrist_sum = ws
-    rw.wrist_cfg = dict(cfg)
+    if cfg is not None:
+        rw.wrist_cfg = dict(cfg)
     if ik0 is not None:
         ikw = copy.copy(ik0)
         ikw.robot = rw
         ikw.lower, ikw.upper, ikw.wrist_sum = lo.copy(), hi.copy(), ws
+        pin_branches(ikw, branches)
         rw._analytic_ik = ikw
         rw._analytic_sig = analytic_ik._signature(rw)
+    elif branches is not None:
+        raise ValueError("one arm configuration needs the robot's closed-form IK")
     if ws is not None and not isinstance(ws, tuple):
         # the cable rule depends on axis 5 and is no joint window: the numeric solver (the re-solves after a split,
         # the repair ladder, the link ends) reports a solution beyond it as not found
@@ -648,28 +683,33 @@ class _WristCell:
         return C[self._inside(C)] if len(C) else C
 
 
-def limited_backend(backend, robot_w, cfg):
+def limited_backend(backend, robot_w, cfg, branches=None):
     """A view of the backend whose cell is _WristCell (the window of `cfg`): the backend's own methods run on the
     view, every attribute is read from and written to the backend itself (its collision scene, cutter and table
-    state stay one), only `cell` differs. The backend is not changed. cfg None or no cell: the backend itself."""
+    state stay one), only `cell` differs. The backend is not changed. `branches`: the view's IK keeps to these branch
+    codes (pin_branches). cfg and branches None, or no cell: the backend itself."""
     inner = getattr(backend, "__dict__", {}).get("_inner") if backend is not None else None
-    if cfg is not None and inner is not None and "_run" in backend.__dict__:
+    on = cfg is not None or branches is not None
+    if on and inner is not None and "_run" in backend.__dict__:
         # a backend that passes everything on to the one inside it (studio.parallel.PooledBackend: the parent's
         # backend when workers share the collision checks): the view is made of the backend inside, and the pool
         # wraps the view. A view of the wrapper itself found its IK methods through the wrapper's __getattr__,
         # bound to the backend inside: the ladder then solved outside the wrist turn limit (planner round 10: a
         # roughing setup posted 25,550 of 25,611 samples beyond the cable rule with two workers, none with one)
-        return type(backend)(limited_backend(inner, robot_w, cfg), backend._run)
+        return type(backend)(limited_backend(inner, robot_w, cfg, branches), backend._run)
     cell = getattr(backend, "cell", None) if backend is not None else None
-    if cfg is None or cell is None:
+    if not on or cell is None:
         return backend
     import copy
     lo, hi = np.asarray(robot_w.lower, float), np.asarray(robot_w.upper, float)   # robot_w carries the window
-    ws = wrist_sum(cfg)
+    ws = None if cfg is None else wrist_sum(cfg)
     an = getattr(cell, "analytic", None)
     if an is not None:
         an = copy.copy(an)
         an.lower, an.upper, an.wrist_sum = lo.copy(), hi.copy(), ws
+        pin_branches(an, branches)
+    elif branches is not None:
+        raise ValueError("one arm configuration needs the cell's closed-form IK")
     wcell = _WristCell(cell, an, lo, hi, ws)
     base = type(backend)
 
@@ -698,17 +738,19 @@ class wrist_scope:
     wrist turn window (limited_robot, limited_backend), so the ladder, the re-entries, the link-end repair, the repair
     ladder and the link planner all keep them inside it. `links` (a studio.program._Links) holds the views for the
     scope and gets its own robot and backend back on exit, also on an error. No robot, joint, IK or cell is changed.
-    cfg None: the robot and the backend themselves."""
+    cfg None: the robot and the backend themselves. `branches`: the views also keep the IK on these branch codes (one
+    arm configuration for the program, studio.arm_config)."""
 
-    def __init__(self, robot, backend, cfg, links=None):
+    def __init__(self, robot, backend, cfg, links=None, branches=None):
         self.robot, self.backend, self.cfg, self.links = robot, backend, cfg, links
+        self.branches = branches
         self._saved = None
 
     def __enter__(self):
-        if self.cfg is None:
+        if self.cfg is None and self.branches is None:
             return self.robot, self.backend
-        rw = limited_robot(self.robot, self.cfg)
-        bw = limited_backend(self.backend, rw, self.cfg)
+        rw = limited_robot(self.robot, self.cfg, self.branches)
+        bw = limited_backend(self.backend, rw, self.cfg, self.branches)
         if self.links is not None:
             self._saved = (self.links.robot, self.links.backend)
             self.links.robot, self.links.backend = rw, bw
@@ -857,14 +899,18 @@ def plan(robot, backend, work, F, rmoves, q, spins, e1_deg, yaw0: float, max_ste
                     cands.append((ub, de, ev, mv, Rv))
             cands.sort(key=lambda c: (-c[0], abs(c[1]), -c[1]))
             left = [k for k in range(b - a) if iscut[a + k] and not fol[a + k]]
+            dt_, bi_ = [], None          # decision counters (lithocam.decisions): [arm, s, bound key] per try
             for ci, (ub, de, ev, mv, Rv) in enumerate(cands):
                 if (ub, 0, -abs(de)) <= best_key:
                     rep["posture_table_skipped"] = rep.get("posture_table_skipped", 0) + 1
                     continue
+                tc_ = time.perf_counter()
+                dt_.append(["de{:+g}".format(de), 0.0, (ub, 0, -abs(de))])
                 # the samples the main configuration leaves out now, checked for a collision-free node first
                 ub = min(ub, ncut - sol.blocked(Rv, ev, _br(cfg, main), left, q_in))
                 if (ub, 0, -abs(de)) <= best_key:
                     rep["posture_table_bound_skipped"] = rep.get("posture_table_bound_skipped", 0) + 1
+                    dt_[-1][1] = time.perf_counter() - tc_
                     continue
                 r = sol.solve(mv, ev, q_in, _br(cfg, main), e_seed=e_in, rungs=Rv)
                 rep["posture_table_tried"] += 1
@@ -876,6 +922,11 @@ def plan(robot, backend, work, F, rmoves, q, spins, e1_deg, yaw0: float, max_ste
                 key = (int(fv.sum()), -unw, -abs(de))
                 if key > best_key:
                     best_key, best = key, (de, r)
+                    bi_ = len(dt_) - 1
+                dt_[-1][1] = time.perf_counter() - tc_
+            if dt_:
+                _dec.record("posture.table", [t[:2] for t in dt_], bi_, kind="best",
+                            prunable=[i != bi_ and t[2] <= best_key for i, t in enumerate(dt_)])
             if best is not None:
                 offset[ui] = best[0]
                 seg[ui] = best[1]
@@ -903,19 +954,29 @@ def plan(robot, backend, work, F, rmoves, q, spins, e1_deg, yaw0: float, max_ste
                          key=lambda t: -t[0])
             fm0 = followed(sub, *main_q, lim)
             left = [k for k in range(b - a) if iscut[a + k] and not fm0[k]]
+            da_, ai_ = [], None          # decision counters (lithocam.decisions): [arm, s, bound] per try
             for ub, p in ubs:
                 if ub < have + min_gain or (ui in alt and alt[ui][0] >= ub):
                     rep["posture_alt_skipped"] = rep.get("posture_alt_skipped", 0) + 1
                     continue
+                tc_ = time.perf_counter()
+                da_.append([_cname(cfg, p), 0.0, ub])
                 ub = min(ub, ncut - sol.blocked(R_all[a:b], e_deg[a:b], _br(cfg, p), left, q_in))
                 if ub < have + min_gain or (ui in alt and alt[ui][0] >= ub):
                     rep["posture_alt_bound_skipped"] = rep.get("posture_alt_bound_skipped", 0) + 1
+                    da_[-1][1] = time.perf_counter() - tc_
                     continue
                 r = sol.solve(sub, e_deg[a:b], q_in, _br(cfg, p), e_seed=e_in, rungs=R_all[a:b])
                 rep["posture_alt_tried"] = rep.get("posture_alt_tried", 0) + 1
                 got = int(followed(sub, *r[:2], lim).sum())
                 if ui not in alt or got > alt[ui][0]:
                     alt[ui] = (got, p, r)
+                    ai_ = len(da_) - 1
+                da_[-1][1] = time.perf_counter() - tc_
+            if da_:
+                g_ = alt[ui][0] if ui in alt else have + min_gain
+                _dec.record("posture.alt", [t[:2] for t in da_], ai_, kind="best",
+                            prunable=[i != ai_ and t[2] <= g_ for i, t in enumerate(da_)])
             if ui in alt:
                 free_u = max(free_u, alt[ui][0])
         n_free += free_u

@@ -7,8 +7,8 @@
     rep = m.evaluate()                                     # sets Session.part; units mm; a report per step
     es = s.detect()                                        # edges and face groups of the part (cached)
     s.select("top", where={"kind": "convex", "top_edge": True}, op="chamfer")
-    p = s.program("Main"); p.add("chamfer", tool="V90", width=2.0, selection="top")
-    r = s.simulate("Main")                                 # selections are resolved again first; one that does
+    p = s.program("Program1"); p.add("chamfer", tool="V90", width=2.0, selection="top")
+    r = s.simulate("Program1")                                 # selections are resolved again first; one that does
                                                            # not resolve raises ApiError (never a silent skip)
     s.repair_selection("top", candidate="CO-...")          # the caller's explicit choice of a nearest candidate
     rep = s.scan_contours(normal=(0, 0, 1), origin=(0, 0, 0), spacing=20.0, cell=1.0, coverage="support",
@@ -488,7 +488,8 @@ def contour_es(self, params: Dict[str, object], VF=None):
         p, clean = _scan_file(self, c)
         if not p.is_file():
             raise ValueError("scan file not found: {}".format(p))
-        key = (str(p.resolve()), p.stat().st_mtime_ns, float(c.get("voxel") or 0.0), clean)
+        from .statue_ops import file_sha256
+        key = (str(p.resolve()), file_sha256(str(p)), float(c.get("voxel") or 0.0), clean)   # the bytes, not the time
         cache = self.__dict__.setdefault("_contour_scans", {})
         if key not in cache:
             sc = SC.load_scan(p, float(c.get("voxel") or 0.0))
@@ -540,7 +541,8 @@ def _es_for(self, params: Dict[str, object]):
         # sections of a scan file do not need the part: kept per request, file state and stack
         c = params["contour"]
         p, _ = _scan_file(self, c)
-        stamp = (key, p.stat().st_mtime_ns if p.is_file() else None,
+        from .statue_ops import file_sha256
+        stamp = (key, file_sha256(str(p)) if p.is_file() else None,
                  MS.model_key(self.station.part_model) if c["scan"] == "source" else "")
         kept = self.__dict__.setdefault("_contour_es", {})
         if stamp not in kept:
@@ -813,7 +815,7 @@ def engrave_text(self, text: str, height: float, origin=(0.0, 0.0), font: str = 
 
 
 # ---------------------------------------------------------------- stock run and leftover map (lithocam.leftovermap)
-def stock_run(self, program_name: str = "Main", cell_mm: Optional[float] = None) -> Dict[str, object]:
+def stock_run(self, program_name: str = "Program1", cell_mm: Optional[float] = None) -> Dict[str, object]:
     """Cut the station's stock along the simulated program (studio.process.simulate_stock) and keep the run for
     `leftover_map`. cell_mm is the stock grid cell and has no default here: the leftover map is only as fine as
     this cell. Uses the last simulation when the station and program are unchanged since, else simulates."""
@@ -835,7 +837,7 @@ def stock_run(self, program_name: str = "Main", cell_mm: Optional[float] = None)
             "device": str(run.device), "messages": list(run.messages)}
 
 
-def leftover_map(self, program_name: str = "Main", stage: Optional[str] = None, sample_mm: Optional[float] = None
+def leftover_map(self, program_name: str = "Program1", stage: Optional[str] = None, sample_mm: Optional[float] = None
                  ) -> Dict[str, object]:
     """The stock left on the part after the program's stock run, per sample of the part surface (lithocam.
     leftovermap): signed mm, + stock remains, - a gouge. stage (rough, semi, finish, detail; required) names the
@@ -871,7 +873,7 @@ def leftover_map(self, program_name: str = "Main", stage: Optional[str] = None, 
     return out
 
 
-def leftover_check(self, program_name: str = "Main", expansion=None) -> Dict[str, object]:
+def leftover_check(self, program_name: str = "Program1", expansion=None) -> Dict[str, object]:
     """What the leftover map says about posting the program's plan (`expansion`, default the last simulation):
     lithocam.leftovermap.post_gate of the current map. The map counts only when it was made from a stock run of
     exactly this plan: no map, or a stale one (the station or program changed since, or another plan), is status

@@ -450,6 +450,12 @@ def _make_classes():
             self._seen = None
             self._hint_step = None
             lay, head = LK.panel_frame(self, TITLE, "Estimate from the feeds in each step")
+            self._head = head
+            self._head_narrow = None
+            self._head_gap = QtWidgets.QSpacerItem(0, 0, QtWidgets.QSizePolicy.Expanding,
+                                                   QtWidgets.QSizePolicy.Minimum)
+            self._head2_gap = QtWidgets.QSpacerItem(0, 0, QtWidgets.QSizePolicy.Expanding,
+                                                    QtWidgets.QSizePolicy.Minimum)
             self.help = head.itemAt(1).widget()      # hidden on a narrow panel (fit): the header then fits
             self.program = LK.label("")              # which program the estimate is for
             head.insertWidget(1, self.program)
@@ -457,6 +463,12 @@ def _make_classes():
             head.addWidget(self.total)
             self.total_word = LK.label("")
             head.addWidget(self.total_word)
+            self._head2_row = QtWidgets.QWidget()
+            self._head2 = QtWidgets.QHBoxLayout(self._head2_row)
+            self._head2.setContentsMargins(0, 0, 0, 0)
+            self._head2.setSpacing(10)
+            self._head2_row.hide()
+            lay.addWidget(self._head2_row)
             self.bars = StepBars()
             self.bars.picked.connect(self.pick)
             sa = QtWidgets.QScrollArea()
@@ -510,8 +522,30 @@ def _make_classes():
 
         def fit(self, width: Optional[int] = None):
             """Bars and table side by side when the panel is wide; one of them, with a link to the other, when it
-            is narrow."""
+            is narrow. In narrow mode the total moves onto a second header row so the header never widens a narrow
+            window (e.g. 1366 x 768 with wider runner fonts)."""
             narrow = (self.width() if width is None else width) < self.NARROW
+            if narrow != self._head_narrow:
+                self._head_narrow = narrow
+                for box in (self._head, self._head2):
+                    for w_ in (self.total, self.total_word, self.toggle):
+                        box.removeWidget(w_)
+                    box.removeItem(self._head_gap)
+                    box.removeItem(self._head2_gap)
+                if narrow:
+                    self._head.addItem(self._head_gap)
+                    self._head.addWidget(self.toggle)
+                    self._head2.addWidget(self.total)
+                    self._head2.addWidget(self.total_word)
+                    self._head2.addItem(self._head2_gap)
+                    self._head2_row.show()
+                else:
+                    self._head2_row.hide()
+                    self._head.addWidget(self.total)
+                    self._head.addWidget(self.total_word)
+                    self._head.addWidget(self.toggle)
+                self.total.setVisible(True)
+                self.total_word.setVisible(True)
             self.toggle.setVisible(narrow)
             self.help.setVisible(not narrow)         # the header fits a narrow Output area in the system font
             self.toggle.setText("Show the bars" if self._numbers_wanted else "Show the numbers")

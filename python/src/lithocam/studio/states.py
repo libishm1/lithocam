@@ -539,7 +539,7 @@ REQUIRES: Dict[Action, Tuple[Need, ...]] = {
               CANCELLING="Generate is already stopping."),),
     Action.POST: (
         _N_WINDOW, _N_GEN_IDLE, _N_MODEL_IDLE,
-        _need(R, R.FRESH, BLOCKED="The result has errors. The Issues tab lists them.",
+        _need(R, R.FRESH, BLOCKED="The result has errors. The Problems tab lists them.",
               REPLAY="This is a replay. It is shown, not posted. Generate, then post.", **_PLAN_WHY),
         _need(S, (S.NONE, S.DONE, S.STALE),
               RUNNING="The stock run is still working, and Post reads its leftover check. Wait, or cancel it.",
@@ -629,9 +629,9 @@ WORKING = {Generate: (G.PREPARING, G.RUNNING, G.CANCELLING), Stock: (S.RUNNING, 
 # mark: one of "ready", "check", "blocked", "running", "cancelled", "finished", "none". A mark always comes with
 # its word (never colour alone). The sentence says the fact, then the way forward.
 WORDS: Dict[object, Tuple[str, str, str]] = {
-    R.NONE: ("none", "No result", "Generate the program (F5)."),
+    R.NONE: ("none", "No result", "Generate program (F5)."),
     R.FRESH: ("ready", "Ready", "Result is current."),
-    R.BLOCKED: ("blocked", "Blocked", "The result has errors. The Issues tab lists them."),
+    R.BLOCKED: ("blocked", "Blocked", "The result has errors. The Problems tab lists them."),
     R.STALE: ("check", "Check", "The program changed since it was generated. Generate again (F5)."),
     R.OUTDATED: ("check", "Check", "The part or the tools were replaced. Generate again (F5)."),
     R.REPLAY: ("check", "Check", "Replay only. It is shown, not posted."),

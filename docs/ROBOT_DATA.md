@@ -25,7 +25,7 @@ Status words:
 - **verified in part**: some values match; the axis notes say which are not verified and why.
 - **not verified**: no maker document on disk, or (CPR Mover6) only the maker's driver code.
 
-## The 41 robots
+## The 43 robots
 
 | Robot | Kind | Status | Maker document (number) | Changed 2026-11-25 |
 |---|---|---|---|---|
@@ -34,6 +34,8 @@ Status words:
 | `kr500_r2830_mt` | cell | verified | KR 500 MT FORTEC data sheet (no number); RR/DE/10/0416 | A1 to A3 speeds 45 deg/s |
 | `kr480_r3330_mt` | cell | verified | KR 500 MT FORTEC data sheet (no number); RR/DE/10/0416 | A1 to A3 speeds 45 deg/s |
 | `irb6700` | cell | verified | IRB 6700 data sheet (ROB0252EN Rev. J), 200/2.60 | none |
+| `ur20` | cell (added 2026-12-07) | verified in part | UR20-1750 Technical Data Sheet (no number, updated November 2026): speeds match; ranges from Universal_Robots_ROS2_Description 0eb1a86 joint_limits.yaml, verify on the controller | none (elbow +-180 deg is upstream's planning limit; the sheet gives +-360 deg) |
+| `ur30` | cell (added 2026-12-07) | verified in part | UR30-1300 Technical Data Sheet (no number, updated November 2026): speeds match; ranges from Universal_Robots_ROS2_Description 0eb1a86 joint_limits.yaml, verify on the controller | none (elbow +-180 deg is upstream's planning limit; the sheet gives +-360 deg) |
 | `abb_irb1200_5_90` | library | verified | IRB 1200 datasheet (9AKK106103A6066) | axis 6 +-360 to +-400 deg |
 | `abb_irb2400` | library | verified | IRB 2400 Datenblatt (PR10034 DE_D) | none |
 | `abb_irb4600_40_255` | library | verified | IRB 4600 datasheet (ROB0109 EN_F) | none |
@@ -119,6 +121,46 @@ wider axis 3 than a TX2-60. Use a cell file for another variant only after chang
 variant's data sheet. A dress pack or internal cabling can reduce a range further (ABB integrated dress pack: axis 5
 +-120 and axis 6 +-220 deg; Denso communication flange: J5 +120/-110 deg; Mitsubishi internal wiring models: J6
 +-200 deg); lithocam does not apply these by default.
+
+## UR20 and UR30: data sheet values, shapes and meshes
+
+Source: UR20-1750 and UR30-1300 Technical Data Sheets, Generation 7 UR Series, updated November 2026, read
+2026-12-07 at https://www.universal-robots.com/manuals/EN/DataSheets/UR20-1750_techsheet_pdf_online/UR20-1750_techsheet_en.pdf
+and https://www.universal-robots.com/manuals/EN/DataSheets/UR30-1300_techsheet_pdf_online/UR30-1300_techsheet_en.pdf.
+
+| | UR20 | UR30 |
+|---|---|---|
+| maximum payload | 20 kg (25 kg with the manual's boundary conditions) | 30 kg (35 kg likewise) |
+| reach | 1750 mm | 1300 mm |
+| weight without cable | 64 kg | 63.5 kg |
+| maximum speed base, shoulder, elbow, wrists | 120, 120, 150, 210 deg/s | the same |
+| working range | +-360 deg every joint | the same |
+
+The cells keep the speeds above and the ranges of the upstream `joint_limits.yaml` (elbow +-180 deg, upstream's
+planning limit). Verify both on the controller (Installation > Safety > Joint Limits) before a real run. The data
+sheets name PolyScope X and CB7; the URSim check (qms record URSIM_UR20_UR30_2026-12-07) ran e-Series 5.26.
+
+No UR20 or UR30 mesh is in this repository: Universal Robots licenses them under its Terms and Conditions for Use of
+Graphical Documentation, not open source. The cells carry lithocam's own cylinders and boxes
+(`cells/make_cells.py` `ur_e_shapes`, Apache-2.0), at least 9 mm larger than UR's meshes on every side except the
+base mounting face and the tool flange face. To see UR's meshes in the studio, fetch them yourself:
+
+    python tools/fetch_ur_meshes.py                     # prints UR's terms notice
+    python tools/fetch_ur_meshes.py --accept-ur-terms   # downloads the pinned files into your cache folder
+
+The script reads Universal_Robots_ROS2_Description at commit 0eb1a86, checks every file against its SHA-256
+(`lithocam.ur_meshes.FILES`) and writes below `%LOCALAPPDATA%/lithocam/data/ur_meshes/` (Windows),
+`~/.cache/lithocam/ur_meshes/` (elsewhere) or `$LITHOCAM_DATA/ur_meshes/` when that is set, never into the
+repository. `--from-local <folder>` reads a local copy instead. The
+studio then draws UR's meshes for these two robots; collision checks keep lithocam's shapes.
+
+UR's terms say that Universal Robots owns any derivative work made from the meshes (section 2.2). A picture of a UR
+product based on the meshes carries this line where the medium allows (section 1.4.3):
+
+> © 2023 Universal Robots A/S. Use hereof is subject to Universal Robots A/S’ Terms and Conditions for Use of
+> Graphical Documentation.
+
+The script prints the same notice, and saves UR's terms file next to the meshes.
 
 ## Open items for the owner
 

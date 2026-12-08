@@ -161,6 +161,12 @@ class _Hits:
     def in_collision(self, q, e1=None):
         return bool(self.in_collision_many(np.asarray(q, float)[None])[0])
 
+    def in_collision_swept(self, qa, qb, ea=None, eb=None):
+        # the same contact on the motion (joint 1 passes the band); since 2026-12-06 a backend without a continuous
+        # check fails closed in statue_ops.check_plain_moves (test_upright_fix5)
+        lo, hi = sorted((float(qa[0]), float(qb[0])))
+        return lo < 0.13 and hi > 0.09
+
 
 def test_the_motion_into_non_cutting_samples_is_checked_before_planning():
     """As the expansion samples it afterwards (2 degrees): a contact inside a link marks the link, a contact on the
@@ -232,6 +238,11 @@ def test_an_exit_that_is_not_valid_is_tried_shorter_before_its_cuts_are_dropped(
 
             def in_collision_many(self, Q, e1=None, certify=True):
                 return np.array([hit(x) for x in np.asarray(Q, float)])
+
+            def in_collision_swept(self, qa, qb, ea=None, eb=None):
+                # the contact is above a height: on a short joint move it is at an end (a continuous check is needed
+                # since 2026-12-06: without one the statue checks fail closed)
+                return hit(np.asarray(qa, float)) or hit(np.asarray(qb, float))
         return B()
 
     def run(z_hit, exits):
@@ -246,7 +257,9 @@ def test_an_exit_that_is_not_valid_is_tried_shorter_before_its_cuts_are_dropped(
     assert still == [] and ok_[3] and not ok_[4]
     assert np.allclose(mv_[3][1], [30.0, 0.0, 10.0]) and mv_[3][0] == "rapid"       # a quarter of 40 mm
     assert abs(robot.tcp(q_[3])[2, 3] - (work[2, 3] + 0.010)) < 1e-6
-    assert statue_ops.check_plain_moves(backend(15.0), kinds, q_, [True] * 8, np.zeros(8))[1] == []
+    # the shortened exit 3 is free; the last retract (7, 40 mm, not touched) runs into the contact above 15 mm, which
+    # the continuous check sees since 2026-12-06 (before: only the samples added over 2 deg, none on it)
+    assert statue_ops.check_plain_moves(backend(15.0), kinds, q_, [True] * 8, np.zeros(8))[1] == [7]
     still, mv_, q_, ok_ = run(30.0, [3])
     assert still == [] and np.allclose(mv_[3][1], [30.0, 0.0, 20.0])                # half: the longest that is free
     still, mv_, q_, ok_ = run(2.0, [3])

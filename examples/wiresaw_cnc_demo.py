@@ -4,7 +4,8 @@ the faces of a twisted column as ruled surfaces (xyuv).
 
 Usage: python examples/wiresaw_cnc_demo.py OUTDIR
 Machine definitions are the placeholders in examples/wiresaw_machines; replace them with the real machine values.
-Writes OUTDIR/<program>_<n>.nc and OUTDIR/<program>.dxf and prints a summary. Needs numpy only.
+Writes OUTDIR/<program>_<n>.nc (only after the program read back equal to the plan, wiresaw_cnc.write_checked) and
+OUTDIR/<program>.dxf and prints a summary. Needs numpy only.
 """
 import dataclasses
 import sys
@@ -40,8 +41,6 @@ def baluster_profile() -> wc.Profile:
 
 
 def report(label, files, plan, outdir: Path, dxf: str, stem: str):
-    for k, text in enumerate(files, start=1):
-        (outdir / f"{stem}_{k}.nc").write_text(text, encoding="utf-8")
     (outdir / f"{stem}.dxf").write_text(dxf, encoding="utf-8")
     s = plan.summary()
     lines = sum(len(t.splitlines()) for t in files)
@@ -50,8 +49,33 @@ def report(label, files, plan, outdir: Path, dxf: str, stem: str):
 
 
 def run(job: wc.WireJob, machine: wc.MachineDef, stem: str, outdir: Path, label: str):
-    plan = wc.plan_job(job, machine)
-    report(label, wc.gcode_files(plan), plan, outdir, wc.write_dxf(plan), stem)
+    # every step inside: a crash of the planner, the removal of an older file or the writer is a printed refusal,
+    # never a raw exception (audit 2026-12-06 round 5)
+    try:
+        for old in outdir.glob(f"{stem}_*.nc"):  # an older run's program is never left beside a refused one
+            old.unlink()
+        plan = wc.plan_job(job, machine)
+        files = wc.write_checked(plan)              # read back against the plan; a failed read-back writes nothing
+    except wc.WireSawError as e:
+        print(f"{label:34s} NOT POSTED, no .nc file: {e}")
+        return
+    except Exception as e:                          # noqa: BLE001
+        print(f"{label:34s} NOT POSTED, no .nc file: {type(e).__name__}: {e}")
+        return
+    # the one program writer: every .nc file or none, read back before it is moved into place (round 4)
+    from lithocam.studio import program, progwrite
+    try:
+        progwrite.write_files([(outdir / f"{stem}_{k}.nc", t) for k, t in enumerate(files, start=1)], stem)
+    except program.PostRefused as e:
+        print(f"{label:34s} NOT POSTED, no .nc file: {e}")
+        return
+    except Exception as e:                          # noqa: BLE001 - never a raw exception (round 8)
+        print(f"{label:34s} NOT POSTED, no .nc file: {type(e).__name__}: {e}")
+        return
+    try:
+        report(label, files, plan, outdir, wc.write_dxf(plan), stem)
+    except Exception as e:                          # noqa: BLE001 - the program stands; the report failed
+        print(f"{label:34s} posted; the DXF and report failed: {type(e).__name__}: {e}")
 
 
 def main(outdir: Path):

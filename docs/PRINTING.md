@@ -187,10 +187,10 @@ bounds on the oldest. The step also reports the window as cure times after the p
 and closes it.
 
 ```python
-s.program("Main").add("print_spiral", material="concrete", mix="default", nozzle=50.0, width=55.0, height=20.0,
+s.program("Program1").add("print_spiral", material="concrete", mix="default", nozzle=50.0, width=55.0, height=20.0,
                       bead_shape="rectangle", speed=40.0)
-s.program("Main").add("print_trim", tool="wire", cure_min=10.0, wire_tension=1500.0, wire_sag_tol=1.0, tcp_z=250.0)
-r = s.simulate("Main")
+s.program("Program1").add("print_trim", tool="wire", cure_min=10.0, wire_tension=1500.0, wire_sag_tol=1.0, tcp_z=250.0)
+r = s.simulate("Program1")
 from lithocam.studio import trim_ops
 t = trim_ops.results(r.expansion)[0]   # status, window, passes (ages, tau_y, load, failed bounds), removed volume
 ```
@@ -215,11 +215,11 @@ s = api.Session("ur10e")
 s.station.spindle = "ur10e_concrete_nozzle"
 s.station.cell_io = "examples/data/print_ur10e_concrete_io.json"
 s.set_work_frame([0.55, 0.0, -0.35])
-s.program("Main").add("print_gcode", path="cylinder_example.ngc", material="concrete", mix="default",
+s.program("Program1").add("print_gcode", path="cylinder_example.ngc", material="concrete", mix="default",
                       nozzle=50.0, width=55.0, height=20.0, bead_shape="rectangle")
-r = s.simulate("Main", collisions=True)       # collisions are a required, recorded choice (docs/POSTPROCESSORS.md)
+r = s.simulate("Program1", collisions=True)       # collisions are a required, recorded choice (docs/POSTPROCESSORS.md)
 res = print_ops.results(r.expansion)[0]      # layers, lengths, times, flow, deposit, build (per-layer table)
-text = s.post("Main")                         # the post gate and the read-back run inside
+text = s.post("Program1")                         # the post gate and the read-back run inside
 ```
 
 ```text
