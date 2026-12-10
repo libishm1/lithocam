@@ -271,9 +271,9 @@ Plug-in posts from ROS-Industrial robodk_postprocessors, Apache-2.0 ([ros-indust
 
 Cite the software with the data in `CITATION.cff` (on GitHub: "Cite this repository"):
 
-> Murugesan, L. (2026). lithocam: an open CAM layer for stone (0.1.0a3). Zenodo. https://doi.org/10.5281/zenodo.24981217
+> Murugesan, L. (2026). lithocam: an open CAM layer for stone (0.1.0a3.post1). Zenodo. https://doi.org/10.5281/zenodo.25071630
 
-DOI of this version: [10.5281/zenodo.24981217](https://doi.org/10.5281/zenodo.24981217). DOI of all versions (resolves to the latest): [10.5281/zenodo.24643212](https://doi.org/10.5281/zenodo.24643212). Results in this version come from simulation, tests and review (see Known
+DOI of this version: [10.5281/zenodo.25071630](https://doi.org/10.5281/zenodo.25071630) (0.1.0a3.post1; 0.1.0a3 is [10.5281/zenodo.24981217](https://doi.org/10.5281/zenodo.24981217)). DOI of all versions (resolves to the latest): [10.5281/zenodo.24643212](https://doi.org/10.5281/zenodo.24643212). Results in this version come from simulation, tests and review (see Known
 limits).
 
 ## Contribute and verify

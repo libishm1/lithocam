@@ -11,8 +11,11 @@ authors:
     given-names: Libish
     orcid: "https://orcid.org/0009-0004-3238-4202"
 version: 0.1.0a3.post1
-doi: 10.5281/zenodo.24643212
+doi: 10.5281/zenodo.25071630
 identifiers:
+  - type: doi
+    value: 10.5281/zenodo.25071630
+    description: "This version (0.1.0a3.post1)."
   - type: doi
     value: 10.5281/zenodo.24981217
     description: "Version 0.1.0a3."
