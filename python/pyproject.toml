@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "lithocam"
-version = "0.1.0a3"
+version = "0.1.0a3.post1"
 description = "Verified CAM building blocks for stone: kerf, scallop, and stone feature input from quiddity"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -26,7 +26,7 @@ brep = ["cadquery-ocp>=7.7", "numpy"]
 # lithocam.robot: robot cells (cells/) in Tesseract.
 robot = ["tesseract-robotics>=0.35", "numpy"]
 # lithocam.meshsim: mesh stock removal with Manifold (Apache-2.0); needs `ruled` too.
-mesh = ["manifold3d>=3.0", "numpy"]
+mesh = ["manifold3d>=3.0,<4", "numpy"]
 # lithocam studio (Qt for Python, LGPL-3.0). Needs the _lithocam core from bindings/.
 studio = ["PySide6>=6.6", "numpy"]
 # lithocam.gpu: optional float32 GPU kernels with NVIDIA Warp (Apache-2.0); the CPU code stays the reference (docs/GPU.md).

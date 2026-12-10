@@ -2002,7 +2002,7 @@ def _krl_c2_ptp_cp(out: List[str]) -> None:
 # Owner decision 2026-12-07: 0.1.0a3 ships as a simulation and dry-run alpha. Every posted program (every dialect,
 # every file of a paged, split or folder post, native and plug-in) carries this line in its header block, and every
 # read-back of a posted file requires it (carries_alpha). SECURITY.md: programs are for simulators until a hardware gate.
-ALPHA_BANNER = ("lithocam 0.1.0a3 ALPHA: not verified on hardware. Check this program in the robot maker's simulator "
+ALPHA_BANNER = ("lithocam 0.1.0a3.post1 ALPHA: not verified on hardware. Check this program in the robot maker's simulator "
                 "and dry-run it with the spindle off before any cut.")
 _ALPHA_KEY = re.sub(r"[^0-9a-z]+", "", ALPHA_BANNER.lower())
 # a whole-line comment of any dialect lithocam writes or reads (KRL ;, RAPID and FANUC !, URScript #, G-code ( ) and ;,

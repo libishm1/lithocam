@@ -25,7 +25,7 @@ SOURCE = "Shop limit sheet rev B, page 2"
 
 
 def test_the_banner_text_is_the_owners():
-    assert A == ("lithocam 0.1.0a3 ALPHA: not verified on hardware. Check this program in the robot maker's "
+    assert A == ("lithocam 0.1.0a3.post1 ALPHA: not verified on hardware. Check this program in the robot maker's "
                  "simulator and dry-run it with the spindle off before any cut.")
 
 

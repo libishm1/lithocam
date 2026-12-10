@@ -4,6 +4,17 @@ All notable changes are listed here. The format follows Keep a Changelog. The pr
 from simulation, tests and review. No measured cut or controller run is published with this release. Read
 `docs/RELEASE_NOTES_0.1.0a3.md` and `docs/KNOWN_GAPS_0.1.0a3.md` before you use a result.
 
+## [0.1.0a3.post1] - 2026-12-10
+
+Tag `v0.1.0a3.post1`. A packaging fix for 0.1.0a3; no change to planning, checking or posting.
+
+### Fixed
+
+- manifold3d 4.0.0 (released after 0.1.0a3) removed `FillRule` and `Manifold.compose` and reports meshes differently,
+  which broke the mesh features (3D printing geometry, trimming, statue mesh, mesh simplification, SDF segmentation) for
+  anyone installing `lithocam[mesh]`. The `mesh` extra now asks for `manifold3d>=3.0,<4`. Support for manifold3d 4
+  is planned for 0.1.0a4.
+
 ## [0.1.0a3] - 2026-12-08
 
 Tag `v0.1.0a3`. A normal GitHub release titled "lithocam 0.1.0a3 (alpha)". Release notes:
